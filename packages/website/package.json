@@ -12,8 +12,8 @@
     "format:check": "biome format ."
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
-    "mermaid": "^12.3.0",
+    "@biomejs/biome": "^2.6.10",
+    "mermaid": "^12.4.1",
     "vitepress": "2.0.0-alpha.21"
   }
 }
