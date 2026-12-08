@@ -65,6 +65,49 @@ How often have you asked an agent to "change this everywhere" and found, a day l
 
 <section class="home-section">
 
+<p class="eyebrow">Nullability</p>
+
+## Non-null where your data is, even where PostgreSQL cannot say so
+
+A column's `NOT NULL` becomes `String!` and a `string` in TypeScript. A composite type's attributes, a view's columns and a function's result have no `NOT NULL` in PostgreSQL, so one `@notNull` line in their comment declares it, versioned with the migration. Clients stop checking for `null` values that never come, and the input fields become required: a request that leaves one out is refused before it reaches the database.
+
+::: code-group
+
+```sql [schema.sql]
+CREATE TYPE invoice_line AS (title text, quantity numeric);
+COMMENT ON COLUMN invoice_line.title IS '@notNull';
+
+CREATE TYPE invoice_total AS (id uuid, total numeric, lines invoice_line[]);
+COMMENT ON COLUMN invoice_total.lines IS '@notNull';
+
+CREATE FUNCTION save_invoice(line invoice_line) RETURNS invoice_total
+    LANGUAGE sql VOLATILE AS $$ ... $$;
+COMMENT ON FUNCTION save_invoice(invoice_line) IS '@notNull';
+```
+
+```graphql [GraphQL SDL]
+type InvoiceLine { title: String!, quantity: Decimal }
+input InvoiceLineInput { title: String!, quantity: Decimal }
+type InvoiceTotal { id: UUID, total: Decimal, lines: [InvoiceLine!]! }
+
+type Mutation {
+  saveInvoice(line: InvoiceLineInput!): InvoiceTotal!
+}
+```
+
+```ts [TypeScript]
+const { saveInvoice } = await client.request(SaveInvoice, { line: { title: "Pen" } });
+saveInvoice.lines.map((l) => l.title.toUpperCase()); // no `?.`: lines and title are never null
+```
+
+:::
+
+<p>Read how every value is typed in <a href="./docs/nullability">Nullability →</a></p>
+
+</section>
+
+<section class="home-section">
+
 <p class="eyebrow">PostgreSQL 19</p>
 
 ## Built for PostgreSQL 19, automatic on 18

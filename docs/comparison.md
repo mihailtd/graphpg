@@ -27,6 +27,7 @@ graphpg serves a **GraphQL** API and a **REST** API (with an OpenAPI 3.1 descrip
 | Functions as fields (queries and mutations) | Yes, by volatility | Yes | Yes |
 | Views, materialized views, declared keys | Yes (keys detected, or declared in a comment or YAML; relations in YAML) | Yes (smart comments) | Yes |
 | Composite types, enums, ranges, domains | Yes | Mostly | Partial |
+| Non-null declared where PostgreSQL cannot (composite attributes, view columns, function results) | Yes (`@notNull` comment hint) | Yes (`@notNull` smart tag) | v3 DDN: field types declared in metadata |
 | Row-Level Security | JWT claims set as session settings; policies in PostgreSQL | Through `pgSettings`; policies in PostgreSQL | Role permissions in metadata |
 | Schema pruned by database privileges | Yes (`GRANT`s) | Yes | Per role from metadata |
 | Authentication | OAuth 2.0 resource server (JWKS, discovery) | Bring your own (middleware) | JWT or webhook |
