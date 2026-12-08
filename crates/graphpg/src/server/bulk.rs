@@ -105,6 +105,15 @@ pub async fn export_handler(
             )
         }
     };
+    if let Err(message) =
+        super::http::check_variables(&schema, &doc, operation, req.variables.as_ref())
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            message,
+            Some(serde_json::json!({ "code": "BAD_USER_INPUT" })),
+        );
+    }
     let planner = QueryPlanner::with_context(
         &catalog,
         &state.default_schema,

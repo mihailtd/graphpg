@@ -4,7 +4,9 @@
 //! the same way), the same permission rules, the same query grammar and the same limits, so the
 //! specification and the API cannot drift apart.
 
-use crate::catalog::{ColumnMetadata, DatabaseCatalog, FieldKind, PgType, TableMetadata};
+use crate::catalog::{
+    ColumnMetadata, DatabaseCatalog, FieldKind, PgType, RelationKind, TableMetadata,
+};
 use crate::config::models::LimitsConfig;
 use crate::config::models::Operation;
 use crate::config::Config;
@@ -2202,12 +2204,21 @@ impl OpenApiGenerator {
     fn generate_create_input_schema(table: &TableMetadata, catalog: &DatabaseCatalog) -> Value {
         let mut properties = BTreeMap::new();
         let mut required = Vec::new();
+        // A view's key is filled by its base table (its default is not the view's), so as in
+        // the GraphQL create input it is not required
+        let table_kind = matches!(
+            table.kind,
+            RelationKind::Table | RelationKind::PartitionedTable
+        );
         for col in Self::writable(table) {
             properties.insert(
                 col.field_name.clone(),
                 Self::constrained_schema(table, col, catalog),
             );
-            if !col.is_nullable && col.default_value.is_none() {
+            if !col.is_nullable
+                && col.default_value.is_none()
+                && (table_kind || !col.is_primary_key)
+            {
                 required.push(col.field_name.clone());
             }
         }
@@ -3021,7 +3032,18 @@ impl OpenApiGenerator {
                             )
                         })
                         .collect();
-                    json!({ "type": "object", "properties": properties })
+                    let mut schema = json!({ "type": "object", "properties": properties });
+                    // `@notNull` attributes and `NOT NULL` domains
+                    let required: Vec<&str> = composite
+                        .attributes
+                        .iter()
+                        .filter(|a| a.not_null)
+                        .map(|a| a.field_name.as_str())
+                        .collect();
+                    if !required.is_empty() {
+                        schema["required"] = json!(required);
+                    }
+                    schema
                 }
                 None => json!({ "type": "object" }),
             },
@@ -3184,6 +3206,7 @@ mod tests {
                     enum_key: None,
                     domain: None,
                     node_types: Vec::new(),
+                    elements_not_null: false,
                 },
                 ColumnMetadata {
                     name: "email".to_string(),
@@ -3202,6 +3225,7 @@ mod tests {
                     enum_key: None,
                     domain: None,
                     node_types: Vec::new(),
+                    elements_not_null: false,
                 },
             ],
             primary_key: vec!["id".to_string()],
@@ -3323,6 +3347,7 @@ mod tests {
             enum_key: None,
             domain: None,
             node_types: Vec::new(),
+            elements_not_null: false,
         };
         let table = TableMetadata {
             timescale: None,

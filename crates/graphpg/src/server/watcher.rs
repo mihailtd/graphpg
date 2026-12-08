@@ -225,7 +225,7 @@ SELECT md5(concat_ws('|',
                                  pg_get_function_identity_arguments(oid), prorettype, pronargdefaults,
                                  md5(pg_get_expr(proargdefaults, 0)), md5(prosqlbody::text)), ';' ORDER BY oid)
        FROM pg_proc WHERE pronamespace IN (SELECT oid FROM ns)),
-    (SELECT string_agg(concat_ws(',', oid, typname, typtype), ';' ORDER BY oid)
+    (SELECT string_agg(concat_ws(',', oid, typname, typtype, typnotnull), ';' ORDER BY oid)
        FROM pg_type WHERE typnamespace IN (SELECT oid FROM ns)),
     (SELECT string_agg(concat_ws(',', enumtypid, enumsortorder, enumlabel), ';' ORDER BY enumtypid, enumsortorder)
        FROM pg_enum WHERE enumtypid IN (SELECT oid FROM pg_type WHERE typnamespace IN (SELECT oid FROM ns))),

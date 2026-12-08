@@ -1,8 +1,8 @@
 use crate::catalog::{
-    conflict_key_value, deprecated_directive, pg_type_enum_key, to_camel_case, ColumnMetadata,
-    DatabaseCatalog, FieldKind, FunctionArgument, FunctionMetadata, FunctionReturn, MutationAction,
-    MutationField, OrderTarget, PgType, Polymorphism, SearchIndexKind, SearchIndexMetadata,
-    SearchMethod, TableMetadata, TreeLink, CUSTOM_SCALARS, RANGE_SCALARS,
+    conflict_key_value, deprecated_directive, non_null_elements, pg_type_enum_key, to_camel_case,
+    ColumnMetadata, DatabaseCatalog, FieldKind, FunctionArgument, FunctionMetadata, FunctionReturn,
+    MutationAction, MutationField, OrderTarget, PgType, Polymorphism, SearchIndexKind,
+    SearchIndexMetadata, SearchMethod, TableMetadata, TreeLink, CUSTOM_SCALARS, RANGE_SCALARS,
 };
 use apollo_compiler::validation::Valid;
 use apollo_compiler::Schema;
@@ -258,10 +258,15 @@ impl SchemaBuilder {
         func: &FunctionMetadata,
         mutation: bool,
     ) -> String {
+        // `@notNull`: the result, and each element of a set or an array, is never null
         let list = |item: String, non_null_items: bool| {
             if !func.returns_set {
-                item
-            } else if non_null_items {
+                if func.not_null {
+                    format!("{}!", non_null_elements(item))
+                } else {
+                    item
+                }
+            } else if non_null_items || func.not_null {
                 format!("[{item}!]!")
             } else {
                 format!("[{item}]!")
@@ -1113,8 +1118,11 @@ impl SchemaBuilder {
                 sdl.push_str(&format!("{keyword} {name} {{\n"));
                 for a in &c.attributes {
                     sdl.push_str(&Self::format_docstring(a.description.as_deref(), "  "));
-                    let ty = catalog.graphql_type(&a.pg_type, a.enum_key.as_deref(), input);
-                    sdl.push_str(&format!("  {}: {}\n", a.field_name, ty));
+                    sdl.push_str(&format!(
+                        "  {}: {}\n",
+                        a.field_name,
+                        a.graphql_type(catalog, input)
+                    ));
                 }
                 sdl.push_str("}\n\n");
             }

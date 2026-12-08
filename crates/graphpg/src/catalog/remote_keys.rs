@@ -297,6 +297,8 @@ fn apply(
                 ('p', _) if table.primary_key.is_empty() => {
                     for c in &mut table.columns {
                         c.is_primary_key = columns.contains(&c.name);
+                        // The remote side's key is never null
+                        c.is_nullable &= !c.is_primary_key;
                     }
                     table.primary_key = columns.clone();
                     // Remote violations arrive without a constraint name: one of its own

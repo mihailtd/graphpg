@@ -1228,6 +1228,30 @@ fn asks_introspection(
         })
 }
 
+/// Checks `variables` against the operation's variable definitions, as the spec's
+/// CoerceVariableValues does: a required variable left out, a null for a non-null type, a
+/// value of the wrong type, a field its input type lacks, or a required input field left out
+/// (one that is `!` because of `@notNull`, for which PostgreSQL has no check of its own) is
+/// refused before planning. The planner reads the values as they were sent.
+pub(crate) fn check_variables(
+    schema: &Valid<Schema>,
+    doc: &Valid<ExecutableDocument>,
+    operation: &Operation,
+    variables: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let variables: JsonMap = match variables {
+        Some(serde_json::Value::Object(map)) => {
+            serde_json::from_value(serde_json::Value::Object(map.clone()))
+                .map_err(|e| format!("Invalid variables: {e}"))?
+        }
+        Some(serde_json::Value::Null) | None => JsonMap::new(),
+        Some(_) => return Err("`variables` must be an object".to_string()),
+    };
+    apollo_compiler::request::coerce_variable_values(schema, operation, &variables)
+        .map(|_| ())
+        .map_err(|err| err.to_graphql_error(&doc.sources).message)
+}
+
 pub(crate) fn execute_introspection(
     schema: &Valid<Schema>,
     doc: &Valid<ExecutableDocument>,
@@ -1500,6 +1524,17 @@ async fn run_authenticated(
             )
         }
     };
+    if let Err(message) = check_variables(&schema, &doc, operation, req.variables.as_ref()) {
+        return errors_response(
+            StatusCode::BAD_REQUEST,
+            vec![GraphQLError {
+                message,
+                path: None,
+                extensions: Some(serde_json::json!({ "code": "BAD_USER_INPUT" })),
+            }],
+            None,
+        );
+    }
     let operation_label = operation
         .name
         .as_ref()

@@ -20,6 +20,7 @@ mod limits;
 mod many_to_many;
 mod multi_schema;
 mod naming;
+mod not_null_hints;
 mod null_ordering;
 mod openapi_inferred;
 mod openapi_serving;

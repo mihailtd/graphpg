@@ -180,6 +180,8 @@ pub fn apply_structure(catalog: &mut DatabaseCatalog, config: &Config) -> Result
         }
         for c in &mut table.columns {
             c.is_primary_key = entity.primary_key.contains(&c.name);
+            // A declared key is never null
+            c.is_nullable &= !c.is_primary_key;
         }
         table.primary_key = entity.primary_key.clone();
         // A foreign table's key is enforced on the remote side, whose violations arrive
