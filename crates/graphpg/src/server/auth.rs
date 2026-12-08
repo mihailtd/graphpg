@@ -199,7 +199,10 @@ impl Authenticator {
         }
         let checked = check(config, secret)?;
         let keys = match checked.secret {
-            Some(secret) => Keys::Secret(DecodingKey::from_secret(secret.as_bytes())),
+            Some(secret) => Keys::Secret(
+                DecodingKey::from_secret(secret.as_bytes())
+                    .map_err(|err| format!("auth: the shared secret is not a usable key: {err}"))?,
+            ),
             None => {
                 let jwks = Jwks::new(checked.issuer, config.jwks_uri.clone())?;
                 if let Err(err) = jwks.refresh(true).await {
