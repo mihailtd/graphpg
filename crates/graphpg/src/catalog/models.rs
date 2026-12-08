@@ -494,6 +494,39 @@ pub struct CompositeAttribute {
     pub enum_key: Option<String>,
     #[serde(default)]
     pub limits: TypeLimits,
+    /// Never null: its type is a `NOT NULL` domain, or its comment says `@notNull`
+    /// (PostgreSQL has no `NOT NULL` for composite attributes). Non-null in the object type
+    /// and required in the input type.
+    #[serde(default)]
+    pub not_null: bool,
+    /// The elements of an array attribute are never null (`@notNull`): `[T!]`.
+    #[serde(default)]
+    pub elements_not_null: bool,
+}
+
+impl CompositeAttribute {
+    /// The attribute's GraphQL type, in the object (`input: false`) or the input type.
+    pub fn graphql_type(&self, catalog: &DatabaseCatalog, input: bool) -> String {
+        let ty = catalog.graphql_type(&self.pg_type, self.enum_key.as_deref(), input);
+        let ty = if self.elements_not_null {
+            non_null_elements(ty)
+        } else {
+            ty
+        };
+        if self.not_null {
+            format!("{ty}!")
+        } else {
+            ty
+        }
+    }
+}
+
+/// `[T]` -> `[T!]`: a list type whose elements are never null (other types are unchanged).
+pub fn non_null_elements(ty: String) -> String {
+    match ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+        Some(elem) if !elem.ends_with('!') => format!("[{elem}!]"),
+        _ => ty,
+    }
 }
 
 /// A composite type used by some column: a GraphQL object type and a matching input type.
@@ -640,6 +673,9 @@ pub struct ColumnMetadata {
     /// key. A global ID of another type is refused.
     #[serde(default)]
     pub node_types: Vec<String>,
+    /// The elements of an array column are never null (`@notNull` in its comment): `[T!]`.
+    #[serde(default)]
+    pub elements_not_null: bool,
 }
 
 impl ColumnMetadata {
@@ -1227,6 +1263,7 @@ impl FunctionArgument {
             readonly: false,
             domain: None,
             node_types: Vec::new(),
+            elements_not_null: false,
         }
     }
 
@@ -1310,6 +1347,10 @@ pub struct FunctionMetadata {
     /// Why the function's fields are deprecated.
     #[serde(default)]
     pub deprecation: Option<String>,
+    /// Never returns null (`@notNull` in its comment): its result, and each element of a set
+    /// or an array it returns, is non-null.
+    #[serde(default)]
+    pub not_null: bool,
 }
 
 impl FunctionMetadata {
@@ -2454,7 +2495,12 @@ impl DatabaseCatalog {
         if let Some(d) = col.domain.as_deref().and_then(|k| self.find_domain(k)) {
             return d.type_name.clone();
         }
-        self.graphql_type(&col.pg_type, col.enum_key.as_deref(), input)
+        let ty = self.graphql_type(&col.pg_type, col.enum_key.as_deref(), input);
+        if col.elements_not_null {
+            non_null_elements(ty)
+        } else {
+            ty
+        }
     }
 
     pub fn find_domain(&self, key: &str) -> Option<&DomainMetadata> {
@@ -3997,9 +4043,10 @@ pub fn graphql_type_name(value: &str) -> String {
 
 /// Hints in an SQL comment, each on a line of its own: `@name <GraphQL name>` names the
 /// object in the schema, `@deprecated [reason]` deprecates its fields, `@primaryKey <columns>`
-/// declares the key of a relation without one (a view, a foreign table). Optional, and an
-/// alternative to the config (which wins over them): versioned with the migrations that
-/// create the objects.
+/// declares the key of a relation without one (a view, a foreign table), `@notNull` declares a
+/// value that is never null where PostgreSQL cannot say so (a view's column, a composite
+/// type's attribute, a function's result). Optional, and an alternative to the config (which
+/// wins over them): versioned with the migrations that create the objects.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommentHints {
     /// The comment without its hint lines (`None` if nothing is left).
@@ -4008,6 +4055,8 @@ pub struct CommentHints {
     pub deprecated: Option<String>,
     /// `@primaryKey a, b`: column names (empty without the hint).
     pub primary_key: Vec<String>,
+    /// `@notNull`: the value (and each element of an array or a set) is never null.
+    pub not_null: bool,
 }
 
 impl CommentHints {
@@ -4035,6 +4084,8 @@ impl CommentHints {
                 .filter(|n| is_graphql_name(n))
             {
                 hints.name = Some(name.to_string());
+            } else if trimmed == "@notNull" {
+                hints.not_null = true;
             } else if let Some(columns) = trimmed.strip_prefix("@primaryKey ") {
                 hints.primary_key = columns
                     .split(|c: char| c == ',' || c.is_whitespace())
@@ -4052,8 +4103,9 @@ impl CommentHints {
 }
 
 impl DatabaseCatalog {
-    /// Applies the `@name` / `@deprecated` hints of tables', columns', functions' and types'
-    /// comments (see [`CommentHints`]), before default names are assigned.
+    /// Applies the `@name` / `@deprecated` / `@notNull` hints of tables', columns', functions',
+    /// types' and composite attributes' comments (see [`CommentHints`]), before default names
+    /// are assigned.
     pub fn apply_comment_hints(&mut self) {
         for t in &mut self.tables {
             let hints = CommentHints::parse(t.description.as_deref());
@@ -4069,6 +4121,10 @@ impl DatabaseCatalog {
                     c.field_name = name;
                 }
                 c.deprecation = hints.deprecated;
+                if hints.not_null {
+                    c.is_nullable = false;
+                    c.elements_not_null = c.pg_type.is_array();
+                }
             }
         }
         for f in &mut self.functions {
@@ -4082,12 +4138,24 @@ impl DatabaseCatalog {
                 }
             }
             f.deprecation = hints.deprecated;
+            f.not_null = hints.not_null;
         }
         for c in &mut self.composites {
             let hints = CommentHints::parse(c.description.as_deref());
             c.description = hints.description;
             if let Some(name) = hints.name {
                 c.type_name = name;
+            }
+            for a in &mut c.attributes {
+                let hints = CommentHints::parse(a.description.as_deref());
+                a.description = hints.description;
+                if let Some(name) = hints.name {
+                    a.field_name = name;
+                }
+                if hints.not_null {
+                    a.not_null = true;
+                    a.elements_not_null = a.pg_type.is_array();
+                }
             }
         }
         for e in &mut self.enums {
@@ -4377,6 +4445,29 @@ mod naming_tests {
             deprecated_directive(Some("say \"no\"")),
             " @deprecated(reason: \"say \\\"no\\\"\")"
         );
+    }
+
+    #[test]
+    fn not_null_hint() {
+        let hints = CommentHints::parse(Some("The total.\n  @notNull  "));
+        assert!(hints.not_null);
+        assert_eq!(hints.description.as_deref(), Some("The total."));
+        // Only the bare tag on a line of its own
+        for comment in ["@notNullable", "Never @notNull", "@notnull"] {
+            let hints = CommentHints::parse(Some(comment));
+            assert!(!hints.not_null, "{comment}");
+            assert_eq!(hints.description.as_deref(), Some(comment));
+        }
+    }
+
+    #[test]
+    fn list_elements_made_non_null() {
+        assert_eq!(non_null_elements("[String]".into()), "[String!]");
+        assert_eq!(non_null_elements("[Line]".into()), "[Line!]");
+        // Already non-null elements, nested lists (only the outer one), and non-lists
+        assert_eq!(non_null_elements("[Float!]".into()), "[Float!]");
+        assert_eq!(non_null_elements("[[Int]]".into()), "[[Int]!]");
+        assert_eq!(non_null_elements("String".into()), "String");
     }
 
     #[test]

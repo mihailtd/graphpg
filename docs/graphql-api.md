@@ -7,7 +7,7 @@ What the generated schema lets clients do. For how database objects map to types
 Named fragments, inline fragments and variables are supported at every level.
 
 - **Fragments** (`...Name`, `... on Type`) are flattened into the same query: spreads on `Query`, `Mutation`, the `Node` interface and concrete types compile into the lateral joins of one SQL statement, identical fields across spreads are merged, and cycles are rejected.
-- **Variables** become SQL parameters wherever they appear: lookup keys (`customer(id: $id)`), pagination (`first`, `after`, `offset`), `condition` and `filter` objects, `orderBy`, and mutation `input`s. An omitted variable takes the default declared in the operation (`query Q($limit: Int = 10)`).
+- **Variables** become SQL parameters wherever they appear: lookup keys (`customer(id: $id)`), pagination (`first`, `after`, `offset`), `condition` and `filter` objects, `orderBy`, and mutation `input`s. An omitted variable takes the default declared in the operation (`query Q($limit: Int = 10)`). Values are checked against the variables' declared types before anything runs, as the spec's variable coercion requires: a required variable left out, a value of the wrong type, a field an input type does not have, or a required input field left out or `null` is a `400` with a `BAD_USER_INPUT` error.
 
 ## Pagination and `orderBy`
 

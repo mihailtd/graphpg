@@ -987,6 +987,7 @@ impl<'a> CatalogInspector<'a> {
                     .get::<_, Option<String>>(13)
                     .filter(|_| pg_type.is_scalar_base()),
                 node_types: Vec::new(),
+                elements_not_null: false,
                 pg_type,
             });
         }
@@ -1297,7 +1298,8 @@ impl<'a> CatalogInspector<'a> {
             let query = format!(
                 "SELECT format('%I.%I', tn.nspname, ct.typname), ct.typname::text, obj_description(ct.oid, 'pg_type'),
                         a.attname::text, col_description(c.oid, a.attnum), {TYPE_COLUMNS},
-                        CASE WHEN a.atttypmod < 0 AND t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END
+                        CASE WHEN a.atttypmod < 0 AND t.typtype = 'd' THEN t.typtypmod ELSE a.atttypmod END,
+                        t.typnotnull
                  FROM pg_type ct
                  JOIN pg_namespace tn ON tn.oid = ct.typnamespace
                  JOIN pg_class c ON c.oid = ct.typrelid AND c.relkind = 'c'
@@ -1330,6 +1332,9 @@ impl<'a> CatalogInspector<'a> {
                         pg_type,
                         field_name: String::new(),
                         description: row.get(4),
+                        // A `NOT NULL` domain (`@notNull` in the comment is applied later)
+                        not_null: row.get(12),
+                        elements_not_null: false,
                     });
             }
             // Keep the types reachable from columns (composite attributes may nest others)
@@ -1596,6 +1601,7 @@ impl<'a> CatalogInspector<'a> {
                 parent_arguments,
                 row_argument: row_table.is_some(),
                 deprecation: None,
+                not_null: false,
             });
         }
         Ok(())
@@ -1611,9 +1617,14 @@ impl<'a> CatalogInspector<'a> {
         schema_names: &[&str],
         catalog: &mut DatabaseCatalog,
     ) -> Result<(), CatalogError> {
-        let set_key = |table: &mut TableMetadata, key: Vec<String>| {
+        // A declared key, or a simple view's base table's, is never null; a materialized
+        // view's unique index allows nulls, so its columns keep their nullability.
+        let set_key = |table: &mut TableMetadata, key: Vec<String>, not_null: bool| {
             for c in &mut table.columns {
                 c.is_primary_key = key.contains(&c.name);
+                if c.is_primary_key && not_null {
+                    c.is_nullable = false;
+                }
             }
             table.primary_key = key;
         };
@@ -1623,7 +1634,7 @@ impl<'a> CatalogInspector<'a> {
             }
             let declared = CommentHints::parse(table.description.as_deref()).primary_key;
             if !declared.is_empty() && declared.iter().all(|c| table.get_column(c).is_some()) {
-                set_key(table, declared);
+                set_key(table, declared, true);
             }
         }
 
@@ -1652,7 +1663,7 @@ impl<'a> CatalogInspector<'a> {
                 .iter_mut()
                 .find(|t| t.schema == schema && t.name == name && t.primary_key.is_empty())
             {
-                set_key(t, key);
+                set_key(t, key, false);
             }
         }
 
@@ -1739,16 +1750,24 @@ impl<'a> CatalogInspector<'a> {
         loop {
             let mut changed = false;
             views.retain(|(schema, name, base_schema, base_name, columns)| {
+                // With whether its columns are never null: a primary key's are, an inner
+                // view's are as that view's are
                 let key = catalog
                     .find_table(base_schema, base_name)
-                    .map(|t| t.primary_key.clone())
-                    .filter(|k| !k.is_empty())
+                    .filter(|t| !t.primary_key.is_empty())
+                    .map(|t| {
+                        let not_null = t
+                            .primary_key
+                            .iter()
+                            .all(|k| t.get_column(k).is_some_and(|c| !c.is_nullable));
+                        (t.primary_key.clone(), not_null)
+                    })
                     .or_else(|| {
                         base_keys
                             .get(&(base_schema.clone(), base_name.clone()))
-                            .cloned()
+                            .map(|k| (k.clone(), true))
                     });
-                let Some(key) = key else {
+                let Some((key, key_not_null)) = key else {
                     return true;
                 };
                 let view_key: Option<Vec<String>> = key
@@ -1763,7 +1782,7 @@ impl<'a> CatalogInspector<'a> {
                         .find(|t| t.schema == *schema && t.name == *name),
                 ) {
                     if t.primary_key.is_empty() {
-                        set_key(t, view_key);
+                        set_key(t, view_key, key_not_null);
                         changed = true;
                     }
                 }

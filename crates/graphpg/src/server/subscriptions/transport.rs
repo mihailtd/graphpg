@@ -298,6 +298,13 @@ fn prepare(state: &ServerState, req: &GraphQLRequest) -> Result<Prepared, Reject
     if operation.operation_type != OperationType::Subscription {
         return Ok(Prepared::Other);
     }
+    crate::server::http::check_variables(
+        &state.current_schema(),
+        &doc,
+        operation,
+        req.variables.as_ref(),
+    )
+    .map_err(|message| Rejection::new(StatusCode::BAD_REQUEST, "BAD_USER_INPUT", message))?;
     compile(
         state,
         &query,

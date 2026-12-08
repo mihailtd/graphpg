@@ -160,6 +160,8 @@ PL/pgSQL bodies are always text: test them, or call them from tests that run aft
 
 **JSON columns.** A `jsonb` column is `JSON` in GraphQL and an untyped value in OpenAPI. Give structured values a composite type or a domain when their shape matters to the client.
 
+**Values PostgreSQL cannot declare `NOT NULL`.** A composite type's attributes, a view's columns and a function's result are nullable in the schema, so the generated types are `T | null` and every client checks for a `null` that may never come. Declare the ones that are never null with `@notNull` in their comment ([nullability](nullability.md)): they become `T`, and the hinted input fields required.
+
 ## In CI and production
 
 The exported files belong in the repository. `graphpg schema export --check` fails CI when they are out of date, so a migration cannot merge without the contract it produces, and the client code that compiled against it. In production, `export.pin: fail` (the default) refuses to start on a database that does not match the files ([pinned schemas](configuration.md#pinned-schemas)).

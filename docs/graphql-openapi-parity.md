@@ -16,6 +16,7 @@ The OpenAPI side is the REST API (`/rest`) and its generated OpenAPI 3.1 documen
 | Column types: enums, composites, ranges, multiranges, arrays, domains, `ltree`, `vector`, PostGIS | typed scalars and inputs | JSON Schema per type (`docs/schema-mapping.md#rest-and-openapi`) |
 | Generated columns | read-only fields, left out of inputs | read-only, left out of write bodies |
 | Comments, `@deprecated` | descriptions, `@deprecated` | descriptions, `deprecated: true` |
+| `NOT NULL`, `NOT NULL` domains, declared keys, `@notNull` ([nullability](nullability.md)) | non-null types (`T!`, `[T!]!`), required input fields | non-nullable schemas, `required` properties |
 | `pg_trgm`, `pgvector`, BM25 (ParadeDB), `tsvector`, PostGIS indexes → search | `<list>FuzzySearch`, `SemanticSearch`, `Bm25Search`, `HybridSearch`, `FullTextSearch`, `NearestSearch`, `globalSearch` | `POST /{resource}/search/{method}`, `/rest/search`; one endpoint per method the indexes support |
 | Single Table Inheritance (discriminator, `CHECK`/enum) | interface + concrete types | `oneOf` + `discriminator` |
 | Table-per-type (CTI: `INHERITS`, shared primary keys) | interface + concrete types | `__typename` + subtype columns; `oneOf` + `discriminator`; subtype columns in `filter` / `order` |

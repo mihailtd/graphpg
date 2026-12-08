@@ -239,7 +239,7 @@ fn token(sub: &str) -> String {
     jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &json!({ "iss": ISSUER, "aud": AUDIENCE, "exp": exp, "sub": sub }),
-        &EncodingKey::from_secret(SECRET.as_bytes()),
+        &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
     )
     .unwrap()
 }

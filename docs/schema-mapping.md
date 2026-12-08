@@ -46,7 +46,7 @@ ALTER TABLE customers ADD COLUMN billing_address address;
 ```
 
 1. **Detection.** Columns whose type (or domain base type) has `pg_type.typtype = 'c'` are composite. Attributes come from `pg_attribute`, including nested composites, enums and arrays. Only types used by the schema's columns are exposed; they may live in any schema.
-2. **GraphQL.** An object type and an input type per composite, attributes in camelCase and all nullable (PostgreSQL cannot declare an attribute `NOT NULL`):
+2. **GraphQL.** An object type and an input type per composite, attributes in camelCase and nullable unless declared otherwise (PostgreSQL cannot declare an attribute `NOT NULL`; see [values that are never null](#values-that-are-never-null)):
    ```graphql
    type Address { street: String, city: String, postalCode: String, country: String }
    input AddressInput { street: String, city: String, postalCode: String, country: String }
@@ -65,6 +65,17 @@ ALTER TABLE customers ADD COLUMN billing_address address;
    VALUES (..., json_populate_record(NULL::"public"."address", $5::text::json))
    ```
 5. **Not yet:** filters on composite attributes.
+
+### Values that are never null
+
+PostgreSQL has no `NOT NULL` for a composite type's attributes, so they are nullable unless their type is a `NOT NULL` domain. Declare the others with `@notNull` in the attribute's comment: non-null in the object type, required in the input type, and, on an array, its elements too.
+
+```sql
+COMMENT ON COLUMN invoice_line.title IS '@notNull';   -- title: String! in InvoiceLine and InvoiceLineInput
+COMMENT ON COLUMN invoice_total.lines IS '@notNull';  -- lines: [InvoiceLine!]!
+```
+
+The same hint applies to a view's columns and a function's result. [Nullability](nullability.md) lists how every value is typed, what is checked and what is not.
 
 ## Range types
 
@@ -178,6 +189,7 @@ Auto-CRUD cannot express every piece of business logic, so any SQL function beco
 | `void` | — | `resetScores: Boolean` |
 
 - **Arguments** are typed like columns (enums, composites as `<Type>Input`, arrays, `BigInt`...). Those with a default are optional. Key-like ones (`uuid`, or named `*_id`) are `ID`s and also take Relay IDs.
+- **Results** are nullable, since a function may return `NULL`. `@notNull` in the function's comment makes a result that never is non-null: `saveInvoice: InvoiceTotal!`, `[Int!]!` for a set (see [nullability](nullability.md)).
 - **Connections over a function** get the table's `condition`, `filter` and `orderBy`, and cursor pagination. Without an `orderBy`, rows keep the order the function returns them in (a search's ranking, for example), and cursors page through that order.
 - **Mutations** run in the operation's transaction, one after another like every mutation field. Rows of a table with a key are read back by key in a statement of their own, so their relations reflect what the function wrote.
 - **Not exposed:** procedures, aggregate and window functions, trigger and other handler functions, variadic and polymorphic (`anyelement`) functions, functions the role cannot `EXECUTE`, and functions taking rows of a table other than as their first argument. Of overloaded functions (same name), the first one created is exposed.

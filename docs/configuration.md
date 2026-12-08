@@ -26,14 +26,14 @@ graphpg export-config-schema --out graphpg.schema.json
 docker run -p 4000:4000 \
   -e DATABASE_URL=postgres://user:pass@db/mydb \
   -v "$PWD/graphpg.yaml:/app/graphpg.yaml:ro" \
-  ghcr.io/mihailtd/graphpg:1.4.1
+  ghcr.io/mihailtd/graphpg:1.5.0
 ```
 
 The image is a statically linked binary on `gcr.io/distroless/static`: no shell, no package manager, CA certificates, and a non-root user (UID 65532). graphpg reads `graphpg.yaml` from the working directory, `/app`. Because there is no shell or `curl` in the image, probe `GET /health` from outside (a Kubernetes `httpGet` probe, or your load balancer) rather than with a `HEALTHCHECK` command. The container stops cleanly on `SIGTERM`.
 
 | Tag | Moves | Use for |
 | :--- | :--- | :--- |
-| `1.4.1` | never | Pinning a release |
+| `1.5.0` | never | Pinning a release |
 | `1.4`, `1` | with each patch / minor release | Following a release line |
 | `latest` | with each (non-prerelease) release | Trying it out |
 | `sha-<short hash>` | never | One exact commit of `main` |
@@ -422,6 +422,7 @@ Optional lines in SQL comments, versioned with your migrations:
 - `@name <GraphQLName>` names a table's type, a column's field, a function's field or a type.
 - `@deprecated [reason]` deprecates a column's field, a function's fields, or a table's root fields and the relation fields leading to it.
 - `@primaryKey <column>[, <column>...]` declares the key of a relation without one: a view, a materialized view or a foreign table (`COMMENT ON VIEW programme_adherence IS '@primaryKey patient_id'`). See [keys of views](views.md#keys).
+- `@notNull` declares a value that is never null where PostgreSQL cannot: a view's column, a composite type's attribute, a function's result (`COMMENT ON COLUMN invoice_total.amount IS '@notNull'`). See [nullability](nullability.md).
 
 The config (`deprecated:` and `primary_key:` on entities, columns and functions) wins over comment hints. A table or column's SQL comment is also its GraphQL description.
 
