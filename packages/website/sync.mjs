@@ -2,9 +2,13 @@
 // README.md (the introduction) and CHANGELOG.md. Links are rewritten for the site: links between
 // the copied pages stay relative, links to the rest of the repository go to GitHub. It also writes
 // the release data the home page shows (src/.vitepress/release.json). Run before every build.
+// Each page's search title and description come from seo.mjs, and its last-updated date from the
+// git history of its source (the copies are untracked, so VitePress cannot find one itself).
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { seo } from "./seo.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -66,19 +70,39 @@ function firstParagraph(markdown) {
     .replace(/^---\n[\s\S]*?\n---\n/, "")
     .split(/\n{2,}/)
     .map((block) => block.trim())
-    .find((block) => block && !/^(#|>|\||```|~~~|!\[|<|-|\*|\d+\.)/.test(block));
+    // a paragraph ending in ":" only introduces a list or a code block: not a description
+    .find((block) => block && !/^(#|>|\||```|~~~|!\[|<|-|\*|\d+\.)/.test(block) && !/:$/.test(block));
   if (!paragraph) return undefined;
   const text = paragraph
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[`*_]/g, "")
+    .replace(/[`*]/g, "")
+    // _emphasis_, but not the underscores of identifiers such as pg_class
+    .replace(/(^|[^\w])_([^_]+)_(?![\w])/g, "$1$2")
     .replace(/\s+/g, " ")
     .trim();
   if (text.length <= 160) return text;
   return `${text.slice(0, text.lastIndexOf(" ", 157))}…`;
 }
 
+// The time of the last commit that changed a file, as an ISO 8601 timestamp, or undefined outside a
+// git checkout. CI checks out the full history (fetch-depth: 0) so this is the real date.
+function lastCommit(path) {
+  try {
+    return (
+      execFileSync("git", ["log", "-1", "--format=%cI", "--", path], { cwd: root, encoding: "utf8" }).trim() ||
+      undefined
+    );
+  } catch {
+    return undefined;
+  }
+}
+
 function frontmatter(fields) {
-  const lines = Object.entries(fields).map(([k, v]) => `${k}: ${JSON.stringify(v)}`);
+  // a Date is written unquoted so YAML reads it as a timestamp (VitePress then uses it for the
+  // page's last-updated date and the sitemap's <lastmod>)
+  const lines = Object.entries(fields).map(
+    ([k, v]) => `${k}: ${v instanceof Date ? v.toISOString() : JSON.stringify(v)}`,
+  );
   return `---\n${lines.join("\n")}\n---\n\n`;
 }
 
@@ -88,14 +112,21 @@ mkdirSync(join(src, "docs"), { recursive: true });
 for (const [from, to] of pages) {
   let markdown = readFileSync(join(root, from), "utf8");
   const fields = { source: from };
-  const description = firstParagraph(from === "README.md" ? markdown.replace(/^[\s\S]*?^# graphpg\n/m, "") : markdown);
+  const description =
+    seo[from]?.description ??
+    firstParagraph(from === "README.md" ? markdown.replace(/^[\s\S]*?^# graphpg\n/m, "") : markdown);
   if (description) fields.description = description;
+  if (!seo[from]) console.warn(`sync: ${from} has no entry in seo.mjs; its title and description are derived`);
+  const updated = lastCommit(from);
+  if (updated) fields.lastUpdated = new Date(updated);
   if (from === "README.md") {
     // The introduction: the README without its title and cover image, which the site's home
     // page already shows.
     markdown = markdown.replace(/^[\s\S]*?^# graphpg\n/m, "# Introduction\n");
     fields.title = "Introduction";
   }
+  // the <title> only: the page keeps its own heading
+  if (seo[from]?.title) fields.title = seo[from].title;
   writeFileSync(join(src, to), frontmatter(fields) + rewriteLinks(markdown, from));
 }
 

@@ -11,6 +11,7 @@ fileGroups:
     - "!src/.vitepress/cache/**/*"
     - "!src/.vitepress/dist/**/*"
     - sync.mjs
+    - seo.mjs
     - package.json
 
 tasks:

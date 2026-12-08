@@ -91,8 +91,9 @@ const structuredData = {
 
 export default defineConfig({
   title: "graphpg",
-  // page titles carry what graphpg is, so a search result reads on its own ("REST API | graphpg …")
-  titleTemplate: ":title | graphpg: GraphQL and REST for PostgreSQL",
+  // page titles (seo.mjs) already say what the page is about; a short suffix keeps them whole in
+  // search results, which cut titles at about 60 characters
+  titleTemplate: ":title | graphpg",
   description,
   base,
   cleanUrls: true,
@@ -130,7 +131,43 @@ export default defineConfig({
   transformHead({ pageData, title, description: pageDescription }) {
     const path = pageData.relativePath.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, "");
     const url = `${siteUrl}${path}`;
+    const head: [string, Record<string, string>, string?][] = [];
+    // documentation pages: a breadcrumb trail (Home › Docs › page) and the page as a TechArticle
+    if (path !== "") {
+      const crumbs = [{ name: "graphpg", item: siteUrl }];
+      if (path.startsWith("docs/") && path !== "docs/") crumbs.push({ name: "Docs", item: `${siteUrl}docs/` });
+      crumbs.push({ name: pageData.frontmatter.title ?? pageData.title, item: url });
+      const modified = pageData.lastUpdated ? new Date(pageData.lastUpdated).toISOString() : undefined;
+      head.push([
+        "script",
+        { type: "application/ld+json" },
+        JSON.stringify({
+          "@context": "https://schema.org",
+          "@graph": [
+            {
+              "@type": "BreadcrumbList",
+              itemListElement: crumbs.map((crumb, i) => ({ "@type": "ListItem", position: i + 1, ...crumb })),
+            },
+            {
+              "@type": "TechArticle",
+              "@id": `${url}#article`,
+              headline: pageData.frontmatter.title ?? pageData.title,
+              description: pageDescription,
+              url,
+              ...(modified ? { dateModified: modified } : {}),
+              image: `${siteUrl}og.png`,
+              inLanguage: "en",
+              author: { "@id": "https://mihai.ltd/#person" },
+              publisher: { "@id": "https://innovi.pro/#organization" },
+              isPartOf: { "@id": `${siteOrigin}/#website` },
+              about: { "@id": `${siteOrigin}/#software` },
+            },
+          ],
+        }),
+      ]);
+    }
     return [
+      ...head,
       ["link", { rel: "canonical", href: url }],
       ["meta", { property: "og:url", content: url }],
       ["meta", { property: "og:title", content: title }],
