@@ -1,8 +1,21 @@
-# Comparison
+# Comparison: graphpg, PostGraphile, Hasura and PostgREST
 
 graphpg serves a **GraphQL** API and a **REST** API (with an OpenAPI 3.1 description) from the same PostgreSQL schema. This page compares each side with the tools you would otherwise choose: [PostGraphile](#compared-with-other-graphql-tools) and Hasura for GraphQL, [PostgREST](#compared-with-postgrest) for REST. It lists what each one does so you can choose; it is not a ranking. The other tools are mature and, in several areas, broader than graphpg.
 
 > The columns for other tools reflect their documented behaviour at the time of writing (October 2026; PostgREST from [docs.postgrest.org](https://docs.postgrest.org/en/stable/), see [sources](#sources)) and may be out of date. Check their documentation for the version you would use. Where graphpg has no equivalent, the table says so.
+
+## GraphQL vs PostgreSQL
+
+GraphQL and PostgreSQL are not alternatives: they sit at different layers, and are often used together. **PostgreSQL** is a relational database. It stores the data and enforces keys, constraints and Row-Level Security, and you query it in SQL. **GraphQL** is a query language for APIs. Clients ask a server for exactly the fields they need over HTTP, and the server decides where the data comes from. REST and gRPC are other ways to build that API layer.
+
+| | PostgreSQL | GraphQL | REST (OpenAPI) |
+| :--- | :--- | :--- | :--- |
+| What it is | A relational database | A query language and runtime for APIs | An API style over HTTP resources |
+| Who talks to it | Servers, over the PostgreSQL protocol | Browsers, apps and agents, over HTTP | Browsers, apps and agents, over HTTP |
+| Language | SQL | GraphQL operations, typed by an SDL schema | HTTP methods and URLs, typed by an OpenAPI document |
+| Stores data | Yes | No: resolves fields from a source | No |
+
+A GraphQL server in front of PostgreSQL needs a schema and resolvers that translate each request into SQL. Tools like graphpg, PostGraphile and Hasura generate both from the database, so tables, keys and functions become GraphQL types and fields without hand-written resolvers. graphpg also serves a REST API from the same schema. The rest of this page compares those tools.
 
 ## Compared with other GraphQL tools
 
