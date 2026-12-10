@@ -443,6 +443,9 @@ impl Hub {
                     return None;
                 }
             };
+            // Discarded if dropped inside a transaction: a subscribe whose client went away
+            // is cancelled while its first result runs
+            let client = crate::execution::engine::PanicSafe::new(client);
             Some(run_share(state, &client, share).await)
         });
         let results: Vec<_> = futures::future::join_all(runs).await;
@@ -491,12 +494,13 @@ impl Hub {
 /// statements; each claims' statements inside the savepoint, rolled back after them.
 async fn run_share(
     state: &ServerState,
-    client: &deadpool_postgres::Object,
+    client: &crate::execution::engine::PanicSafe,
     jobs: Vec<Job>,
 ) -> Vec<(Vec<u64>, Outcome)> {
     let mut out = Vec::new();
     let mut queue: std::collections::VecDeque<Job> = jobs.into();
     while !queue.is_empty() {
+        client.transaction_open();
         if let Err(err) = client
             .batch_execute(&format!("BEGIN; SAVEPOINT {SAVEPOINT}"))
             .await
@@ -570,16 +574,18 @@ async fn run_share(
         }
         let end = if broken { "ROLLBACK" } else { "COMMIT" };
         if client.batch_execute(end).await.is_err() {
-            // The connection is not reused (deadpool checks it) and the rest is tried later
+            // The connection is not reused (still marked in a transaction) and the rest is
+            // tried later
             out.extend(queue.drain(..).flat_map(retry_all));
             break;
         }
+        client.transaction_closed();
     }
     out
 }
 
 async fn rollback_to_savepoint(
-    client: &deadpool_postgres::Object,
+    client: &crate::execution::engine::PanicSafe,
 ) -> Result<(), tokio_postgres::Error> {
     client
         .batch_execute(&format!("ROLLBACK TO SAVEPOINT {SAVEPOINT}"))
@@ -595,7 +601,7 @@ fn retry_all(job: Job) -> Vec<(Vec<u64>, Outcome)> {
 
 /// Runs one statement: batched, or (a query with row count estimates) on its own.
 async fn run_job(
-    client: &deadpool_postgres::Object,
+    client: &crate::execution::engine::PanicSafe,
     job: &Job,
 ) -> Result<Vec<(Vec<u64>, Outcome)>, ExecutionError> {
     if !job.query.estimates.is_empty() {

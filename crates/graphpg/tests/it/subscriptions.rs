@@ -61,6 +61,11 @@ GRANT SELECT ON live_test.subscriptions, live_test.page_info TO live_user, live_
 GRANT SELECT ON live_test.item_names TO live_user, live_anon;
 CREATE TYPE live_test.mood AS ENUM ('happy', 'sad');
 
+-- Locked by the test of a client leaving during its first result, read by no other test
+CREATE TABLE live_test.cancel_probes (id int PRIMARY KEY);
+INSERT INTO live_test.cancel_probes VALUES (1);
+GRANT SELECT ON live_test.cancel_probes TO live_user, live_anon;
+
 -- A query field failing when an item's quantity is negative
 CREATE FUNCTION live_test.checked_total() RETURNS int LANGUAGE plpgsql STABLE AS $$
 DECLARE total int;
@@ -618,6 +623,59 @@ async fn a_failing_query_sends_its_error_once_and_recovers() {
 }
 
 /// A server on a local port, for WebSocket clients.
+/// A client that leaves while its subscription's first result runs (its request dropped
+/// inside the transaction) does not leave that transaction open on a pooled connection.
+#[tokio::test]
+async fn a_client_leaving_during_its_first_result_leaves_no_transaction_open() {
+    let (app, _state) = app().await;
+    let count = |sql: &'static str| async move {
+        let row = client().await.query_one(sql, &[]).await.unwrap();
+        row.get::<_, i64>(0)
+    };
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE wait_event_type = 'Lock' AND query LIKE '%cancel_probes%' \
+                   AND pid <> pg_backend_pid()";
+    let idle_in_transaction = "SELECT count(*) FROM pg_stat_activity \
+                               WHERE state LIKE 'idle in transaction%' \
+                               AND query LIKE '%cancel_probes%' AND pid <> pg_backend_pid()";
+
+    // The first result waits inside its transaction
+    let lock = client().await;
+    lock.batch_execute("BEGIN; LOCK TABLE live_test.cancel_probes IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let request = tokio::spawn(app.oneshot(request(
+        "subscription { cancelProbe(id: 1) { id } }",
+        json!({}),
+        "text/event-stream",
+        None,
+    )));
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while count(waiting).await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the first result never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The client leaves, then the lock is released
+    request.abort();
+    let _ = request.await;
+    lock.batch_execute("COMMIT").await.unwrap();
+
+    while count(waiting).await > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The abandoned statement ends: its connection is closed, not kept in the transaction
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        count(idle_in_transaction).await,
+        0,
+        "a pooled connection was left idle in the abandoned transaction"
+    );
+}
+
 async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -311,18 +311,39 @@ impl Connection for deadpool_postgres::ClientWrapper {
     }
 }
 
-/// A pooled connection discarded, not returned to the pool, when dropped by a panicking task:
-/// it may be inside a transaction holding a request's role and claims, which the next
-/// request on it would run in.
-pub struct PanicSafe(Option<deadpool_postgres::Object>);
+/// A pooled connection discarded, not returned to the pool, when dropped by a panicking task,
+/// or dropped (its future cancelled: a client that went away) between
+/// [`PanicSafe::transaction_open`] and [`PanicSafe::transaction_closed`]: it may be inside a
+/// transaction holding a request's role and claims, which the next request on it would run in.
+/// The pool's fast recycling does not look at the transaction state.
+pub struct PanicSafe {
+    client: Option<deadpool_postgres::Object>,
+    in_transaction: std::sync::atomic::AtomicBool,
+}
 
 impl PanicSafe {
     pub fn new(client: deadpool_postgres::Object) -> Self {
-        Self(Some(client))
+        Self {
+            client: Some(client),
+            in_transaction: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn into_inner(mut self) -> deadpool_postgres::Object {
-        self.0.take().expect("a connection until dropped")
+        self.client.take().expect("a connection until dropped")
+    }
+
+    /// A transaction is (about to be) opened: dropped from now on, the connection is discarded.
+    /// Call it before sending `BEGIN`, which may run even if its answer is never read.
+    pub fn transaction_open(&self) {
+        self.in_transaction
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The transaction ended (`COMMIT` or `ROLLBACK` succeeded): the connection may be reused.
+    pub fn transaction_closed(&self) {
+        self.in_transaction
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -330,14 +351,14 @@ impl std::ops::Deref for PanicSafe {
     type Target = deadpool_postgres::ClientWrapper;
 
     fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("a connection until dropped")
+        self.client.as_ref().expect("a connection until dropped")
     }
 }
 
 impl Drop for PanicSafe {
     fn drop(&mut self) {
-        if let Some(client) = self.0.take() {
-            if std::thread::panicking() {
+        if let Some(client) = self.client.take() {
+            if std::thread::panicking() || *self.in_transaction.get_mut() {
                 drop(deadpool_postgres::Object::take(client));
             }
         }
