@@ -96,3 +96,38 @@ async fn a_request_whose_connection_ends_is_unavailable() {
         .await
         .unwrap();
 }
+
+/// A connection dropped (its future cancelled) inside a transaction it was marked as in is
+/// discarded; one whose transaction ended goes back to the pool.
+#[tokio::test]
+async fn a_connection_dropped_inside_a_marked_transaction_is_discarded() {
+    let pool = create_pool(common::db_url(), 1).expect("pool");
+    let client = PanicSafe::new(pool.get().await.expect("connection"));
+    client.transaction_open();
+    client
+        .batch_execute("BEGIN; SELECT set_config('request.jwt.claim.sub', 'alice', true)")
+        .await
+        .unwrap();
+    drop(client);
+
+    let next = PanicSafe::new(pool.get().await.expect("a connection"));
+    let row = next
+        .query_one("SELECT current_setting('request.jwt.claim.sub', true)", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Option<String>>(0).unwrap_or_default(), "");
+
+    // Ended: kept
+    next.transaction_open();
+    next.batch_execute("BEGIN; SELECT set_config('application_name', 'kept', true); COMMIT")
+        .await
+        .unwrap();
+    next.transaction_closed();
+    next.batch_execute("SET application_name = 'kept'")
+        .await
+        .unwrap();
+    drop(next);
+    let again = pool.get().await.expect("a connection");
+    let row = again.query_one("SHOW application_name", &[]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), "kept");
+}
