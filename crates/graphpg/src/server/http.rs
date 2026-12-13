@@ -919,20 +919,30 @@ pub fn create_pool_with(
 ) -> Result<Pool, CreatePoolError> {
     let mut cfg = deadpool_postgres::Config::new();
     cfg.url = Some(database_url.to_string());
-    if let Some(timeout) = statement_timeout {
-        cfg.options = Some(format!("-c statement_timeout={}", timeout.as_millis()));
-    }
     cfg.manager = Some(ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     });
     cfg.pool = Some(PoolConfig::new(max_size));
+    // The timeout is set last, once the connection's setup has run: it is for requests. Set
+    // when connecting (`-c statement_timeout`), it also bound the setup, and a setup slowed
+    // past it (a busy server, a lock on the catalog, an extension's loader reading
+    // `pg_extension` on the first statement) failed the request that opened the connection.
+    let setup: std::sync::Arc<str> = match statement_timeout {
+        Some(timeout) => format!(
+            "{EXTENSION_SEARCH_PATH}; SET statement_timeout = {}",
+            timeout.as_millis()
+        )
+        .into(),
+        None => EXTENSION_SEARCH_PATH.into(),
+    };
     cfg.builder(NoTls)
         .map_err(CreatePoolError::Config)?
         .runtime(Runtime::Tokio1)
-        .post_create(deadpool_postgres::Hook::async_fn(|client, _| {
+        .post_create(deadpool_postgres::Hook::async_fn(move |client, _| {
+            let setup = setup.clone();
             Box::pin(async move {
                 client
-                    .batch_execute(EXTENSION_SEARCH_PATH)
+                    .batch_execute(&setup)
                     .await
                     .map_err(deadpool_postgres::HookError::Backend)
             })
