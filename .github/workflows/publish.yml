@@ -3,9 +3,12 @@
 #   push to main      ->  ghcr.io/<owner>/graphpg:sha-<short hash>  and  :edge
 #   push tag vX.Y.Z   ->  :X.Y.Z, :X.Y, :X, :latest  (and :sha-<short hash>)
 #                         plus a GitHub Release with generated notes
+#   run by hand with an existing tag (Actions > Publish > Run workflow, from main)
+#                     ->  the same, for that tag's commit, with this workflow: the image is
+#                         tested, built and tagged again, and the Release's digest updated
 #
 # To release: bump `version` in Cargo.toml, merge to main, then tag that commit:
-#   git tag v1.5.2 && git push origin v1.5.1
+#   git tag -a v1.5.2 -m "graphpg 1.5.2" && git push origin v1.5.2
 # A tag must point at a commit on main and match the Cargo.toml version.
 name: Publish
 
@@ -13,6 +16,12 @@ on:
   push:
     branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish again (vX.Y.Z), e.g. after a broken image
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -22,37 +31,65 @@ permissions:
 # written while merges came faster than a build. A newer run waits (and replaces any older one
 # that is still waiting), so main always ends with a finished build of its latest commit.
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  # A release: a pushed tag, or one republished by hand
+  RELEASE: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   test:
+    needs: verify-tag
+    if: ${{ !cancelled() && contains(fromJSON('["success","skipped"]'), needs.verify-tag.result) }}
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.verify-tag.outputs.sha }}
     # The test job pulls the test database image from the registry
     permissions:
       contents: read
       packages: read
 
+  # Releases only. The commit published: the pushed tag's, or the republished tag's
   verify-tag:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      newest: ${{ steps.verify.outputs.newest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.TAG }}
           fetch-depth: 0
           persist-credentials: false
-      - name: The tag must be on main and match the crate version
+      - id: verify
+        name: The tag must be on main and match the crate version
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::$GITHUB_REF_NAME does not point at a commit on main"; exit 1
+          # Republished with main's workflow, not an older or a branch's one
+          if [ "$EVENT" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::run the workflow from main to republish $TAG"; exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::$TAG is not a release tag (vX.Y.Z)"; exit 1
+          fi
+          sha=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "::error::$TAG does not point at a commit on main"; exit 1
           fi
           crate="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "$crate" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"; exit 1
+          if [ "$crate" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $crate"; exit 1
           fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          # The newest release (no pre-release suffix): only then does a republish move
+          # `latest`, `X.Y` and `X`
+          newest=$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -vF -e - | head -n 1)
+          echo "newest=$([ "$newest" = "$TAG" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   # Runners: `vars.CI_RUNS_ON` (as in CI; GitHub-hosted by default) for everything but the arm64
   # build, which needs a native arm runner: `vars.ARM_RUNS_ON`, else GitHub's (free for public
@@ -70,11 +107,10 @@ jobs:
           RUNS_ON: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
           SELF_HOSTED: ${{ vars.CI_RUNS_ON != '' }}
           ARM_RUNS_ON: ${{ vars.ARM_RUNS_ON }}
-          TAG: ${{ github.ref_type == 'tag' }}
         run: |
           platforms="[{\"platform\":\"linux/amd64\",\"runner\":${RUNS_ON},\"slug\":\"amd64\"}"
           arm="${ARM_RUNS_ON}"
-          if [ -z "$arm" ] && { [ "$SELF_HOSTED" != "true" ] || [ "$TAG" = "true" ]; }; then
+          if [ -z "$arm" ] && { [ "$SELF_HOSTED" != "true" ] || [ "$RELEASE" = "true" ]; }; then
             arm='"ubuntu-24.04-arm"'
           fi
           if [ "$PRIVATE" != "true" ] && [ -n "$arm" ]; then
@@ -95,9 +131,12 @@ jobs:
     permissions:
       contents: read
       packages: write
+    env:
+      SHA: ${{ needs.verify-tag.outputs.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.SHA }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -109,6 +148,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # From the published commit (a republished tag's, not main's)
+          labels: |
+            org.opencontainers.image.version=${{ env.TAG }}
+            org.opencontainers.image.revision=${{ env.SHA }}
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -116,8 +159,8 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ github.ref_name }}
-            REVISION=${{ github.sha }}
+            VERSION=${{ env.TAG }}
+            REVISION=${{ env.SHA }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.slug }}
           cache-to: type=gha,scope=${{ matrix.slug }},mode=max
@@ -136,22 +179,26 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
+      # In the job's own temporary directory, emptied for every job: self-hosted runners keep
+      # /tmp between runs, and a fixed /tmp/digests collected earlier runs' digests, which the
+      # merge put into the image (v1.5.2's amd64 image was an older build of main)
       - name: Export the digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          DIGESTS: ${{ runner.temp }}/digests
         run: |
-          mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
+          rm -rf "$DIGESTS" && mkdir -p "$DIGESTS"
+          touch "$DIGESTS/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.slug }}
-          path: /tmp/digests/*
+          path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
 
   # Tag the per-platform images as one multi-arch image, and sign it
   merge:
-    needs: build
+    needs: [build, plan, verify-tag]
     # verify-tag is skipped on branch pushes; without this, that skip would propagate through `build` and skip the merge too
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
@@ -161,12 +208,28 @@ jobs:
       id-token: write # keyless signing with the workflow's OIDC identity
     outputs:
       digest: ${{ steps.inspect.outputs.digest }}
+    env:
+      SHA: ${{ needs.verify-tag.outputs.sha || github.sha }}
+      PLATFORMS: ${{ needs.plan.outputs.platforms }}
+      # `latest`, `X.Y` and `X`: on a pushed tag (as before), and on a republished tag only
+      # when it is the newest release, so republishing an older one moves just its own tag
+      FLOATING: ${{ github.ref_type == 'tag' || needs.verify-tag.outputs.newest == 'true' }}
     steps:
+      - run: rm -rf "$RUNNER_TEMP/digests"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: /tmp/digests
+          path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
+      - name: One image per platform built by this run
+        run: |
+          expected=$(jq length <<< "$PLATFORMS")
+          found=$(find "$RUNNER_TEMP/digests" -type f | wc -l)
+          if [ "$found" != "$expected" ]; then
+            echo "::error::$found digests for $expected platforms:"; ls -la "$RUNNER_TEMP/digests"; exit 1
+          fi
+      - id: short
+        run: echo "sha=${SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -177,15 +240,17 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          # Named from the published commit and tag (`TAG`), not the run's ref: a republished
+          # tag runs on main, which must not move `edge`
           tags: |
-            type=sha,prefix=sha-,format=short
-            type=edge,branch=main
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-          flavor: latest=auto
+            type=raw,value=sha-${{ steps.short.outputs.sha }}
+            type=edge,branch=main,enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{version}},value=${{ env.TAG }},enable=${{ env.RELEASE }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ env.FLOATING }}
+            type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ env.FLOATING }}
+          flavor: latest=${{ env.FLOATING == 'true' && !contains(env.TAG, '-') }}
       - name: Create the multi-platform image
-        working-directory: /tmp/digests
+        working-directory: ${{ runner.temp }}/digests
         run: |
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
@@ -194,8 +259,14 @@ jobs:
         run: |
           first=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           docker buildx imagetools inspect "$first"
-          digest=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}' | jq -r .digest)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          manifest=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}')
+          # Exactly the planned platforms, once each
+          have=$(jq -c '[.manifests[].platform | .os + "/" + .architecture] | sort' <<< "$manifest")
+          want=$(jq -c '[.[].platform] | sort' <<< "$PLATFORMS")
+          if [ "$have" != "$want" ]; then
+            echo "::error::the image has $have, not $want"; exit 1
+          fi
+          echo "digest=$(jq -r .digest <<< "$manifest")" >> "$GITHUB_OUTPUT"
       # cosign-installer runs envsubst (gettext-base), which GitHub's runners have and slimmer
       # self-hosted images may not
       - name: envsubst for cosign-installer
@@ -207,7 +278,7 @@ jobs:
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
   release:
-    if: github.ref_type == 'tag'
+    if: ${{ !cancelled() && needs.merge.result == 'success' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
     needs: merge
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
@@ -217,7 +288,6 @@ jobs:
       - name: Create the GitHub Release
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          TAG: ${{ github.ref_name }}
           DIGEST: ${{ needs.merge.outputs.digest }}
         with:
           script: |
@@ -241,6 +311,18 @@ jobs:
               "",
               "",
             ].join("\n");
+            // Republished: the Release exists, its notes stay and its digests change
+            const existing = await github.rest.repos
+              .getReleaseByTag({ ...context.repo, tag })
+              .then((r) => r.data, (e) => (e.status === 404 ? null : Promise.reject(e)));
+            if (existing) {
+              await github.rest.repos.updateRelease({
+                ...context.repo,
+                release_id: existing.id,
+                body: existing.body.replace(/sha256:[0-9a-f]{64}/g, digest),
+              });
+              return;
+            }
             // GitHub's generated notes ("What's Changed", contributors, the full changelog link)
             const { data: notes } = await github.rest.repos.generateReleaseNotes({
               ...context.repo,
