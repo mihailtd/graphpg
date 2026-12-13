@@ -1067,6 +1067,10 @@ async fn test_search_fields() {
                 filtered: booksSemanticSearch(vector: [1, 0.1, 0], filter: { title: { equalTo: "500 off" } }) {
                     hasMore hits { node { title } }
                 }
+                scored: booksSemanticSearch(vector: [1, 0.1, 0], minScore: 0.5) { hasMore hits { node { title } } }
+                scoredMore: booksSemanticSearch(vector: [1, 0.1, 0], minScore: 0.05, first: 1) {
+                    hasMore hits { node { title } }
+                }
                 hybrid: booksHybridSearch(query: "500 off", vector: [0, 1, 0], first: 1) { hits { score node { title } } }
                 typed: writersFuzzySearch(query: "ada lov") { hits { score node { name } } }
                 none: writersFuzzySearch(query: "zzzz") { hasMore hits { node { name } } }
@@ -1092,6 +1096,15 @@ async fn test_search_fields() {
     assert_eq!(
         data["filtered"],
         json!({ "hasMore": false, "hits": [{ "node": { "title": "500 off" } }] })
+    );
+    // `minScore`: cosine similarities to [1, 0.1, 0] are ~0.995, ~0.0995 and 0
+    assert_eq!(
+        data["scored"],
+        json!({ "hasMore": false, "hits": [{ "node": { "title": "50% off" } }] })
+    );
+    assert_eq!(
+        data["scoredMore"],
+        json!({ "hasMore": true, "hits": [{ "node": { "title": "50% off" } }] })
     );
     assert_eq!(
         data["hybrid"]["hits"][0]["node"],
@@ -1123,6 +1136,25 @@ async fn test_search_fields() {
         .sql
     };
     assert_eq!(sql(1), sql(40));
+
+    // `minScore` is applied to the ranked rows, past the limit the index scan stops at: a
+    // distance condition before it makes pgvector 1.0's iterative HNSW scans read on through
+    // the index for rows that cannot pass it
+    let doc = apollo_compiler::ExecutableDocument::parse_and_validate(
+        &env.schema,
+        "{ booksSemanticSearch(vector: [1, 0, 0], minScore: 0.5) { hits { score } } }",
+        "q.graphql",
+    )
+    .unwrap();
+    let scored = graphpg::compiler::SqlCompiler::compile(
+        &QueryPlanner::new(&env.catalog, SCHEMA).plan(&doc).unwrap(),
+    )
+    .sql;
+    let limit = scored.find("LIMIT").unwrap_or_else(|| panic!("{scored}"));
+    let floor = scored
+        .find(".__score >= ")
+        .unwrap_or_else(|| panic!("{scored}"));
+    assert!(limit < floor, "{scored}");
 
     // `first`: 10 by default, at most 50, both configurable
     let err = env

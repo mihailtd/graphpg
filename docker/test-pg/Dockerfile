@@ -3,7 +3,7 @@
 # thing. Published as ghcr.io/mihailtd/graphpg-test-pg:18 by .github/workflows/test-image.yml.
 FROM docker.io/library/postgres:18-trixie
 
-ARG PGMQ_VERSION=1.10.0
+ARG PGMQ_VERSION=1.13.2
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates gnupg make \

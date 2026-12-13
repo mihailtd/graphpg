@@ -280,6 +280,11 @@ struct Ranking {
     direction: &'static str,
     score: String,
     extra: Vec<String>,
+    /// The least score of a hit (`__score >= ...`), applied to the ranked rows: after the
+    /// limit, not before it, so the index scan stops at the limit (pgvector 1.0 iterative
+    /// scans read on through the index looking for rows that pass a distance condition).
+    /// Scores fall as ranks do, so the hits are those a `WHERE` before the limit would keep.
+    min_score: Option<String>,
 }
 
 /// A compiled GraphQL operation.
@@ -4200,6 +4205,7 @@ impl SqlCompiler {
             direction,
             score,
             extra,
+            min_score,
         } = Self::ranking(
             &target,
             a,
@@ -4262,13 +4268,18 @@ impl SqlCompiler {
             pairs.push(Self::json_pair("__typename", "'SearchResults'"));
         }
         // The rank is ordered by as an expression (not an output alias) so the index serves it
+        let ranked = Self::with_min_score(
+            a,
+            format!(
+                "SELECT {a}.*, {score} AS __score, {rank} AS __rank{extra} FROM {from}{where_sql} \
+                 ORDER BY {rank} {direction} LIMIT {limit_sql} + 1"
+            ),
+            min_score.as_deref(),
+        );
         format!(
             "({cte}SELECT {} FROM (\
                 SELECT row_number() OVER (ORDER BY {a}.__rank {direction}) AS rn, {hit_obj} AS hit \
-                FROM (\
-                    SELECT {a}.*, {score} AS __score, {rank} AS __rank{extra} FROM {from}{where_sql} \
-                    ORDER BY {rank} {direction} LIMIT {limit_sql} + 1\
-                ) {a}{laterals}\
+                FROM ({ranked}) {a}{laterals}\
             ) _search)",
             Self::json_object(&pairs)
         )
@@ -4306,6 +4317,7 @@ impl SqlCompiler {
         };
         // Values computed for the hits only, as extra columns of the ranked rows
         let mut extra: Vec<String> = Vec::new();
+        let mut min_score = None;
 
         // (CTE, FROM item, rank expression, rank direction, score expression)
         let (cte, from, rank, direction, score) = match search {
@@ -4431,15 +4443,15 @@ impl SqlCompiler {
             SearchOperation::Semantic {
                 column,
                 vector: v,
-                min_score,
+                min_score: least,
                 opclass,
             } => {
                 let c = col(a, column);
                 let v = vector(params, v);
                 let (op, similarity) = vector_ops(opclass, &c, &v);
-                if let Some(min) = min_score {
+                if let Some(min) = least {
                     let min = Self::bind(params, &serde_json::json!(min));
-                    where_clauses.push(format!("{similarity} >= ${min}::text::float8"));
+                    min_score = Some(format!("${min}::text::float8"));
                 }
                 (
                     String::new(),
@@ -4538,6 +4550,17 @@ impl SqlCompiler {
             direction,
             score,
             extra,
+            min_score,
+        }
+    }
+
+    /// The ranked rows of a search (`SELECT ... ORDER BY rank LIMIT n`), less those scoring
+    /// below `min_score`. PostgreSQL does not push the condition into the subquery, past its
+    /// limit.
+    fn with_min_score(a: &str, ranked: String, min_score: Option<&str>) -> String {
+        match min_score {
+            Some(min) => format!("SELECT * FROM ({ranked}) {a} WHERE {a}.__score >= {min}"),
+            None => ranked,
         }
     }
 
@@ -4563,6 +4586,7 @@ impl SqlCompiler {
                 rank,
                 direction,
                 score,
+                min_score,
                 ..
             } = Self::ranking(
                 &target,
@@ -4583,11 +4607,16 @@ impl SqlCompiler {
                 plan,
                 params,
             );
+            let ranked = Self::with_min_score(
+                a,
+                format!(
+                    "SELECT {a}.*, {score} AS __score FROM {from}{} ORDER BY {rank} {direction} LIMIT {limit_sql} + 1",
+                    Self::where_sql(&where_clauses)
+                ),
+                min_score.as_deref(),
+            );
             parts.push(format!(
-                "(SELECT {a}.__score AS score, {node} AS node FROM (\
-                    SELECT {a}.*, {score} AS __score FROM {from}{} ORDER BY {rank} {direction} LIMIT {limit_sql} + 1\
-                ) {a}{})",
-                Self::where_sql(&where_clauses),
+                "(SELECT {a}.__score AS score, {node} AS node FROM ({ranked}) {a}{})",
                 scope.sql
             ));
         }

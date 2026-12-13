@@ -92,7 +92,7 @@ jobs:
       # pg_duckdb on its own (tests/it/parquet.rs): its threads crash the server next to the pgrx
       # extensions of the image above
       duckdb:
-        image: docker.io/pgduckdb/pgduckdb:18-v1.1.1
+        image: docker.io/pgduckdb/pgduckdb:18-v1.2.2
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5435:5432"]

@@ -1,18 +1,24 @@
 # PostgreSQL 19 for the test suite (`crates/graphpg/tests/pg19.rs` and everything else), with
-# the extensions that publish PostgreSQL 19 packages. The others (TimescaleDB, PGroonga,
-# pg_jsonschema, VectorChord, pgvectorscale) have none yet: their tests skip and name the
-# extension. See docs/versioning.md for the matrix.
+# the extensions that publish PostgreSQL 19 packages. The others (TimescaleDB, pg_jsonschema,
+# VectorChord, pgvectorscale) have none yet: their tests skip and name the extension. See
+# docs/versioning.md for the matrix.
 #
 #   podman build -t graphpg-test-pg:19 -f docker/test-pg/Dockerfile.19 docker/test-pg
 FROM docker.io/library/postgres:19-trixie
 
-ARG PGMQ_VERSION=1.10.0
+ARG PGMQ_VERSION=1.13.2
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates make \
         postgresql-server-dev-19 \
         postgresql-19-pgvector postgresql-19-postgis-3 postgresql-19-cron \
         postgresql-19-hypopg postgresql-19-partman; \
+    # PGroonga from the Groonga repository (PostgreSQL 19 packages since PGroonga 4.1.1)
+    curl -fsSLo /tmp/groonga-apt-source.deb https://packages.groonga.org/debian/groonga-apt-source-latest-trixie.deb; \
+    apt-get install -y --no-install-recommends /tmp/groonga-apt-source.deb; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends postgresql-19-pgdg-pgroonga; \
+    rm -f /tmp/groonga-apt-source.deb; \
     # pgmq: SQL only
     curl -fsSL "https://github.com/pgmq/pgmq/archive/refs/tags/v${PGMQ_VERSION}.tar.gz" | tar -xz -C /tmp; \
     make -C /tmp/pgmq-${PGMQ_VERSION}/pgmq-extension install; \
