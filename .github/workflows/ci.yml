@@ -4,11 +4,6 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call: # also run by the Publish workflow before anything is released
-    inputs:
-      ref:
-        description: Commit to test (Publish republishing a tag); empty for the triggering one
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -40,7 +35,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       # Self-hosted runners keep the build directory between jobs (checkout cleans `target`,
@@ -110,7 +104,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       # Self-hosted runners keep the build directory between jobs (checkout cleans `target`,
@@ -163,7 +156,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Self-hosted runners keep the build directory between jobs (checkout cleans `target`,
       # the link to the runner's cache survives as a fresh link)
@@ -216,7 +208,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
           fetch-depth: 0
       # Self-hosted runners keep the build directory between jobs (checkout cleans `target`,
@@ -262,7 +253,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       # Self-hosted runners keep the build directory between jobs (checkout cleans `target`,
       # the link to the runner's cache survives as a fresh link)

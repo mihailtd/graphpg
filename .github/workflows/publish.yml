@@ -5,7 +5,8 @@
 #                         plus a GitHub Release with generated notes
 #   run by hand with an existing tag (Actions > Publish > Run workflow, from main)
 #                     ->  the same, for that tag's commit, with this workflow: the image is
-#                         tested, built and tagged again, and the Release's digest updated
+#                         built and tagged again (not tested: the commit was), and the
+#                         Release's digest updated
 #
 # To release: bump `version` in Cargo.toml, merge to main, then tag that commit:
 #   git tag -a v1.5.2 -m "graphpg 1.5.2" && git push origin v1.5.2
@@ -41,12 +42,12 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Not when republishing a tag: its commit was tested by its pull request, on main and when
+  # the tag was pushed. (CI also runs the triggering commit only: checking out another one in
+  # main's context could write caches main trusts from code main did not run.)
   test:
-    needs: verify-tag
-    if: ${{ !cancelled() && contains(fromJSON('["success","skipped"]'), needs.verify-tag.result) }}
+    if: github.event_name != 'workflow_dispatch'
     uses: ./.github/workflows/ci.yml
-    with:
-      ref: ${{ needs.verify-tag.outputs.sha }}
     # The test job pulls the test database image from the registry
     permissions:
       contents: read
@@ -122,7 +123,7 @@ jobs:
   # One native build per platform, pushed by digest (untagged) and scanned before any tag exists
   build:
     needs: [test, verify-tag, plan]
-    if: ${{ !cancelled() && needs.test.result == 'success' && needs.plan.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.verify-tag.result) }}
+    if: ${{ !cancelled() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.test.result == 'skipped')) && needs.plan.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.verify-tag.result) }}
     strategy:
       fail-fast: true
       matrix:
@@ -163,7 +164,8 @@ jobs:
             REVISION=${{ env.SHA }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.slug }}
-          cache-to: type=gha,scope=${{ matrix.slug }},mode=max
+          # A republished tag builds an older commit: it does not replace main's layer cache
+          cache-to: ${{ github.event_name != 'workflow_dispatch' && format('type=gha,scope={0},mode=max', matrix.slug) || '' }}
           provenance: false
           sbom: false
       - name: Scan the image for known vulnerabilities
