@@ -71,6 +71,8 @@ Releases are cut by tagging; the **Publish** workflow does the rest.
    Use a pre-release suffix (`v1.1.0-rc.1`) for release candidates: they get a pre-release on GitHub and no `latest`, `X.Y` or `X` tags.
 3. The workflow refuses a tag that is not on `main` or whose version differs from `Cargo.toml`, runs the tests, builds the image, scans it, pushes it, signs it and creates the GitHub Release with generated notes.
 
+To publish a release's image again (a broken build, a fix to the Publish workflow), run **Publish** by hand from `main` with the tag (`gh workflow run publish.yml --ref main -f tag=v1.0.2`). It checks the tag as above, then tests, builds and signs that tag's commit with `main`'s workflow, moves the release's image tag `X.Y.Z` to the new image (and `X.Y`, `X` and `latest` when it is the newest release), and updates the digest in the existing GitHub Release. `edge` does not move.
+
 Every push to `main` also publishes `ghcr.io/mihailtd/graphpg:sha-<short hash>` and `:edge`.
 
 Release notes are generated from merged pull requests and grouped by label (`breaking`, `feature`, `bug`, `security`, `documentation`, `dependencies`; `skip-changelog` hides one). Label pull requests before tagging.
