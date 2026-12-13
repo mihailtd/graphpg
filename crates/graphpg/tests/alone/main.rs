@@ -4,6 +4,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod connection_setup;
 mod dev_watcher;
 mod extension_integrations;
 mod pg_jsonschema;
