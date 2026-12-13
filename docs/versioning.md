@@ -49,22 +49,22 @@ One compiled `graphpg` binary supports **PostgreSQL 18** and **PostgreSQL 19**. 
 
 ### Extension compatibility
 
-The whole test suite runs against PostgreSQL 18 with every extension below (`docker/test-pg/Dockerfile`), and against PostgreSQL 19.0 with the extensions that publish PostgreSQL 19 packages (`docker/test-pg/Dockerfile.19`, from the PGDG repository). Where an extension has no PostgreSQL 19 package yet, its tests are skipped on 19. Stay on PostgreSQL 18 if your database relies on it.
+The whole test suite runs against PostgreSQL 18 with every extension below (`docker/test-pg/Dockerfile`), and against PostgreSQL 19.0 with the extensions that publish PostgreSQL 19 packages (`docker/test-pg/Dockerfile.19`, from the PGDG and Groonga repositories). Where an extension has no PostgreSQL 19 package yet, its tests are skipped on 19. Stay on PostgreSQL 18 if your database relies on it. Versions last checked on 2026-12-13.
 
 | Component / Extension | PostgreSQL 18 | PostgreSQL 19 | Notes |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL core** | Tested | Tested | 18.6 and 19.0 |
+| **PostgreSQL core** | Tested | Tested | 18.7 and 19.0 |
 | **Contrib** (`pg_stat_statements`, `postgres_fdw`, `file_fdw`, `pg_trgm`, `ltree`, `citext`, `btree_gist`, `pgcrypto`, `uuid-ossp`) | Tested | Tested | Ship with PostgreSQL |
-| **pgvector** | Tested | Tested | `postgresql-19-pgvector` 0.8.7 |
-| **PostGIS** | Tested | Tested | `postgresql-19-postgis-3` 3.7.0 |
-| **hypopg** | Tested | Tested | `postgresql-19-hypopg` 1.4.5 |
-| **pg_cron** | Tested | Tested | `postgresql-19-cron` 1.6.8 |
-| **pg_partman** | Tested | Tested | `postgresql-19-partman` 5.5.1 |
-| **pgmq** | Tested | Tested | SQL only, installed from source (1.10.0) |
-| **pg_duckdb** | Tested | Not tested | On a server of its own (`pgduckdb/pgduckdb:18-v1.1.1`) |
-| **TimescaleDB** | Tested | No package yet | |
-| **PGroonga** | Tested | No package yet | |
-| **pg_jsonschema** | Tested | No package yet | |
-| **VectorChord** | Tested | No package yet | |
-| **pgvectorscale** | Tested | No package yet | |
+| **pgvector** | Tested | Tested | 1.0.0. Iterative HNSW scans are on by default: see [Semantic search](performance.md#semantic-search-pgvector). 0.8 is still supported |
+| **PostGIS** | Tested | Tested | 3.7.0 |
+| **hypopg** | Tested | Tested | 1.4.6 |
+| **pg_cron** | Tested | Tested | 1.6.8 |
+| **pg_partman** | Tested | Tested | 5.5.1 |
+| **pgmq** | Tested | Tested | SQL only, installed from source (1.13.2) |
+| **PGroonga** | Tested | Tested | 4.1.1, from the Groonga repository (`postgresql-19-pgdg-pgroonga`) |
+| **pg_duckdb** | Tested | Tested | 1.2.2, on a server of its own (`pgduckdb/pgduckdb:18-v1.2.2`, `19-v1.2.2`) |
+| **TimescaleDB** | Tested | No release yet | 2.32.3. PostgreSQL 19 support is on TimescaleDB's main branch, not yet released |
+| **pg_jsonschema** | Tested | No package yet | 0.3.4 |
+| **VectorChord** | Tested | No package yet | 1.1.1 |
+| **pgvectorscale** | Tested | No package yet | 0.9.1 |
 

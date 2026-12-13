@@ -183,6 +183,6 @@ What it showed:
 
 ## Extension compatibility before you upgrade
 
-The test suite runs on PostgreSQL 19.0 with contrib, pgvector, PostGIS, hypopg, pg_cron, pg_partman and pgmq. TimescaleDB, PGroonga, pg_jsonschema, VectorChord and pgvectorscale publish no PostgreSQL 19 packages yet: stay on PostgreSQL 18 if your database uses one of them.
+The test suite runs on PostgreSQL 19.0 with contrib, pgvector, PostGIS, hypopg, pg_cron, pg_partman, pgmq, PGroonga and pg_duckdb. TimescaleDB, pg_jsonschema, VectorChord and pgvectorscale have no PostgreSQL 19 release yet: stay on PostgreSQL 18 if your database uses one of them.
 
 Check the full per-extension table in the [extension compatibility matrix](versioning.md#extension-compatibility) before upgrading production clusters.

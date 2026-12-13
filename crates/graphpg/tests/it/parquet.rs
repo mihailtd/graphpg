@@ -1,6 +1,7 @@
-//! Parquet files through pg_duckdb (docs/foreign-data.md): loaded into a materialized view,
-//! they are served and joined like a table; a plain view over `read_parquet` cannot be served
-//! (DuckDB runs the whole statement, and does not parse graphpg's SQL/JSON).
+//! Parquet files through pg_duckdb (docs/foreign-data.md): loaded into a materialized view, or
+//! into a regular table with `INSERT ... SELECT` (pg_duckdb 1.2), they are served and joined
+//! like a table; a plain view over `read_parquet` cannot be served (DuckDB runs the whole
+//! statement, and does not parse graphpg's SQL/JSON).
 //!
 //! Runs against `DUCKDB_DATABASE_URL` (the `pgduckdb/pgduckdb:18` image, a service of the CI
 //! test job): pg_duckdb cannot share the main test image, where its threads crash the server
@@ -33,7 +34,7 @@ entities:
 
 async fn app() -> Option<axum::Router> {
     let Ok(url) = std::env::var("DUCKDB_DATABASE_URL") else {
-        eprintln!("SKIPPED: set DUCKDB_DATABASE_URL to a PostgreSQL with pg_duckdb (docker.io/pgduckdb/pgduckdb:18-v1.1.1)");
+        eprintln!("SKIPPED: set DUCKDB_DATABASE_URL to a PostgreSQL with pg_duckdb (docker.io/pgduckdb/pgduckdb:18-v1.2.2)");
         return None;
     };
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
@@ -62,6 +63,14 @@ async fn app() -> Option<axum::Router> {
            FROM read_parquet('/tmp/graphpg_sales.parquet') r;
          CREATE UNIQUE INDEX ON sales (id);
          REFRESH MATERIALIZED VIEW CONCURRENTLY sales;
+         CREATE TABLE orders (
+           id int PRIMARY KEY,
+           customer_id int NOT NULL REFERENCES customers,
+           total numeric(12,2) NOT NULL
+         );
+         INSERT INTO orders (id, customer_id, total)
+           SELECT r['id']::int, r['customer_id']::int, r['total']::numeric(12,2)
+           FROM read_parquet('/tmp/graphpg_sales.parquet') r;
          CREATE VIEW sales_live AS
            SELECT r['id']::int AS id, r['total']::float8 AS total
            FROM read_parquet('/tmp/graphpg_sales.parquet') r;
@@ -123,6 +132,23 @@ async fn a_materialized_view_over_parquet_is_served_and_joined() {
     assert_eq!(data["sale"]["customer"]["name"], "Globex", "{reply}");
     assert_eq!(
         data["salesConnection"]["aggregates"]["sum"]["total"], 37.75,
+        "{reply}"
+    );
+
+    // Loaded into a table: its keys, foreign key and NOT NULL columns come from the catalog
+    let reply = graphql(
+        &app,
+        "{ ordersConnection(orderBy: [ID_ASC]) { totalCount nodes { total customer { name } } } }",
+    )
+    .await;
+    assert!(reply.get("errors").is_none(), "{reply}");
+    assert_eq!(
+        reply["data"]["ordersConnection"],
+        json!({ "totalCount": 3, "nodes": [
+            { "total": "10.50", "customer": { "name": "Acme" } },
+            { "total": "20.00", "customer": { "name": "Acme" } },
+            { "total": "7.25", "customer": { "name": "Globex" } },
+        ] }),
         "{reply}"
     );
 

@@ -204,7 +204,7 @@ Settings that matter:
 | [`pg_duckdb`](https://github.com/duckdb/pg_duckdb) | Parquet, CSV, JSON, Iceberg and Delta, on disk or in S3 / GCS / Azure | Functions such as `read_parquet(...)`: load them into a materialized view (below) |
 | [Supabase Wrappers](https://github.com/supabase/wrappers) (S3) | CSV, JSON Lines and Parquet in S3 | Foreign tables |
 
-graphpg's CI tests `file_fdw`, and `pg_duckdb` 1.1 (Parquet through a materialized view, and the failure of a plain view). The others reach graphpg as foreign tables or views, the same shapes.
+graphpg's CI tests `file_fdw`, and `pg_duckdb` 1.2 on PostgreSQL 18 and 19 (Parquet through a materialized view, and the failure of a plain view). The others reach graphpg as foreign tables or views, the same shapes.
 
 Files are read-only (graphpg generates no writes for them) and have **no indexes**. `file_fdw` reads the whole file for every scan, and a to-many relation into a file reads it once per parent row (see [Performance](#performance)). Read a file directly only when it is small or rarely queried. Otherwise load it into a materialized view with indexes and refresh it when the file changes:
 
@@ -234,7 +234,7 @@ entities:
         reverse_field_name: customers
 ```
 
-With `pg_duckdb`, **load the files into a materialized view**; do not serve a plain view over them. A statement that reads a DuckDB function runs entirely in DuckDB, and DuckDB does not parse the SQL/JSON constructors (`JSON_OBJECT(... RETURNING json)`) graphpg's statements are built with, so every request on such a view fails. A materialized view is a PostgreSQL table: it takes indexes and keys, and only its refresh runs in DuckDB. Columns are read as `r['name']` (pg_duckdb 1.x):
+With `pg_duckdb`, **load the files into a materialized view**; do not serve a plain view over them. A statement that reads a DuckDB function runs entirely in DuckDB, and DuckDB does not parse the SQL/JSON constructors (`JSON_OBJECT(... RETURNING json)`) graphpg's statements are built with, so every request on such a view fails (still true of pg_duckdb 1.2, on DuckDB 2.0). A materialized view is a PostgreSQL table: it takes indexes and keys, and only its refresh runs in DuckDB. Columns are read as `r['name']` (pg_duckdb 1.x):
 
 ```sql
 CREATE MATERIALIZED VIEW analytics.sales AS
@@ -244,7 +244,15 @@ CREATE UNIQUE INDEX ON analytics.sales (id);   -- a key, and REFRESH ... CONCURR
 REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.sales;   -- when the files change (pg_cron)
 ```
 
-pg_duckdb must be in `shared_preload_libraries`. Its DuckDB threads can crash the server alongside other preloaded extensions built with pgrx (VectorChord 1.1 with pg_duckdb 1.1.1, on PostgreSQL 18); test the combination before production.
+pg_duckdb 1.2 can also load files into a regular table, `INSERT INTO ... SELECT ... FROM read_parquet(...)`. Prefer it when files only ever add rows: a table keeps its `NOT NULL` columns and foreign keys, and each load can read just the new files. Cast every `r['col']` to its column's type. pg_duckdb 1.2.2 refuses to insert into a `numeric` column without a precision: declare it as, say, `numeric(12,2)`.
+
+```sql
+INSERT INTO analytics.sales (id, customer_id, total)
+SELECT r['id']::bigint, r['customer_id']::int, r['total']::numeric(12,2)
+FROM read_parquet('s3://bucket/sales/2026-12-*.parquet') r;
+```
+
+pg_duckdb must be in `shared_preload_libraries`. With pg_duckdb 1.1.1, its DuckDB threads crashed the server alongside other preloaded extensions built with pgrx (VectorChord 1.1, on PostgreSQL 18). We could not reproduce this with pg_duckdb 1.2.2 and VectorChord 1.1.1 preloaded together, but graphpg's CI still runs pg_duckdb on a server of its own: test the combination before production.
 
 Materialized views lose `NOT NULL`, so their fields are nullable in the schema.
 
