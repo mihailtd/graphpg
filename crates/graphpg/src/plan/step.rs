@@ -770,6 +770,8 @@ pub enum SearchOperation {
     Bm25 {
         column: String,
         query: String,
+        /// Schema of ParadeDB's `parse` and `score` (`pdb`, or `paradedb` before its v2 API).
+        functions: String,
     },
     /// Full-text search: the rows whose document matches `query` (web search syntax), best
     /// `ts_rank` first.
@@ -795,7 +797,9 @@ pub enum SearchOperation {
         vector_column: String,
         vector_opclass: String,
         lexical_column: String,
-        is_bm25: bool,
+        /// Ranked by ParadeDB BM25 (its functions' schema, as in [`SearchOperation::Bm25`]);
+        /// `None`: by trigram distance.
+        bm25: Option<String>,
         query: String,
         vector: Vec<f64>,
         lexical_weight: f64,

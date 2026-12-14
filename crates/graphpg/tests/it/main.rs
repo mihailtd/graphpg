@@ -24,6 +24,7 @@ mod not_null_hints;
 mod null_ordering;
 mod openapi_inferred;
 mod openapi_serving;
+mod paradedb;
 mod parquet;
 mod partial_results;
 mod persisted_queries;

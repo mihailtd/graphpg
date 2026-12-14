@@ -12,17 +12,19 @@ pub enum Integration {
     Pgvectorscale,
     VectorChord,
     PgRoonga,
+    ParadeDb,
     PgStatStatements,
     PostgresFdw,
 }
 
 impl Integration {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::TimescaleDb,
         Self::PgJsonschema,
         Self::Pgvectorscale,
         Self::VectorChord,
         Self::PgRoonga,
+        Self::ParadeDb,
         Self::PgStatStatements,
         Self::PostgresFdw,
     ];
@@ -35,6 +37,7 @@ impl Integration {
             Self::Pgvectorscale => "pgvectorscale",
             Self::VectorChord => "vectorchord",
             Self::PgRoonga => "pgroonga",
+            Self::ParadeDb => "paradedb",
             Self::PgStatStatements => "pg_stat_statements",
             Self::PostgresFdw => "postgres_fdw",
         }
@@ -48,6 +51,7 @@ impl Integration {
             Self::Pgvectorscale => "vectorscale",
             Self::VectorChord => "vchord",
             Self::PgRoonga => "pgroonga",
+            Self::ParadeDb => "pg_search",
             Self::PgStatStatements => "pg_stat_statements",
             Self::PostgresFdw => "postgres_fdw",
         }
@@ -86,6 +90,7 @@ impl Integration {
             Self::Pgvectorscale => INDEXES_USING_DISKANN,
             Self::VectorChord => INDEXES_USING_VCHORD,
             Self::PgRoonga => INDEXES_USING_PGROONGA,
+            Self::ParadeDb => INDEXES_USING_PARADEDB,
             Self::PostgresFdw => POSTGRES_FDW_TABLES,
             Self::PgStatStatements => return None,
         })
@@ -96,7 +101,7 @@ impl Integration {
         match self {
             Self::TimescaleDb => "hypertable",
             Self::PgJsonschema => "JSON Schema check",
-            Self::Pgvectorscale | Self::VectorChord | Self::PgRoonga => "index",
+            Self::Pgvectorscale | Self::VectorChord | Self::PgRoonga | Self::ParadeDb => "index",
             Self::PostgresFdw => "foreign table",
             Self::PgStatStatements => "",
         }
@@ -120,6 +125,13 @@ const INDEXES_USING_PGROONGA: &str =
     "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
     JOIN pg_am am ON am.oid = c.relam JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = ANY($1) AND am.amname = 'pgroonga'";
+
+// `bm25` indexes, and `paradedb` ones: ParadeDB's access method since pg_search 0.25, which
+// keeps `bm25` as another name (an index made `USING bm25` still shows as `bm25`)
+const INDEXES_USING_PARADEDB: &str =
+    "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_am am ON am.oid = c.relam JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = ANY($1) AND am.amname IN ('bm25', 'paradedb')";
 
 /// An integration in use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -50,7 +50,7 @@ The exception is a root connection's `distinctCount`. PostgreSQL computes `count
 
 ### BM25 search (ParadeDB) and hybrid search
 
-- BM25 search needs a ParadeDB `bm25` index. graphpg orders by `paradedb.score`, which the index serves.
+- BM25 search needs a ParadeDB index (`USING paradedb`, or `USING bm25`). graphpg orders by `pdb.score`, which the index serves.
 - Hybrid search is offered when a table has a vector index and a lexical one (BM25, or trigram if there's no BM25), and a single-column primary key. Each ranking takes its 50 best candidates (or `first + 1` if more) among the rows passing `condition`/`filter`, so the settings above for each ranking apply to it too.
 
 ### Full-text search

@@ -3397,6 +3397,7 @@ impl<'a> PlanningContext<'a> {
         Some(SearchOperation::Bm25 {
             column: self.search_column_name(idx, table),
             query,
+            functions: bm25_functions(idx),
         })
     }
 
@@ -3418,9 +3419,9 @@ impl<'a> PlanningContext<'a> {
             .vector_indexes_for_table(schema, table_name)
             .into_iter()
             .next()?;
-        let (lexical_column, is_bm25) =
+        let (lexical_column, bm25) =
             if let Some(b) = catalog.bm25_indexes_for_table(schema, table_name).first() {
-                (self.search_column_name(b, table), true)
+                (self.search_column_name(b, table), Some(bm25_functions(b)))
             } else {
                 (
                     catalog
@@ -3431,7 +3432,7 @@ impl<'a> PlanningContext<'a> {
                         )?
                         .name
                         .clone(),
-                    false,
+                    None,
                 )
             };
         let vector = obj
@@ -3449,7 +3450,7 @@ impl<'a> PlanningContext<'a> {
             vector_column: catalog.search_column(vec_idx)?.name.clone(),
             vector_opclass,
             lexical_column,
-            is_bm25,
+            bm25,
             query: obj
                 .get("query")
                 .and_then(|v| v.as_str())
@@ -5649,4 +5650,12 @@ fn column_cast(table_meta: &TableMetadata, column: &str) -> Option<String> {
     table_meta
         .get_column(column)
         .and_then(|c| c.pg_type.sql_cast())
+}
+
+/// Schema of the ParadeDB functions a BM25 index is searched with.
+fn bm25_functions(idx: &SearchIndexMetadata) -> String {
+    match &idx.kind {
+        SearchIndexKind::Bm25 { functions } => functions.clone(),
+        _ => "paradedb".to_string(),
+    }
 }

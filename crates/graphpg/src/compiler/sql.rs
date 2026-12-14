@@ -4461,16 +4461,21 @@ impl SqlCompiler {
                     format!("{similarity}::float8"),
                 )
             }
-            SearchOperation::Bm25 { column, query } => {
+            SearchOperation::Bm25 {
+                column,
+                query,
+                functions,
+            } => {
                 let c = col(a, if column.is_empty() { "id" } else { column });
                 let q = text(params, query);
-                where_clauses.push(format!("{c} @@@ paradedb.parse({q})"));
+                let f = quote_ident(functions);
+                where_clauses.push(format!("{c} @@@ {f}.parse({q})"));
                 (
                     String::new(),
                     format!("{target} {a}"),
-                    format!("paradedb.score({c})"),
+                    format!("{f}.score({c})"),
                     "DESC",
-                    format!("paradedb.score({c})::float8"),
+                    format!("{f}.score({c})::float8"),
                 )
             }
             SearchOperation::Hybrid {
@@ -4478,7 +4483,7 @@ impl SqlCompiler {
                 vector_column,
                 vector_opclass,
                 lexical_column,
-                is_bm25,
+                bm25,
                 query,
                 vector: v,
                 lexical_weight,
@@ -4495,10 +4500,11 @@ impl SqlCompiler {
                 let (op, _) = vector_ops(vector_opclass, "", "");
                 let vector_rank = format!("{} {op} {v}", col(a, vector_column));
                 let lexical_col = col(a, lexical_column);
-                let (lexical_match, lexical_rank) = if *is_bm25 {
+                let (lexical_match, lexical_rank) = if let Some(functions) = bm25 {
+                    let f = quote_ident(functions);
                     (
-                        format!("{key} @@@ paradedb.parse({q})"),
-                        format!("paradedb.score({key}) DESC"),
+                        format!("{key} @@@ {f}.parse({q})"),
+                        format!("{f}.score({key}) DESC"),
                     )
                 } else {
                     (

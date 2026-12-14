@@ -22,7 +22,7 @@ CREATE TABLE documents (
     embedding vector(1536) NOT NULL
 );
 CREATE INDEX ON documents USING hnsw (embedding vector_cosine_ops);   -- semantic
-CREATE INDEX ON documents USING gist (title gist_trgm_ops);           -- lexical (or a ParadeDB bm25 index)
+CREATE INDEX ON documents USING gist (title gist_trgm_ops);           -- lexical (or a ParadeDB index)
 ```
 
 ```graphql
