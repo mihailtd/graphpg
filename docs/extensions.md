@@ -18,6 +18,7 @@ Beyond types and indexes, graphpg **integrates** with popular extensions: it inf
 | `pgvectorscale` | pgvectorscale | a `diskann` index | [Semantic search on its indexes](#pgvectorscale-and-vectorchord) |
 | `vectorchord` | VectorChord | a `vchordrq` / `vchordg` index | [Semantic search on its indexes](#pgvectorscale-and-vectorchord) |
 | `pgroonga` | PGroonga | a `pgroonga` index | [Full-text search in any language](#pgroonga) |
+| `paradedb` | ParadeDB (`pg_search`) | a `paradedb` or `bm25` index | [BM25 search](#paradedb) |
 | `pg_stat_statements` | pg_stat_statements | (installed) | [`graphpg advise --statements`](#pg_stat_statements-and-hypopg) |
 | `postgres_fdw` | postgres_fdw | a foreign table on a `postgres_fdw` server | [Keys imported from the remote catalog](foreign-data.md#keys-and-relations) |
 
@@ -134,6 +135,22 @@ CREATE INDEX ON memos USING pgroonga ((ARRAY[title, body]));    -- several: fiel
 - **Small tables:** PGroonga scores only rows found through its index. On a table small enough for PostgreSQL to read without the index, every match scores 0: the matches are right, but unranked.
 
 The text columns need `pgroonga_text_full_text_search_ops_v2` (the default for `text`), `pgroonga_varchar_full_text_search_ops_v2` (for `varchar`, named in the index) or `pgroonga_text_array_full_text_search_ops_v2` (the default for `text[]`). Other PGroonga indexes (term search, regular expressions, `jsonb`) are not search fields.
+
+## ParadeDB
+
+[ParadeDB](https://www.paradedb.com/)'s `pg_search` indexes text for BM25 relevance ranking, the ranking of search engines: a word that is rare in the table counts for more than a common one. A ParadeDB index gives `<list>Bm25Search`, `POST /rest/<resource>/search/bm25` and `globalSearch`. With a vector index on the same table, it is the lexical ranking of hybrid search.
+
+```sql
+-- pg_search 0.25+: a tokenizer per field (stemming, n-grams, ...)
+CREATE INDEX ON articles USING paradedb (id, (title::pdb.simple('stemmer=english')), body);
+-- earlier versions (still accepted)
+CREATE INDEX ON articles USING bm25 (id, title, body) WITH (key_field = 'id');
+```
+
+- **Query:** ParadeDB's query syntax (`pdb.parse`): words match any field, `title:shoes` one field, `"quoted phrases"`, `AND`, `OR`, `-excluded`.
+- **Score:** `pdb.score`, the BM25 score, higher is better.
+- **Versions:** graphpg uses `pdb.parse` and `pdb.score` where the installed `pg_search` has them, and the older `paradedb.parse` and `paradedb.score` otherwise.
+- **The index's first column** is the key graphpg matches on (`id` above). Each index is one value of `<Type>Bm25Field`.
 
 ## pg_stat_statements and hypopg
 

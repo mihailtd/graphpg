@@ -344,7 +344,12 @@ impl<'a> CatalogInspector<'a> {
                         continue;
                     }
                     let unit = integration.unit();
-                    format!("{uses} {unit}{}", if uses == 1 { "" } else { "s" })
+                    let plural = match (uses, unit.ends_with('x')) {
+                        (1, _) => "",
+                        (_, true) => "es", // indexes
+                        _ => "s",
+                    };
+                    format!("{uses} {unit}{plural}")
                 }
             };
             catalog.integrations.push(ActiveIntegration {
@@ -1913,7 +1918,8 @@ impl<'a> CatalogInspector<'a> {
                 -- pgvectorscale (diskann) and VectorChord (vchordrq, vchordg), when their
                 -- integrations are on: the distance classes, read with pgvector's operators
                 OR (am.amname = ANY($2) AND op.opcname IN ('vector_l2_ops', 'vector_cosine_ops', 'vector_ip_ops'))
-                OR (am.amname = 'bm25')
+                -- ParadeDB, when its integration is on: `bm25`, or `paradedb` (pg_search 0.25+)
+                OR ($4 AND am.amname IN ('bm25', 'paradedb'))
                 OR (am.amname IN ('gin', 'gist') AND op.opcname IN ('tsvector_ops', 'gist_tsvector_ops'))
                 -- PGroonga, when its integration is on: full-text indexes on text
                 OR ($3 AND am.amname = 'pgroonga' AND op.opcname IN (
@@ -1935,11 +1941,38 @@ impl<'a> CatalogInspector<'a> {
         let pgroonga_schema = catalog
             .integration(Integration::PgRoonga)
             .map(|i| i.schema.clone());
+        let paradedb = catalog.integration(Integration::ParadeDb).is_some();
+        // ParadeDB's search functions: `pdb.parse` and `pdb.score` (its current API), else the
+        // `paradedb.` ones of older versions
+        let bm25_functions = if paradedb {
+            let current: bool = self
+                .client
+                .query_one(
+                    "SELECT count(DISTINCT p.proname) = 2 FROM pg_proc p
+                     JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = 'pdb' AND p.proname IN ('parse', 'score')",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if current {
+                "pdb"
+            } else {
+                "paradedb"
+            }
+        } else {
+            "paradedb"
+        };
         for r in self
             .client
             .query(
                 search_idx_query,
-                &[&schemas_vec, &vector_methods, &pgroonga_schema.is_some()],
+                &[
+                    &schemas_vec,
+                    &vector_methods,
+                    &pgroonga_schema.is_some(),
+                    &paradedb,
+                ],
             )
             .await?
         {
@@ -1980,8 +2013,10 @@ impl<'a> CatalogInspector<'a> {
                         schema: pgroonga_schema.clone().unwrap_or_default(),
                     }),
                 }
-            } else if access_method == "bm25" {
-                super::models::SearchIndexKind::Bm25
+            } else if access_method == "bm25" || access_method == "paradedb" {
+                super::models::SearchIndexKind::Bm25 {
+                    functions: bm25_functions.to_string(),
+                }
             } else if access_method == "hnsw"
                 || access_method == "ivfflat"
                 || operator_class.starts_with("vector_")

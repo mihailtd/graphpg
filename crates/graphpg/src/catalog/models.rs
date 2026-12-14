@@ -1458,7 +1458,12 @@ pub enum SearchIndexKind {
     Vector {
         opclass: String,
     },
-    Bm25,
+    /// A ParadeDB (pg_search) index, `USING bm25` or `USING paradedb`.
+    Bm25 {
+        /// Schema of the search functions used (`parse`, `score`): `pdb` where the installed
+        /// pg_search has them there (its current API), else `paradedb` (older versions).
+        functions: String,
+    },
     /// A `tsvector` document: a column, or the expression of an expression index
     /// (`to_tsvector('english', title || ' ' || body)`).
     FullText {
@@ -3544,7 +3549,7 @@ impl DatabaseCatalog {
             .filter(|idx| {
                 idx.table_schema == schema
                     && idx.table_name == table
-                    && matches!(idx.kind, SearchIndexKind::Bm25)
+                    && matches!(idx.kind, SearchIndexKind::Bm25 { .. })
             })
             .collect()
     }

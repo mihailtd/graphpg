@@ -99,8 +99,18 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # ParadeDB (tests/it/paradedb.rs): its own image, pg_search with pgvector
+      paradedb:
+        image: docker.io/paradedb/paradedb:0.28.0-pg18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5436:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       DUCKDB_DATABASE_URL: postgres://postgres:postgres@localhost:5435/postgres
+      PARADEDB_DATABASE_URL: postgres://postgres:postgres@localhost:5436/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

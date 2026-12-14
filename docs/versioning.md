@@ -62,6 +62,7 @@ The whole test suite runs against PostgreSQL 18 with every extension below (`doc
 | **pg_partman** | Tested | Tested | 5.5.1 |
 | **pgmq** | Tested | Tested | SQL only, installed from source (1.13.2) |
 | **PGroonga** | Tested | Tested | 4.1.1, from the Groonga repository (`postgresql-19-pgdg-pgroonga`) |
+| **ParadeDB** (pg_search) | Tested | Tested | 0.28.0, on a server of its own (`paradedb/paradedb:0.28.0-pg18`, `0.28.0-pg19`). Indexes made `USING paradedb` and `USING bm25` |
 | **pg_duckdb** | Tested | Tested | 1.2.2, on a server of its own (`pgduckdb/pgduckdb:18-v1.2.2`, `19-v1.2.2`) |
 | **TimescaleDB** | Tested | No release yet | 2.32.3. PostgreSQL 19 support is on TimescaleDB's main branch, not yet released |
 | **pg_jsonschema** | Tested | No package yet | 0.3.4 |
