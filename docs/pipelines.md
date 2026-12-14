@@ -6,7 +6,7 @@ How code gets checked, built and released. The workflows live in [`.github/workf
 |---|---|---|---|
 | Pull request (any branch) | CI | static checks, tests, example, container build | no |
 | Push to `main` | Publish (runs CI first) | everything above, then build, scan, tag, sign | image `:edge`, `:sha-…` |
-| Tag `vX.Y.Z` | Publish (runs CI first) | as for `main`, plus tag verification and a GitHub Release | image `:X.Y.Z`, `:X.Y`, `:X`, `:latest` |
+| Tag `vX.Y.Z` | Publish | tag verification, then `main`'s images for the commit promoted (or, without them, as for `main`), plus a GitHub Release | image `:X.Y.Z`, `:X.Y`, `:X`, `:latest` |
 | Push to `main` touching the docs | Pages | build the documentation website, deploy it | the site on GitHub Pages |
 | Weekly | Dependabot | opens PRs for Cargo, npm, GitHub Actions and Docker updates | no |
 
@@ -35,23 +35,26 @@ flowchart LR
 
 ## Publish (`publish.yml`)
 
-Runs on pushes to `main` and on `v*` tags. A newer push to a branch cancels the run in progress; tag runs are never cancelled.
+Runs on pushes to `main` and on `v*` tags, and by hand to republish a tag. A run in progress is never cancelled: a newer push to `main` waits for it.
 
 ```mermaid
 flowchart LR
+  vt["verify-tag<br/>(tags only)"] --> promote
+  plan["plan<br/>pick platforms"] --> promote
+  promote["promote<br/>(tags only)<br/>main's checked images"] -->|promoted| merge
+  promote -->|"not promoted,<br/>or main"| ci
   ci["CI<br/>(the whole workflow above)"] --> build
-  vt["verify-tag<br/>(tags only)"] --> build
-  plan["plan<br/>pick platforms"] --> build
   build["build + scan<br/>one native job per platform<br/>push by digest, Trivy scan"] --> merge
   merge["merge + sign<br/>multi-arch tags, cosign signature"] --> release["release<br/>(tags only)<br/>GitHub Release"]
 ```
 
-1. **CI** must pass. Nothing below runs if it fails.
-2. **verify-tag** (tags only) refuses a tag that is not on `main` or whose version differs from `Cargo.toml`.
-3. **plan** chooses the platforms: `linux/amd64` always, and `linux/arm64` only when the repository is public (arm64 runners are free for public repositories only).
-4. **build** builds one image per platform on a native runner and pushes it by digest, without a tag. The image is scanned with Trivy for fixable HIGH and CRITICAL vulnerabilities before any tag exists; a finding fails the run and nothing is tagged.
-5. **merge** combines the per-platform images into one multi-arch image, applies the tags and signs it with keyless [cosign](https://docs.sigstore.dev/) (the workflow's OIDC identity).
-6. **release** (tags only) creates the GitHub Release with the image digest, the `cosign verify` command and notes generated from merged pull requests, grouped by label ([`release.yml`](../.github/release.yml)).
+1. **verify-tag** (tags only) refuses a tag that is not on `main` or whose version differs from `Cargo.toml`.
+2. **plan** chooses the platforms: `linux/amd64` always, and `linux/arm64` when the repository is public (arm64 runners are free for public repositories only). `main` builds the same platforms as a release, so a tag can promote its images.
+3. **promote** (tags only) skips the test and build when `main`'s Publish run already did them for the tagged commit. It waits for that run (up to 40 minutes) and takes its per-platform images only if the run succeeded, the images are signed by this workflow on `main`, labelled with the commit, exactly the planned platforms, and still pass a Trivy scan. Otherwise the tag is tested and built itself, as below; nothing fails.
+4. **CI** must pass (on `main`, and on a tag that was not promoted). Nothing below runs if it fails.
+5. **build** builds one image per platform on a native runner and pushes it by digest, without a tag. The image is scanned with Trivy for fixable HIGH and CRITICAL vulnerabilities before any tag exists; a finding fails the run and nothing is tagged.
+6. **merge** combines the per-platform images (built, or promoted) into one multi-arch image, applies the tags and signs it with keyless [cosign](https://docs.sigstore.dev/) (the workflow's OIDC identity).
+7. **release** (tags only) creates the GitHub Release with the image digest, the `cosign verify` command and notes generated from merged pull requests, grouped by label ([`release.yml`](../.github/release.yml)).
 
 Tags: `main` gets `:edge` and `:sha-<short hash>`. A release tag `vX.Y.Z` gets `:X.Y.Z`, `:X.Y`, `:X` and `:latest`; a pre-release suffix (`v1.1.0-rc.1`) gets a GitHub pre-release and only its exact version tag.
 

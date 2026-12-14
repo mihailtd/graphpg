@@ -2,7 +2,10 @@
 #
 #   push to main      ->  ghcr.io/<owner>/graphpg:sha-<short hash>  and  :edge
 #   push tag vX.Y.Z   ->  :X.Y.Z, :X.Y, :X, :latest  (and :sha-<short hash>)
-#                         plus a GitHub Release with generated notes
+#                         plus a GitHub Release with generated notes. The images are main's,
+#                         promoted: the ones main's run tested, built, scanned and signed for
+#                         that commit, scanned again. Without them (main's run failed, or built
+#                         other platforms) the tag is tested and built itself, as main is.
 #   run by hand with an existing tag (Actions > Publish > Run workflow, from main)
 #                     ->  the same, for that tag's commit, with this workflow: the image is
 #                         built and tagged again (not tested: the commit was), and the
@@ -45,8 +48,10 @@ jobs:
   # Not when republishing a tag: its commit was tested by its pull request, on main and when
   # the tag was pushed. (CI also runs the triggering commit only: checking out another one in
   # main's context could write caches main trusts from code main did not run.)
+  # Nor when a pushed tag promotes main's images (see `promote`)
   test:
-    if: github.event_name != 'workflow_dispatch'
+    needs: promote
+    if: ${{ !cancelled() && github.event_name != 'workflow_dispatch' && needs.promote.outputs.digests == '' }}
     uses: ./.github/workflows/ci.yml
     # The test job pulls the test database image from the registry
     permissions:
@@ -94,9 +99,8 @@ jobs:
 
   # Runners: `vars.CI_RUNS_ON` (as in CI; GitHub-hosted by default) for everything but the arm64
   # build, which needs a native arm runner: `vars.ARM_RUNS_ON`, else GitHub's (free for public
-  # repositories only, so the arm64 image is built for public repositories). On self-hosted
-  # runners without an arm one, `edge` images from main are amd64 only; a release still needs
-  # arm64, and fails rather than publish half of it.
+  # repositories only, so the arm64 image is built for public repositories). main builds every
+  # platform a release has, so that a tag can promote main's images instead of building again.
   plan:
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     outputs:
@@ -106,12 +110,11 @@ jobs:
         env:
           PRIVATE: ${{ github.event.repository.private }}
           RUNS_ON: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
-          SELF_HOSTED: ${{ vars.CI_RUNS_ON != '' }}
           ARM_RUNS_ON: ${{ vars.ARM_RUNS_ON }}
         run: |
           platforms="[{\"platform\":\"linux/amd64\",\"runner\":${RUNS_ON},\"slug\":\"amd64\"}"
           arm="${ARM_RUNS_ON}"
-          if [ -z "$arm" ] && { [ "$SELF_HOSTED" != "true" ] || [ "$RELEASE" = "true" ]; }; then
+          if [ -z "$arm" ]; then
             arm='"ubuntu-24.04-arm"'
           fi
           if [ "$PRIVATE" != "true" ] && [ -n "$arm" ]; then
@@ -119,6 +122,142 @@ jobs:
           fi
           echo "platforms=${platforms}]" >> "$GITHUB_OUTPUT"
           echo "platforms: ${platforms}]"
+
+  # A pushed tag publishes, when it can, the per-platform images main's Publish run built for the
+  # same commit: that run tested the commit, then built, scanned and signed them. Here they must be
+  # signed by this workflow on main, labelled with the commit, exactly the planned platforms, and
+  # pass a fresh scan. Anything else (main's run missing, failed or still running after 40
+  # minutes, an image that does not check out) is not an error: `digests` stays empty, and the
+  # tag is tested and built as before.
+  promote:
+    needs: [verify-tag, plan]
+    if: github.ref_type == 'tag'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+      actions: read # main's Publish runs
+      packages: read
+    outputs:
+      digests: ${{ steps.scanned.outputs.digests }}
+    env:
+      SHA: ${{ needs.verify-tag.outputs.sha }}
+      PLATFORMS: ${{ needs.plan.outputs.platforms }}
+    steps:
+      - id: run
+        name: main's Publish run for the commit succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/publish.yml/runs?head_sha=$SHA&branch=main&event=push&per_page=1"
+          # main's run may still be going: a tag is usually pushed right after the merge
+          for _ in $(seq 80); do
+            run=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api" \
+              | jq -c '.workflow_runs[0] // {}')
+            status=$(jq -r '.status // "none"' <<< "$run")
+            case "$status" in
+              none) echo "::notice::no Publish run on main for $SHA: building the tag"; exit 0 ;;
+              completed) break ;;
+              *) echo "main's run $(jq -r .html_url <<< "$run") is $status; waiting"; sleep 30 ;;
+            esac
+          done
+          if [ "$(jq -r .conclusion <<< "$run")" != success ]; then
+            echo "::notice::main's run for $SHA is $status, $(jq -r .conclusion <<< "$run"): building the tag"; exit 0
+          fi
+          echo "main's run: $(jq -r .html_url <<< "$run")"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+      - if: steps.run.outputs.ok == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: steps.run.outputs.ok == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: images
+        if: steps.run.outputs.ok == 'true'
+        name: main's images are the commit's, one per planned platform
+        run: |
+          index="${IMAGE}:sha-${SHA::7}"
+          if ! manifest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}'); then
+            echo "::notice::no image $index: building the tag"; exit 0
+          fi
+          have=$(jq -c '[.manifests[].platform | .os + "/" + .architecture] | sort' <<< "$manifest")
+          want=$(jq -c '[.[].platform] | sort' <<< "$PLATFORMS")
+          if [ "$have" != "$want" ]; then
+            echo "::notice::$index has $have, not $want: building the tag"; exit 0
+          fi
+          for m in $(jq -r '.manifests[] | .platform.architecture + "=" + .digest' <<< "$manifest"); do
+            arch=${m%%=*} digest=${m#*=}
+            revision=$(docker buildx imagetools inspect "${IMAGE}@${digest}" --format '{{json .Image}}' \
+              | jq -r '.config.Labels["org.opencontainers.image.revision"]')
+            if [ "$revision" != "$SHA" ]; then
+              echo "::notice::$index's $arch image is from $revision: building the tag"; exit 0
+            fi
+            echo "$arch=$digest" >> "$GITHUB_OUTPUT"
+          done
+          echo "index=$(jq -r .digest <<< "$manifest")" >> "$GITHUB_OUTPUT"
+      - name: envsubst for cosign-installer
+        if: steps.images.outputs.index != ''
+        run: command -v envsubst || { sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base; }
+      - if: steps.images.outputs.index != ''
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - id: signed
+        if: steps.images.outputs.index != ''
+        name: Signed by this workflow on main
+        env:
+          INDEX: ${{ steps.images.outputs.index }}
+        run: |
+          if cosign verify "${IMAGE}@${INDEX}" \
+              --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish.yml@refs/heads/main" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${IMAGE}@${INDEX} is not signed by main's Publish workflow: building the tag"
+          fi
+      # Scanned again: a vulnerability may have been published since main's build. A finding
+      # sends the tag to a fresh build, which takes the base image's fixes, if there are any
+      - id: scan-amd64
+        if: steps.signed.outputs.ok == 'true' && steps.images.outputs.amd64 != ''
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+          image-ref: ${{ env.IMAGE }}@${{ steps.images.outputs.amd64 }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - id: scan-arm64
+        if: steps.signed.outputs.ok == 'true' && steps.images.outputs.arm64 != ''
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+          image-ref: ${{ env.IMAGE }}@${{ steps.images.outputs.arm64 }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - id: scanned
+        if: steps.signed.outputs.ok == 'true'
+        name: Promote
+        env:
+          AMD64: ${{ steps.images.outputs.amd64 }}
+          ARM64: ${{ steps.images.outputs.arm64 }}
+          AMD64_SCAN: ${{ steps.scan-amd64.outcome }}
+          ARM64_SCAN: ${{ steps.scan-arm64.outcome }}
+        run: |
+          for scan in "$AMD64_SCAN" "$ARM64_SCAN"; do
+            if [ "$scan" = failure ]; then
+              echo "::notice::main's images have known vulnerabilities now: building the tag"; exit 0
+            fi
+          done
+          echo "Promoting ${AMD64} ${ARM64}"
+          echo "digests=$(xargs <<< "$AMD64 $ARM64")" >> "$GITHUB_OUTPUT"
 
   # One native build per platform, pushed by digest (untagged) and scanned before any tag exists
   build:
@@ -139,6 +278,10 @@ jobs:
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
+      # The version the binary reports, on main too: a tag can promote main's image, and must
+      # match Cargo.toml anyway
+      - id: version
+        run: echo "version=v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -151,7 +294,7 @@ jobs:
           images: ${{ env.IMAGE }}
           # From the published commit (a republished tag's, not main's)
           labels: |
-            org.opencontainers.image.version=${{ env.TAG }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ env.SHA }}
       - id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -160,7 +303,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ env.TAG }}
+            VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ env.SHA }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.slug }}
@@ -200,9 +343,9 @@ jobs:
 
   # Tag the per-platform images as one multi-arch image, and sign it
   merge:
-    needs: [build, plan, verify-tag]
+    needs: [build, plan, verify-tag, promote]
     # verify-tag is skipped on branch pushes; without this, that skip would propagate through `build` and skip the merge too
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.promote.outputs.digests != '') }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
@@ -218,12 +361,20 @@ jobs:
       FLOATING: ${{ github.ref_type == 'tag' || needs.verify-tag.outputs.newest == 'true' }}
     steps:
       - run: rm -rf "$RUNNER_TEMP/digests"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - if: needs.promote.outputs.digests == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
-      - name: One image per platform built by this run
+      - name: main's images, promoted
+        if: needs.promote.outputs.digests != ''
+        env:
+          DIGESTS: ${{ needs.promote.outputs.digests }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          for digest in $DIGESTS; do touch "$RUNNER_TEMP/digests/${digest#sha256:}"; done
+      - name: One image per platform, built or promoted by this run
         run: |
           expected=$(jq length <<< "$PLATFORMS")
           found=$(find "$RUNNER_TEMP/digests" -type f | wc -l)
