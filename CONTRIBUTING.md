@@ -69,7 +69,7 @@ Releases are cut by tagging; the **Publish** workflow does the rest.
    git tag -a v1.0.2 -m "graphpg 1.0.2" && git push origin v1.0.2
    ```
    Use a pre-release suffix (`v1.1.0-rc.1`) for release candidates: they get a pre-release on GitHub and no `latest`, `X.Y` or `X` tags.
-3. The workflow refuses a tag that is not on `main` or whose version differs from `Cargo.toml`, runs the tests, builds the image, scans it, pushes it, signs it and creates the GitHub Release with generated notes.
+3. The workflow refuses a tag that is not on `main` or whose version differs from `Cargo.toml`. It then publishes the images `main`'s run already tested and built for that commit (after checking their signature and scanning them again), so pushing the tag right after the merge is fine: it waits for `main`'s run. If `main`'s run failed or its images don't check out, it runs the tests and builds the image itself. Finally it tags and signs the image and creates the GitHub Release with generated notes.
 
 To publish a release's image again (a broken build, a fix to the Publish workflow), run **Publish** by hand from `main` with the tag (`gh workflow run publish.yml --ref main -f tag=v1.0.2`). It checks the tag as above, then builds, scans and signs that tag's commit with `main`'s workflow (without testing it again: it was tested when it was tagged), moves the release's image tag `X.Y.Z` to the new image (and `X.Y`, `X` and `latest` when it is the newest release), and updates the digest in the existing GitHub Release. `edge` does not move.
 
