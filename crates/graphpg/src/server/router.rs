@@ -272,6 +272,25 @@ pub fn debug_routes(state: &ServerState) -> Router<Arc<ServerState>> {
     router
 }
 
+/// Mounts the built-in Streamable HTTP MCP endpoint (`mcp.path`) when `mcp.enabled` is true.
+pub fn mcp_routes(state: &ServerState) -> Router<Arc<ServerState>> {
+    let settings = state.settings();
+    let Some(mcp) = settings
+        .config
+        .as_ref()
+        .map(|c| &c.mcp)
+        .filter(|m| m.enabled)
+    else {
+        return Router::new();
+    };
+    Router::new().route(
+        &mcp.path,
+        post(super::mcp::mcp_post_handler)
+            .get(super::mcp::mcp_get_handler)
+            .delete(super::mcp::mcp_delete_handler),
+    )
+}
+
 /// Mounts the Prometheus endpoint at `telemetry.metrics.path`, unless it is off or has a
 /// listener of its own (`telemetry.metrics.listen`).
 pub fn metrics_routes(state: &ServerState) -> Router<Arc<ServerState>> {
@@ -404,6 +423,8 @@ fn cors_layer(cors: &CorsConfig) -> Option<CorsLayer> {
             "if-match",
             "range",
             "x-min-wal-position",
+            "mcp-session-id",
+            "mcp-protocol-version",
         ]
         .iter()
         .map(|h| HeaderName::from_static(h))
@@ -466,6 +487,15 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
         router = router.merge(graphql);
         router = router.merge(sdl_routes(&state));
     }
+
+    let mut mcp = mcp_routes(&state).layer(body_limit);
+    if limited {
+        mcp = mcp.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::rate_limit::limit_graphql,
+        ));
+    }
+    router = router.merge(mcp);
 
     if state.openapi_enabled {
         let mut rest = rest_routes(&served_schemas(&state)).layer(body_limit);

@@ -1351,6 +1351,12 @@ pub struct FunctionMetadata {
     /// or an array it returns, is non-null.
     #[serde(default)]
     pub not_null: bool,
+    /// Exposed automatically as a typed MCP tool (`@mcp` or `@mcp <description>` in its comment).
+    #[serde(default)]
+    pub mcp: bool,
+    /// Description shown for the auto-discovered MCP tool (`@mcp <description>` or SQL description).
+    #[serde(default)]
+    pub mcp_description: Option<String>,
 }
 
 impl FunctionMetadata {
@@ -4062,6 +4068,8 @@ pub struct CommentHints {
     pub primary_key: Vec<String>,
     /// `@notNull`: the value (and each element of an array or a set) is never null.
     pub not_null: bool,
+    /// `@mcp` or `@mcp <description>`: expose an annotated SQL function as a typed MCP tool.
+    pub mcp: Option<String>,
 }
 
 impl CommentHints {
@@ -4091,6 +4099,11 @@ impl CommentHints {
                 hints.name = Some(name.to_string());
             } else if trimmed == "@notNull" {
                 hints.not_null = true;
+            } else if let Some(rest) = trimmed
+                .strip_prefix("@mcp")
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+            {
+                hints.mcp = Some(rest.trim().to_string());
             } else if let Some(columns) = trimmed.strip_prefix("@primaryKey ") {
                 hints.primary_key = columns
                     .split(|c: char| c == ',' || c.is_whitespace())
@@ -4144,6 +4157,14 @@ impl DatabaseCatalog {
             }
             f.deprecation = hints.deprecated;
             f.not_null = hints.not_null;
+            if let Some(mcp_desc) = hints.mcp {
+                f.mcp = true;
+                f.mcp_description = if !mcp_desc.is_empty() {
+                    Some(mcp_desc)
+                } else {
+                    f.description.clone()
+                };
+            }
         }
         for c in &mut self.composites {
             let hints = CommentHints::parse(c.description.as_deref());
@@ -4462,6 +4483,27 @@ mod naming_tests {
             let hints = CommentHints::parse(Some(comment));
             assert!(!hints.not_null, "{comment}");
             assert_eq!(hints.description.as_deref(), Some(comment));
+        }
+    }
+
+    #[test]
+    fn mcp_hint() {
+        let described = CommentHints::parse(Some(
+            "Internal comment.\n@mcp Look up open slots for a practitioner",
+        ));
+        assert_eq!(described.description.as_deref(), Some("Internal comment."));
+        assert_eq!(
+            described.mcp.as_deref(),
+            Some("Look up open slots for a practitioner")
+        );
+
+        let bare = CommentHints::parse(Some("Greeting helper.\n  @mcp  "));
+        assert_eq!(bare.description.as_deref(), Some("Greeting helper."));
+        assert_eq!(bare.mcp.as_deref(), Some(""));
+
+        for other in ["@mcpTool", "Exposed via @mcp"] {
+            let parsed = CommentHints::parse(Some(other));
+            assert!(parsed.mcp.is_none(), "{other}");
         }
     }
 

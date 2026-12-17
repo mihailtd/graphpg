@@ -4,6 +4,7 @@ pub mod cache;
 pub mod debug;
 pub mod http;
 pub mod incremental;
+pub mod mcp;
 pub mod partial;
 pub mod persisted;
 pub mod rate_limit;

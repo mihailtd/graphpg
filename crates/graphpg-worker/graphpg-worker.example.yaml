@@ -1,0 +1,130 @@
+# Example configuration for `graphpg-worker`.
+# Generate the matching JSON Schema with: `graphpg-worker schema > graphpg-worker.schema.json`
+# Set `DATABASE_URL` in the environment (never in YAML).
+# Dynamic pauses (`pause_target`, `pause_queue`, `pause_flag`) and SQL enqueue options
+# (`job_key_mode`, `flags`, `enqueue_many`) are documented in `docs/worker.md`.
+database:
+  pool_size: 20
+
+worker:
+  schema: graphpg_worker
+  install: auto                 # auto | manual (`graphpg-worker sql` prints DDL)
+  shutdown_grace: 30s
+  heartbeat_interval: 15s
+  missed_heartbeats: 4
+  batch_size: 20
+  poll_interval: 1s
+  unknown_target: snooze        # snooze (rolling-deploy safe) | abort
+  unknown_target_snooze: 15s
+  pause_recheck_interval: 30s
+
+  retention:
+    enabled: true
+    completed: 7d
+    dead: 30d
+    interval: 1h
+
+  queues:
+    email:
+      concurrency: 8
+      timeout: 15s
+      retry:
+        max_attempts: 8
+        backoff: 10s
+        max_backoff: 1h
+        jitter: true
+      rate_limit: { max: 50, per: 1s }
+    pdf:
+      concurrency: 2
+      timeout: 60s
+      retry:
+        max_attempts: 4
+        backoff: 30s
+        max_backoff: 15m
+    notifications:
+      concurrency: 16
+      timeout: 10s
+      retry:
+        max_attempts: 6
+        backoff: 5s
+        max_backoff: 30m
+    imports:
+      concurrency: 4
+      timeout: 120s
+      retry:
+        max_attempts: 3
+        backoff: 30s
+        max_backoff: 10m
+    workflows:
+      concurrency: 8
+      timeout: 30s
+      retry:
+        max_attempts: 10
+        backoff: 10s
+        max_backoff: 1h
+
+  targets:
+    post_visit_feedback:
+      kind: http
+      queue: workflows
+      url: ${APP_INTERNAL_URL:-http://127.0.0.1:3000}/api/internal/jobs/workflow-step
+      secret: ${WORKER_WEBHOOK_SECRET:-whsec_dGVzdHNlY3JldA==}
+      headers:
+        x-graphpg-target: post_visit_feedback
+
+    render_invoice_pdf:
+      kind: http
+      queue: pdf
+      url: ${APP_INTERNAL_URL:-http://127.0.0.1:3000}/api/internal/jobs/render-pdf
+      secret: ${WORKER_WEBHOOK_SECRET:-whsec_dGVzdHNlY3JldA==}
+
+    dispatch_programme_reminders:
+      kind: sql
+      queue: workflows
+      role: programme_scheduler
+      statement: "SELECT portal.dispatch_programme_reminders()"
+      statement_timeout: 15s
+
+    extend_schedule_slots:
+      kind: sql
+      queue: workflows
+      role: programme_scheduler
+      statement: "SELECT portal.extend_schedule_slots()"
+      statement_timeout: 120s
+
+  schedules:
+    programme_reminders:
+      cron: "*/30 * * * * *"
+      timezone: UTC
+      target: dispatch_programme_reminders
+      catch_up: latest          # latest | none
+    slot_extension:
+      cron: "0 * * * *"
+      timezone: UTC
+      target: extend_schedule_slots
+      catch_up: latest
+
+board:
+  # Default: enabled in `--mode dev`, disabled in `--mode prod` unless explicitly set.
+  listen: 127.0.0.1:8081
+  # Optional auth for `apalis-board` and `/api/v1/graphpg/*` operational routes:
+  # auth:
+  #   bearer_token: ${BOARD_BEARER_TOKEN}
+  #   trusted_header:
+  #     name: x-forwarded-groups
+  #     allowed_values: [platform_admin]
+  #   oidc:
+  #     issuer: https://auth.innovi.care
+  #     audience: graphpg-worker-board
+  #     leeway_seconds: 30
+  #     required_claim:
+  #       path: urn:zitadel:iam:org:project:roles
+  #       contains: platform_admin
+
+telemetry:
+  logs:
+    level: info
+    format: text
+  metrics:
+    enabled: true
+    path: /metrics

@@ -548,6 +548,10 @@ impl ExecutionEngine {
             CompiledOperation::Query(_) => "query",
             CompiledOperation::Mutation(_) => "mutation",
         };
+        let operation_name = match compiled {
+            CompiledOperation::Query(_) => "SELECT",
+            CompiledOperation::Mutation(_) => "TRANSACTION",
+        };
         let span = tracing::info_span!(
             "db.operation",
             // `{db.system.name}`: the conventions' name when there is no single statement
@@ -557,9 +561,15 @@ impl ExecutionEngine {
             db.system.name = "postgresql",
             // The older name, which Tempo's service graphs look for
             db.system = "postgresql",
+            db.operation.name = operation_name,
+            db.query.text = tracing::field::Empty,
             graphpg.operation.type = kind,
             error.type = tracing::field::Empty,
         );
+        if crate::telemetry::record_sql() {
+            let text = summarize_query_text(compiled);
+            span.record("db.query.text", text.as_str());
+        }
         let start = std::time::Instant::now();
         let result = Self::run_with_retries(conn, compiled, explain, explain_io, auth_ctx)
             .instrument(span.clone())
@@ -984,5 +994,31 @@ impl ExecutionEngine {
 
     fn param_refs(params: &[String]) -> Vec<&(dyn ToSql + Sync)> {
         params.iter().map(|s| s as &(dyn ToSql + Sync)).collect()
+    }
+}
+
+fn summarize_query_text(compiled: &CompiledOperation) -> String {
+    const MAX_BYTES: usize = 4096;
+    let raw = match compiled {
+        CompiledOperation::Query(q) => q.sql.clone(),
+        CompiledOperation::Mutation(mutations) => {
+            let mut parts = Vec::new();
+            for m in mutations {
+                for w in &m.writes {
+                    parts.push(w.statement.query.sql.as_str());
+                }
+                parts.push(m.payload.query.sql.as_str());
+            }
+            parts.join(";\n")
+        }
+    };
+    if raw.len() <= MAX_BYTES {
+        raw
+    } else {
+        let mut end = MAX_BYTES;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &raw[..end])
     }
 }

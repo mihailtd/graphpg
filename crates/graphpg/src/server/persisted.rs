@@ -17,7 +17,12 @@
 //!
 //! The resolved text goes down the same path as any other: the document and compiled
 //! operation caches are keyed by it, so a persisted query is planned once like the rest.
+use crate::catalog::DatabaseCatalog;
+use crate::compiler::SqlCompiler;
 use crate::config::models::PersistedQueriesConfig;
+use crate::plan::Limits;
+use crate::planner::QueryPlanner;
+use crate::server::cache::RequestCache;
 use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Schema};
 use axum::http::StatusCode;
@@ -61,6 +66,15 @@ impl Rejection {
             "PersistedQueryNotFound",
         )
     }
+}
+
+/// Outcome of pre-warming a persisted query manifest on startup or reload.
+#[derive(Debug, Default)]
+pub struct WarmReport {
+    pub problems: Vec<String>,
+    pub limit_warnings: Vec<String>,
+    pub documents_warmed: usize,
+    pub operations_warmed: usize,
 }
 
 /// The known operations: the manifest's, and those clients registered.
@@ -131,6 +145,17 @@ impl PersistedQueries {
         self.allow_list
     }
 
+    /// Deterministic list of `(id, query_text)` pairs in the manifest, sorted by `id`.
+    pub fn manifest_entries(&self) -> Vec<(&str, Arc<str>)> {
+        let mut entries: Vec<(&str, Arc<str>)> = self
+            .by_id
+            .iter()
+            .map(|(id, body)| (id.as_str(), body.clone()))
+            .collect();
+        entries.sort_by_key(|(a, _)| *a);
+        entries
+    }
+
     /// The manifest's operations that do not validate against `schema`, one line each.
     pub fn check(&self, schema: &Valid<Schema>) -> Vec<String> {
         let mut problems: Vec<String> = self
@@ -144,6 +169,96 @@ impl PersistedQueries {
             .collect();
         problems.sort();
         problems
+    }
+
+    /// Parses, validates, limit-checks, and pre-warms [`RequestCache`] for all manifest entries
+    /// on startup or schema reload.
+    pub fn warm(
+        &self,
+        schema: &Valid<Schema>,
+        catalog: &DatabaseCatalog,
+        default_schema: &str,
+        limits: &Limits,
+        sql_comments: bool,
+        cache: &RequestCache,
+    ) -> WarmReport {
+        let mut report = WarmReport::default();
+        for (id, body) in self.manifest_entries() {
+            let doc =
+                match ExecutableDocument::parse_and_validate(schema, &*body, "manifest.graphql") {
+                    Ok(doc) => Arc::new(doc),
+                    Err(err) => {
+                        report
+                            .problems
+                            .push(format!("operation `{id}`: {}", err.errors));
+                        continue;
+                    }
+                };
+            cache.store_document(&body, doc.clone());
+            report.documents_warmed += 1;
+
+            let planner = QueryPlanner::with_context(catalog, default_schema, Some(&**doc), None)
+                .with_limits(*limits);
+
+            let ops: Vec<_> = doc
+                .operations
+                .anonymous
+                .iter()
+                .map(|op| (None, op))
+                .chain(
+                    doc.operations
+                        .named
+                        .iter()
+                        .map(|(name, op)| (Some(name.as_str()), op)),
+                )
+                .collect();
+
+            for (op_name, op) in ops {
+                let target_type = match op.operation_type {
+                    apollo_compiler::ast::OperationType::Query => "Query",
+                    apollo_compiler::ast::OperationType::Mutation => "Mutation",
+                    apollo_compiler::ast::OperationType::Subscription => continue,
+                };
+                let has_required_var_without_default = op
+                    .variables
+                    .iter()
+                    .any(|v| v.default_value.is_none() && v.ty.is_non_null());
+                if has_required_var_without_default {
+                    continue;
+                }
+                let root_fields = planner.flatten_selections(&op.selection_set, Some(target_type));
+                if root_fields.iter().any(|f| f.name.starts_with("__")) {
+                    continue;
+                }
+                match planner.plan_operation(op) {
+                    Ok(plan) => {
+                        if op.variables.is_empty() {
+                            let mut compiled = SqlCompiler::compile_operation(&plan);
+                            if sql_comments {
+                                let kind = if op.operation_type.is_mutation() {
+                                    "mutation"
+                                } else {
+                                    "query"
+                                };
+                                compiled.tag(&[
+                                    ("application", "graphpg"),
+                                    ("graphql_operation", op_name.unwrap_or(id)),
+                                    ("graphql_type", kind),
+                                ]);
+                            }
+                            cache.store_operation(&body, op_name, None, Arc::new(compiled));
+                            report.operations_warmed += 1;
+                        }
+                    }
+                    Err(err) => {
+                        report
+                            .limit_warnings
+                            .push(format!("operation `{id}`: {err}"));
+                    }
+                }
+            }
+        }
+        report
     }
 
     /// Whether `text` is one of the manifest's operations (so the allow-list lets it run).

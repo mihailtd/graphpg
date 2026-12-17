@@ -548,7 +548,8 @@ impl ConfigSchemaGenerator {
                         "type": "object",
                         "description": "One span per request, with planning, compilation and execution inside it",
                         "properties": {
-                            "sample_ratio": { "type": ["number", "string"], "minimum": 0, "maximum": 1, "description": "Share of new traces recorded (default 1); a request with a W3C traceparent follows the caller's decision" }
+                            "sample_ratio": { "type": ["number", "string"], "minimum": 0, "maximum": 1, "description": "Share of new traces recorded (default 1); a request with a W3C traceparent follows the caller's decision" },
+                            "record_sql": Self::switch_described("Record parameterized `db.query.text` attributes on `db.operation` spans (default false)")
                         },
                         "additionalProperties": false
                     },
@@ -565,6 +566,21 @@ impl ConfigSchemaGenerator {
                         },
                         "additionalProperties": false
                     }
+                },
+                "additionalProperties": false
+            }),
+        );
+        settings.insert(
+            "mcp".to_string(),
+            json!({
+                "type": "object",
+                "description": "Built-in automatic Streamable HTTP MCP server exposing BM25 `search_schema`, `execute_query`, and `@mcp`-annotated SQL functions for AI agents",
+                "properties": {
+                    "enabled": Self::switch_described("Serve the automatic MCP endpoint (default false)"),
+                    "path": { "type": "string", "description": "Endpoint path (default /mcp)" },
+                    "server_name": { "type": "string", "description": "Server name returned in MCP initialize (default graphpg)" },
+                    "mutations": Self::switch_described("Allow Mutation operations in `execute_query` and `VOLATILE` `@mcp` SQL functions (default false: read-only)"),
+                    "instructions": { "type": "string", "description": "Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance in `initialize.instructions` and `prompts/get`" }
                 },
                 "additionalProperties": false
             }),
@@ -661,6 +677,11 @@ impl ConfigSchemaGenerator {
                 "replica_wait_timeout": {
                     "type": ["string", "integer", "null"],
                     "description": "How long a PostgreSQL 19+ read replica waits (`WAIT FOR LSN`) to catch up to `X-Min-WAL-Position` before falling back to the primary (e.g. `50ms`, default `off`)"
+                },
+                "pre_request": {
+                    "type": ["string", "null"],
+                    "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}(\\.[a-zA-Z_][a-zA-Z0-9_]{0,62})?$",
+                    "description": "Optional PostgreSQL function (`func` or `schema.func`) executed inside each request transaction after role and JWT settings"
                 }
             },
             "additionalProperties": false

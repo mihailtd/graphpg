@@ -1,0 +1,1919 @@
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{Duration as ChronoDuration, Utc};
+use graphpg_worker::config::{
+    BoardAuthConfig, BoardConfig, CatchUp, DatabaseConfig, HumanDuration, InstallMode, Mode,
+    OidcBoardAuth, QueueConfig, RequiredClaim, RetryConfig, ScheduleConfig, TargetConfig,
+    TrustedHeaderAuth, UnknownTargetPolicy, WorkerConfig, WorkerSection,
+};
+use graphpg_worker::db::{
+    cancel_job, cleanup_jobs, enqueue_job, enqueue_job_with_flags, enqueue_job_with_mode,
+    enqueue_many_jobs, record_schedule_slot, reschedule_job, setup_database, JobKeyMode, NewJob,
+};
+use graphpg_worker::metrics::WorkerMetrics;
+use graphpg_worker::server::build_router;
+use graphpg_worker::signing::verify_webhook;
+use graphpg_worker::worker::{make_storage, run_with_shutdown};
+use http_body_util::BodyExt;
+use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, PgPool, Row};
+use std::collections::{BTreeMap, HashMap};
+use std::net::TcpListener as StdTcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const DEFAULT_URL: &str = "postgres://postgres:postgres@localhost:5432/graphpg_test";
+
+fn db_url() -> &'static str {
+    static URL: OnceLock<String> = OnceLock::new();
+    URL.get_or_init(|| {
+        std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| DEFAULT_URL.to_string())
+    })
+}
+
+fn free_addr() -> String {
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("local addr").to_string()
+}
+
+async fn connect_and_setup() -> PgPool {
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(db_url())
+        .await
+        .expect("connect to PostgreSQL (set TEST_DATABASE_URL)");
+    // Serialize apalis migrations across concurrent integration tests.
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    sqlx::query("SELECT pg_advisory_lock(7461099)")
+        .execute(&mut *conn)
+        .await
+        .expect("advisory lock");
+    setup_database(&pool, "graphpg_worker", InstallMode::Auto)
+        .await
+        .expect("setup graphpg_worker");
+    sqlx::query("SELECT pg_advisory_unlock(7461099)")
+        .execute(&mut *conn)
+        .await
+        .expect("advisory unlock");
+    pool
+}
+
+#[tokio::test]
+async fn sql_facade_dedup_reschedule_and_cancel() {
+    let pool = connect_and_setup().await;
+    // Manual check succeeds once installed
+    setup_database(&pool, "graphpg_worker", InstallMode::Manual)
+        .await
+        .expect("manual check passes");
+    // Missing schema reports actionable error
+    let err = setup_database(&pool, "missing_worker_schema", InstallMode::Manual)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("graphpg-worker sql"), "{err}");
+
+    let queue = format!("q_facade_{}", Uuid::now_v7().simple());
+    let key = format!("dedup-{}", Uuid::now_v7().simple());
+    let future_at = Utc::now() + ChronoDuration::hours(1);
+
+    let id1 = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "noop",
+        &json!({"n": 1}),
+        future_at,
+        Some(&key),
+        0,
+        5,
+    )
+    .await
+    .expect("first enqueue");
+
+    let id2 = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "noop",
+        &json!({"n": 2}),
+        future_at,
+        Some(&key),
+        0,
+        5,
+    )
+    .await
+    .expect("duplicate idempotency_key returns existing job");
+    assert_eq!(id1, id2);
+
+    let new_run_at = Utc::now() + ChronoDuration::hours(2);
+    assert!(
+        reschedule_job(&pool, "graphpg_worker", &queue, &key, new_run_at)
+            .await
+            .expect("reschedule")
+    );
+
+    assert!(cancel_job(&pool, "graphpg_worker", &queue, &key)
+        .await
+        .expect("cancel"));
+    // Second cancel returns false because job is already Killed
+    assert!(!cancel_job(&pool, "graphpg_worker", &queue, &key)
+        .await
+        .expect("second cancel"));
+
+    let row =
+        sqlx::query("SELECT status, last_result->>'Err' AS err FROM apalis.jobs WHERE id = $1")
+            .bind(&id1)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch cancelled job");
+    assert_eq!(row.get::<String, _>("status"), "Killed");
+    assert_eq!(row.get::<String, _>("err"), "cancelled");
+}
+
+#[tokio::test]
+async fn sql_target_executes_and_serves_board_and_metrics() {
+    let pool = connect_and_setup().await;
+    sqlx::raw_sql(AssertSqlSafe(
+        "CREATE SCHEMA IF NOT EXISTS worker_test_sink;
+         CREATE TABLE IF NOT EXISTS worker_test_sink.records (id text PRIMARY KEY, note text NOT NULL);",
+    ))
+    .execute(&pool)
+    .await
+    .expect("create sink table");
+
+    let queue = format!("q_sql_{}", Uuid::now_v7().simple());
+    let record_id = format!("rec_{}", Uuid::now_v7().simple());
+    let listen_addr = free_addr();
+
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        queue.clone(),
+        QueueConfig {
+            concurrency: 2,
+            timeout: HumanDuration(Duration::from_secs(10)),
+            max_attempts: Some(3),
+            batch_size: Some(5),
+            ..Default::default()
+        },
+    );
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "write_sink".to_string(),
+        TargetConfig::Sql {
+            queue: queue.clone(),
+            role: None,
+            statement:
+                "INSERT INTO worker_test_sink.records (id, note) VALUES ($1->>'id', $1->>'note')"
+                    .to_string(),
+            statement_timeout: Some(HumanDuration(Duration::from_secs(5))),
+            pass_payload: true,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(100)),
+            queues,
+            targets,
+            schedules: BTreeMap::new(),
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: listen_addr.clone(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Dev, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait for HTTP server readiness
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{listen_addr}");
+    for _ in 0..50 {
+        if let Ok(resp) = client.get(format!("{base_url}/ready")).send().await {
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let job_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "write_sink",
+        &json!({"id": record_id, "note": "hello-from-sql-target"}),
+        Utc::now(),
+        Some(&format!("sink-{record_id}")),
+        0,
+        3,
+    )
+    .await
+    .expect("enqueue sql job");
+
+    // Wait for the job to complete
+    let mut note_found = None;
+    for _ in 0..80 {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT note FROM worker_test_sink.records WHERE id = $1")
+                .bind(&record_id)
+                .fetch_optional(&pool)
+                .await
+                .expect("poll sink table");
+        if let Some((note,)) = row {
+            note_found = Some(note);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(note_found.as_deref(), Some("hello-from-sql-target"));
+
+    // Verify job transitioned to Done in apalis.jobs
+    let mut job_status = String::new();
+    for _ in 0..40 {
+        job_status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fetch job status");
+        if job_status == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(job_status, "Done");
+
+    // Check Prometheus /metrics, apalis-board API, and ServeUI HTML
+    let metrics_text = client
+        .get(format!("{base_url}/metrics"))
+        .send()
+        .await
+        .expect("GET /metrics")
+        .text()
+        .await
+        .expect("metrics body");
+    assert!(
+        metrics_text.contains(&format!(
+            "graphpg_worker_jobs_total{{queue=\"{queue}\",target=\"write_sink\",outcome=\"completed\"}} 1"
+        )),
+        "{metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("graphpg_worker_queue_depth"),
+        "{metrics_text}"
+    );
+
+    let queues_resp = client
+        .get(format!("{base_url}/api/v1/queues"))
+        .send()
+        .await
+        .expect("GET /api/v1/queues");
+    assert_eq!(queues_resp.status(), StatusCode::OK);
+
+    let overview_resp = client
+        .get(format!("{base_url}/api/v1/overview"))
+        .send()
+        .await
+        .expect("GET /api/v1/overview");
+    assert_eq!(overview_resp.status(), StatusCode::OK);
+
+    let ui_resp = client
+        .get(format!("{base_url}/"))
+        .send()
+        .await
+        .expect("GET /");
+    assert_eq!(ui_resp.status(), StatusCode::OK);
+    let ui_html = ui_resp.text().await.expect("ui html");
+    assert!(
+        ui_html.contains("<html") || ui_html.contains("<!DOCTYPE"),
+        "{ui_html}"
+    );
+
+    let _ = shutdown_tx.send(());
+    handle
+        .await
+        .expect("join worker task")
+        .expect("clean shutdown");
+}
+
+#[derive(Clone)]
+struct HookState {
+    secret: String,
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn webhook_ok(
+    State(state): State<HookState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> StatusCode {
+    let id = headers
+        .get("webhook-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let ts: i64 = headers
+        .get("webhook-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let sig = headers
+        .get("webhook-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !verify_webhook(&state.secret, id, ts, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let val: Value = serde_json::from_slice(&body).expect("json body");
+    state.received.lock().unwrap().push(val);
+    StatusCode::OK
+}
+
+async fn webhook_bad() -> StatusCode {
+    StatusCode::BAD_REQUEST
+}
+
+#[tokio::test]
+async fn http_target_signs_standard_webhooks_and_aborts_on_4xx() {
+    let pool = connect_and_setup().await;
+    let secret = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".to_string();
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let hook_state = HookState {
+        secret: secret.clone(),
+        received: received.clone(),
+    };
+
+    let hook_app = Router::new()
+        .route("/ok", post(webhook_ok))
+        .route("/bad", post(webhook_bad))
+        .with_state(hook_state);
+    let hook_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hook listener");
+    let hook_addr = hook_listener.local_addr().expect("hook addr");
+    let (hook_tx, hook_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app)
+            .with_graceful_shutdown(async move {
+                let _ = hook_rx.await;
+            })
+            .await;
+    });
+
+    let queue = format!("q_http_{}", Uuid::now_v7().simple());
+    let listen_addr = free_addr();
+
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        queue.clone(),
+        QueueConfig {
+            concurrency: 2,
+            timeout: HumanDuration(Duration::from_secs(5)),
+            max_attempts: Some(5),
+            batch_size: Some(5),
+            ..Default::default()
+        },
+    );
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "send_ok".to_string(),
+        TargetConfig::Http {
+            queue: queue.clone(),
+            url: format!("http://{hook_addr}/ok"),
+            secret: Some(secret),
+            headers: BTreeMap::new(),
+            timeout: Some(HumanDuration(Duration::from_secs(5))),
+            retry_4xx: false,
+        },
+    );
+    targets.insert(
+        "send_bad".to_string(),
+        TargetConfig::Http {
+            queue: queue.clone(),
+            url: format!("http://{hook_addr}/bad"),
+            secret: None,
+            headers: BTreeMap::new(),
+            timeout: Some(HumanDuration(Duration::from_secs(5))),
+            retry_4xx: false,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(100)),
+            queues,
+            targets,
+            schedules: BTreeMap::new(),
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(false),
+            listen: listen_addr.clone(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Prod, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    for _ in 0..50 {
+        if let Ok(resp) = client
+            .get(format!("http://{listen_addr}/ready"))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ok_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "send_ok",
+        &json!({"encounter_id": "enc-1"}),
+        Utc::now(),
+        None,
+        0,
+        5,
+    )
+    .await
+    .expect("enqueue ok webhook");
+
+    let bad_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "send_bad",
+        &json!({"encounter_id": "enc-2"}),
+        Utc::now(),
+        None,
+        0,
+        5,
+    )
+    .await
+    .expect("enqueue bad webhook");
+
+    let mut statuses: HashMap<String, (String, i32)> = HashMap::new();
+    for _ in 0..80 {
+        let rows = sqlx::query("SELECT id, status, attempts FROM apalis.jobs WHERE id = ANY($1)")
+            .bind(vec![ok_id.clone(), bad_id.clone()])
+            .fetch_all(&pool)
+            .await
+            .expect("poll job statuses");
+        statuses.clear();
+        for r in rows {
+            statuses.insert(r.get("id"), (r.get("status"), r.get("attempts")));
+        }
+        if statuses.get(&ok_id).is_some_and(|(s, _)| s == "Done")
+            && statuses.get(&bad_id).is_some_and(|(s, _)| s == "Killed")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(statuses.get(&ok_id).map(|(s, _)| s.as_str()), Some("Done"));
+    let (bad_status, bad_attempts) = statuses.get(&bad_id).expect("bad job row");
+    assert_eq!(bad_status, "Killed");
+    assert!(
+        *bad_attempts <= 1,
+        "400 should abort without retrying, got {bad_attempts}"
+    );
+
+    let hooks = received.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["target"], "send_ok");
+    assert_eq!(hooks[0]["payload"]["encounter_id"], "enc-1");
+
+    let _ = shutdown_tx.send(());
+    let _ = hook_tx.send(());
+    handle
+        .await
+        .expect("join worker task")
+        .expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn board_auth_protects_board_while_keeping_probes_open() {
+    let pool = connect_and_setup().await;
+    let config = WorkerConfig {
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: "127.0.0.1:0".to_string(),
+            auth: Some(BoardAuthConfig {
+                bearer_token: Some("ops-secret-token".to_string()),
+                trusted_header: Some(TrustedHeaderAuth {
+                    name: "x-forwarded-groups".to_string(),
+                    allowed_values: vec!["platform_admin".to_string()],
+                }),
+                oidc: None,
+            }),
+        },
+        ..Default::default()
+    };
+
+    let storage = make_storage(&pool, "default", &QueueConfig::default(), &config);
+    let app = build_router(
+        pool,
+        &config,
+        Arc::new(WorkerMetrics::new()),
+        vec![("default".to_string(), storage)],
+        None,
+        true,
+        None,
+    );
+
+    // Probes stay open
+    let health = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // Unauthenticated board API -> 401
+    let unauth = app
+        .clone()
+        .oneshot(Request::get("/api/v1/queues").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Wrong group header -> 401
+    let wrong_hdr = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/queues")
+                .header("x-forwarded-groups", "clinic_user")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_hdr.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid Bearer token -> 200
+    let ok_bearer = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/queues")
+                .header("authorization", "Bearer ops-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer.status(), StatusCode::OK);
+
+    // Valid SSO trusted header -> 200 (also serves ServeUI HTML on /)
+    let ok_sso = app
+        .oneshot(
+            Request::get("/")
+                .header("x-forwarded-groups", "platform_admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_sso.status(), StatusCode::OK);
+    let body = ok_sso.into_body().collect().await.unwrap().to_bytes();
+    assert!(!body.is_empty());
+}
+
+#[tokio::test]
+async fn job_key_mode_replace_preserve_and_enqueue_many() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_modes_{}", Uuid::now_v7().simple());
+    let key_replace = format!("rep-{}", Uuid::now_v7().simple());
+    let key_preserve = format!("pres-{}", Uuid::now_v7().simple());
+
+    let t1 = Utc::now() + ChronoDuration::hours(1);
+    let t2 = Utc::now() + ChronoDuration::hours(3);
+
+    // 1) replace updates payload + run_at
+    let r1 = enqueue_job_with_mode(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "t",
+        &json!({"v": 1}),
+        t1,
+        Some(&key_replace),
+        0,
+        5,
+        JobKeyMode::Replace,
+    )
+    .await
+    .unwrap();
+    let r2 = enqueue_job_with_mode(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "t",
+        &json!({"v": 2}),
+        t2,
+        Some(&key_replace),
+        2,
+        5,
+        JobKeyMode::Replace,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1, r2);
+    let row = sqlx::query(
+        "SELECT convert_from(job, 'UTF8')::jsonb AS body, priority, EXTRACT(EPOCH FROM run_at)::bigint AS run_epoch
+         FROM apalis.jobs WHERE id = $1",
+    )
+    .bind(&r1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<Value, _>("body")["payload"]["v"], 2);
+    assert_eq!(row.get::<i32, _>("priority"), 2);
+    assert!((row.get::<i64, _>("run_epoch") - t2.timestamp()).abs() <= 2);
+
+    // 2) preserve_run_at updates payload while keeping original run_at
+    let p1 = enqueue_job_with_mode(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "t",
+        &json!({"v": 10}),
+        t1,
+        Some(&key_preserve),
+        0,
+        5,
+        JobKeyMode::PreserveRunAt,
+    )
+    .await
+    .unwrap();
+    let p2 = enqueue_job_with_mode(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "t",
+        &json!({"v": 20}),
+        t2,
+        Some(&key_preserve),
+        0,
+        5,
+        JobKeyMode::PreserveRunAt,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1, p2);
+    let row_p = sqlx::query(
+        "SELECT convert_from(job, 'UTF8')::jsonb AS body, EXTRACT(EPOCH FROM run_at)::bigint AS run_epoch
+         FROM apalis.jobs WHERE id = $1",
+    )
+    .bind(&p1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row_p.get::<Value, _>("body")["payload"]["v"], 20);
+    assert!((row_p.get::<i64, _>("run_epoch") - t1.timestamp()).abs() <= 2);
+
+    // 3) enqueue_many inserts batch in order
+    let ids = enqueue_many_jobs(
+        &pool,
+        "graphpg_worker",
+        &[
+            NewJob {
+                queue: &queue,
+                target: "t",
+                payload: json!({"idx": 1}),
+                run_at: t1,
+                idempotency_key: None,
+                priority: 0,
+                max_attempts: 4,
+                job_key_mode: JobKeyMode::Dedupe,
+                flags: vec!["tenant:a".to_string()],
+            },
+            NewJob {
+                queue: &queue,
+                target: "t",
+                payload: json!({"idx": 2}),
+                run_at: t1,
+                idempotency_key: Some(&key_preserve),
+                priority: 0,
+                max_attempts: 4,
+                job_key_mode: JobKeyMode::Dedupe,
+                flags: vec![],
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[1], p1);
+}
+
+#[derive(Clone)]
+struct FlakyState {
+    calls: Arc<AtomicUsize>,
+    succeed_after: Arc<AtomicUsize>,
+}
+
+async fn flaky_handler(State(state): State<FlakyState>) -> StatusCode {
+    let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+    let threshold = state.succeed_after.load(Ordering::SeqCst);
+    if n >= threshold {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+#[tokio::test]
+async fn retry_backoff_dead_letter_and_replay_via_api() {
+    let pool = connect_and_setup().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let succeed_after = Arc::new(AtomicUsize::new(3));
+    let state = FlakyState {
+        calls: calls.clone(),
+        succeed_after: succeed_after.clone(),
+    };
+    let hook_app = Router::new()
+        .route("/flaky", post(flaky_handler))
+        .with_state(state);
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let (hook_tx, hook_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_app)
+            .with_graceful_shutdown(async move {
+                let _ = hook_rx.await;
+            })
+            .await;
+    });
+
+    let queue = format!("q_retry_{}", Uuid::now_v7().simple());
+    let listen_addr = free_addr();
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        queue.clone(),
+        QueueConfig {
+            concurrency: 1,
+            timeout: HumanDuration(Duration::from_secs(5)),
+            max_attempts: None,
+            retry: RetryConfig {
+                max_attempts: 2,
+                backoff: HumanDuration(Duration::from_millis(120)),
+                max_backoff: HumanDuration(Duration::from_millis(300)),
+                jitter: false,
+            },
+            rate_limit: None,
+            batch_size: Some(5),
+        },
+    );
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "flaky_target".to_string(),
+        TargetConfig::Http {
+            queue: queue.clone(),
+            url: format!("http://{hook_addr}/flaky"),
+            secret: None,
+            headers: BTreeMap::new(),
+            timeout: Some(HumanDuration(Duration::from_secs(5))),
+            retry_4xx: false,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(60)),
+            queues,
+            targets,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: listen_addr.clone(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Dev, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{listen_addr}");
+    for _ in 0..50 {
+        if let Ok(r) = client.get(format!("{base_url}/ready")).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let job_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "flaky_target",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        2,
+    )
+    .await
+    .unwrap();
+
+    // Fails twice -> dead-lettered as Killed
+    let mut status = String::new();
+    for _ in 0..80 {
+        status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if status == "Killed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, "Killed");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Allow 3rd call to succeed and replay via HTTP API
+    succeed_after.store(3, Ordering::SeqCst);
+    let replay_resp = client
+        .post(format!("{base_url}/api/v1/graphpg/jobs/{job_id}/replay"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+
+    for _ in 0..80 {
+        status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if status == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, "Done");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let _ = shutdown_tx.send(());
+    let _ = hook_tx.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pause_and_resume_target_via_api() {
+    let pool = connect_and_setup().await;
+    sqlx::raw_sql(AssertSqlSafe(
+        "CREATE SCHEMA IF NOT EXISTS worker_test_sink;
+         CREATE TABLE IF NOT EXISTS worker_test_sink.records (id text PRIMARY KEY, note text NOT NULL);",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let queue = format!("q_pause_{}", Uuid::now_v7().simple());
+    let target_name = format!("pause_tgt_{}", Uuid::now_v7().simple());
+    let rec_id = format!("prec_{}", Uuid::now_v7().simple());
+    let listen_addr = free_addr();
+
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        queue.clone(),
+        QueueConfig {
+            concurrency: 1,
+            timeout: HumanDuration(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    );
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        target_name.clone(),
+        TargetConfig::Sql {
+            queue: queue.clone(),
+            role: None,
+            statement:
+                "INSERT INTO worker_test_sink.records (id, note) VALUES ($1->>'id', $1->>'note')"
+                    .to_string(),
+            statement_timeout: None,
+            pass_payload: true,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(80)),
+            pause_recheck_interval: HumanDuration(Duration::from_millis(150)),
+            queues,
+            targets,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: listen_addr.clone(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Dev, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{listen_addr}");
+    for _ in 0..50 {
+        if let Ok(r) = client.get(format!("{base_url}/ready")).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Pause target before enqueueing
+    let pause_resp = client
+        .post(format!(
+            "{base_url}/api/v1/graphpg/targets/{target_name}/pause"
+        ))
+        .json(&json!({"reason": "maintenance"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp.status(), StatusCode::OK);
+
+    let paused_list: Value = client
+        .get(format!("{base_url}/api/v1/graphpg/targets/paused"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(paused_list["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["target"] == target_name));
+
+    let job_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        &target_name,
+        &json!({"id": rec_id, "note": "after-resume"}),
+        Utc::now(),
+        None,
+        0,
+        2,
+    )
+    .await
+    .unwrap();
+
+    // Give worker multiple cycles while paused -> sink record must NOT exist and job must NOT be Done/Killed
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM worker_test_sink.records WHERE id = $1")
+            .bind(&rec_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let mid_status: String = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+        .bind(&job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(mid_status, "Killed");
+    assert_ne!(mid_status, "Done");
+
+    // Resume target -> job completes
+    let resume_resp = client
+        .post(format!(
+            "{base_url}/api/v1/graphpg/targets/{target_name}/resume"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resume_resp.status(), StatusCode::OK);
+
+    let mut final_status = String::new();
+    for _ in 0..80 {
+        final_status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if final_status == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(final_status, "Done");
+
+    let note: String =
+        sqlx::query_scalar("SELECT note FROM worker_test_sink.records WHERE id = $1")
+            .bind(&rec_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(note, "after-resume");
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cron_catch_up_and_retention_cleanup() {
+    let pool = connect_and_setup().await;
+    sqlx::raw_sql(AssertSqlSafe(
+        "CREATE SCHEMA IF NOT EXISTS worker_test_sink;
+         CREATE TABLE IF NOT EXISTS worker_test_sink.records (id text PRIMARY KEY, note text NOT NULL);",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let queue = format!("q_cron_{}", Uuid::now_v7().simple());
+    let sched_latest = format!("sched_latest_{}", Uuid::now_v7().simple());
+    let sched_none = format!("sched_none_{}", Uuid::now_v7().simple());
+    let rec_latest = format!("crec_l_{}", Uuid::now_v7().simple());
+    let rec_none = format!("crec_n_{}", Uuid::now_v7().simple());
+
+    // Record a past slot 3 minutes ago for both schedules
+    let three_min_ago = Utc::now() - ChronoDuration::minutes(3);
+    record_schedule_slot(&pool, "graphpg_worker", &sched_latest, three_min_ago)
+        .await
+        .unwrap();
+    record_schedule_slot(&pool, "graphpg_worker", &sched_none, three_min_ago)
+        .await
+        .unwrap();
+
+    let listen_addr = free_addr();
+    let mut queues = BTreeMap::new();
+    queues.insert(queue.clone(), QueueConfig::default());
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "record_catchup".to_string(),
+        TargetConfig::Sql {
+            queue: queue.clone(),
+            role: None,
+            statement:
+                "INSERT INTO worker_test_sink.records (id, note) VALUES ($1->>'id', $1->>'note') ON CONFLICT DO NOTHING"
+                    .to_string(),
+            statement_timeout: None,
+            pass_payload: true,
+        },
+    );
+    let mut schedules = BTreeMap::new();
+    schedules.insert(
+        sched_latest.clone(),
+        ScheduleConfig {
+            cron: "* * * * *".to_string(),
+            timezone: "UTC".to_string(),
+            target: "record_catchup".to_string(),
+            payload: json!({"id": rec_latest, "note": "caught-up"}),
+            catch_up: CatchUp::Latest,
+        },
+    );
+    schedules.insert(
+        sched_none.clone(),
+        ScheduleConfig {
+            cron: "* * * * *".to_string(),
+            timezone: "UTC".to_string(),
+            target: "record_catchup".to_string(),
+            payload: json!({"id": rec_none, "note": "skipped"}),
+            catch_up: CatchUp::None,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(80)),
+            queues,
+            targets,
+            schedules,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(false),
+            listen: listen_addr,
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Prod, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let mut caught_up = false;
+    for _ in 0..80 {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM worker_test_sink.records WHERE id = $1")
+                .bind(&rec_latest)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if count == 1 {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(caught_up, "catch_up: latest should execute missed slot");
+
+    let skipped_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM worker_test_sink.records WHERE id = $1")
+            .bind(&rec_none)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(skipped_count, 0, "catch_up: none should skip missed slot");
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+
+    // Test cleanup_jobs purges expired Done rows without deleting fresh rows
+    let old_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "record_catchup",
+        &json!({}),
+        Utc::now() - ChronoDuration::days(10),
+        None,
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE apalis.jobs SET status = 'Done', done_at = now() - interval '10 days' WHERE id = $1")
+        .bind(&old_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let fresh_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "record_catchup",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE apalis.jobs SET status = 'Done', done_at = now() WHERE id = $1")
+        .bind(&fresh_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let deleted = cleanup_jobs(
+        &pool,
+        "graphpg_worker",
+        Duration::from_secs(7 * 86_400),
+        Duration::from_secs(30 * 86_400),
+    )
+    .await
+    .unwrap();
+    assert!(deleted >= 1);
+
+    let old_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apalis.jobs WHERE id = $1)")
+            .bind(&old_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let fresh_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM apalis.jobs WHERE id = $1)")
+            .bind(&fresh_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!old_exists);
+    assert!(fresh_exists);
+}
+
+#[tokio::test]
+async fn oidc_jwks_board_auth_with_zitadel_role_claim() {
+    let pool = connect_and_setup().await;
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    der.extend_from_slice(&[7u8; 32]);
+    let enc_key = EncodingKey::from_ed_der(&der);
+    let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&enc_key, Algorithm::EdDSA).unwrap();
+    jwk.common.key_id = Some("k1".to_string());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let metadata = json!({
+        "issuer": issuer,
+        "jwks_uri": format!("{issuer}/oauth/v2/keys"),
+    });
+    let jwks_doc = json!({ "keys": [jwk] });
+    let oidc_app = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get({
+                let metadata = metadata.clone();
+                move || {
+                    let metadata = metadata.clone();
+                    async move { Json(metadata) }
+                }
+            }),
+        )
+        .route(
+            "/oauth/v2/keys",
+            get({
+                let jwks_doc = jwks_doc.clone();
+                move || {
+                    let jwks_doc = jwks_doc.clone();
+                    async move { Json(jwks_doc) }
+                }
+            }),
+        );
+    let (oidc_tx, oidc_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, oidc_app)
+            .with_graceful_shutdown(async move {
+                let _ = oidc_rx.await;
+            })
+            .await;
+    });
+
+    let config = WorkerConfig {
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: "127.0.0.1:0".to_string(),
+            auth: Some(BoardAuthConfig {
+                bearer_token: None,
+                trusted_header: None,
+                oidc: Some(OidcBoardAuth {
+                    issuer: issuer.clone(),
+                    audience: vec!["graphpg-worker-board".to_string()],
+                    jwks_uri: None,
+                    leeway_seconds: 30,
+                    required_claim: Some(RequiredClaim {
+                        path: "urn:zitadel:iam:org:project:roles".to_string(),
+                        contains: "platform_admin".to_string(),
+                    }),
+                }),
+            }),
+        },
+        ..Default::default()
+    };
+
+    let storage = make_storage(&pool, "default", &QueueConfig::default(), &config);
+    let app = build_router(
+        pool,
+        &config,
+        Arc::new(WorkerMetrics::new()),
+        vec![("default".to_string(), storage)],
+        None,
+        true,
+        None,
+    );
+
+    let sign_jwt = |claims: Value| -> String {
+        let mut hdr = Header::new(Algorithm::EdDSA);
+        hdr.kid = Some("k1".to_string());
+        jsonwebtoken::encode(&hdr, &claims, &enc_key).unwrap()
+    };
+    let exp = (Utc::now() + ChronoDuration::minutes(10)).timestamp();
+
+    // Valid token with ZITADEL role map -> 200
+    let admin_tok = sign_jwt(json!({
+        "iss": issuer,
+        "aud": "graphpg-worker-board",
+        "sub": "user-1",
+        "exp": exp,
+        "urn:zitadel:iam:org:project:roles": {
+            "platform_admin": { "org_1": "innovi" }
+        }
+    }));
+    let ok = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/queues")
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Valid token without required role -> 403
+    let viewer_tok = sign_jwt(json!({
+        "iss": issuer,
+        "aud": "graphpg-worker-board",
+        "sub": "user-2",
+        "exp": exp,
+        "urn:zitadel:iam:org:project:roles": { "clinic_user": {} }
+    }));
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/queues")
+                .header("authorization", format!("Bearer {viewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // Wrong audience -> 401
+    let bad_aud_tok = sign_jwt(json!({
+        "iss": issuer,
+        "aud": "other-api",
+        "sub": "user-1",
+        "exp": exp,
+        "urn:zitadel:iam:org:project:roles": { "platform_admin": {} }
+    }));
+    let unauth = app
+        .oneshot(
+            Request::get("/api/v1/queues")
+                .header("authorization", format!("Bearer {bad_aud_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = oidc_tx.send(());
+}
+
+#[tokio::test]
+async fn flag_and_queue_dynamic_pause_and_resume() {
+    let pool = connect_and_setup().await;
+    sqlx::raw_sql(AssertSqlSafe(
+        "CREATE SCHEMA IF NOT EXISTS worker_test_sink;
+         CREATE TABLE IF NOT EXISTS worker_test_sink.records (id text PRIMARY KEY, note text NOT NULL);",
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let queue_a = format!("q_flag_a_{}", Uuid::now_v7().simple());
+    let queue_b = format!("q_flag_b_{}", Uuid::now_v7().simple());
+    let noisy_id = format!("frec_noisy_{}", Uuid::now_v7().simple());
+    let healthy_id = format!("frec_ok_{}", Uuid::now_v7().simple());
+    let queued_id = format!("qrec_{}", Uuid::now_v7().simple());
+    let listen_addr = free_addr();
+
+    let mut queues = BTreeMap::new();
+    for q in [&queue_a, &queue_b] {
+        queues.insert(
+            q.clone(),
+            QueueConfig {
+                concurrency: 2,
+                timeout: HumanDuration(Duration::from_secs(5)),
+                ..Default::default()
+            },
+        );
+    }
+
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "sink_a".to_string(),
+        TargetConfig::Sql {
+            queue: queue_a.clone(),
+            role: None,
+            statement:
+                "INSERT INTO worker_test_sink.records (id, note) VALUES ($1->>'id', $1->>'note')"
+                    .to_string(),
+            statement_timeout: None,
+            pass_payload: true,
+        },
+    );
+    targets.insert(
+        "sink_b".to_string(),
+        TargetConfig::Sql {
+            queue: queue_b.clone(),
+            role: None,
+            statement:
+                "INSERT INTO worker_test_sink.records (id, note) VALUES ($1->>'id', $1->>'note')"
+                    .to_string(),
+            statement_timeout: None,
+            pass_payload: true,
+        },
+    );
+
+    let config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 10,
+            poll_interval: HumanDuration(Duration::from_millis(80)),
+            pause_recheck_interval: HumanDuration(Duration::from_millis(120)),
+            queues,
+            targets,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(true),
+            listen: listen_addr.clone(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, config, Mode::Dev, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{listen_addr}");
+    for _ in 0..50 {
+        if let Ok(r) = client.get(format!("{base_url}/ready")).send().await {
+            if r.status().is_success() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let noisy_flag = format!("tenant:noisy-{}", Uuid::now_v7().simple());
+    let healthy_flag = format!("tenant:ok-{}", Uuid::now_v7().simple());
+
+    // 1) Pause flag `tenant:noisy` and pause `queue_b`
+    let resp = client
+        .post(format!(
+            "{base_url}/api/v1/graphpg/flags/{noisy_flag}/pause"
+        ))
+        .json(&json!({"reason": "rate-limited"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let paused_flags: Value = client
+        .get(format!("{base_url}/api/v1/graphpg/flags/paused"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(paused_flags["flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["flag"] == noisy_flag));
+
+    let resp = client
+        .post(format!("{base_url}/api/v1/graphpg/queues/{queue_b}/pause"))
+        .json(&json!({"reason": "backpressure"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let paused_queues: Value = client
+        .get(format!("{base_url}/api/v1/graphpg/queues/paused"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(paused_queues["queues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["queue"] == queue_b));
+
+    let noisy_job_id = enqueue_job_with_flags(
+        &pool,
+        "graphpg_worker",
+        &queue_a,
+        "sink_a",
+        &json!({"id": noisy_id, "note": "held-by-flag"}),
+        Utc::now(),
+        None,
+        0,
+        2,
+        JobKeyMode::Dedupe,
+        &[&noisy_flag],
+    )
+    .await
+    .unwrap();
+
+    let healthy_job_id = enqueue_job_with_flags(
+        &pool,
+        "graphpg_worker",
+        &queue_a,
+        "sink_a",
+        &json!({"id": healthy_id, "note": "healthy-runs"}),
+        Utc::now(),
+        None,
+        0,
+        2,
+        JobKeyMode::Dedupe,
+        &[&healthy_flag],
+    )
+    .await
+    .unwrap();
+
+    let queue_paused_job_id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue_b,
+        "sink_b",
+        &json!({"id": queued_id, "note": "held-by-queue"}),
+        Utc::now(),
+        None,
+        0,
+        2,
+    )
+    .await
+    .unwrap();
+
+    // Healthy job completes quickly while paused flag & paused queue jobs remain Pending (0 attempts)
+    let mut healthy_done = false;
+    for _ in 0..60 {
+        let s: String = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&healthy_job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if s == "Done" {
+            healthy_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(healthy_done);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for (jid, rec_id) in [
+        (&noisy_job_id, &noisy_id),
+        (&queue_paused_job_id, &queued_id),
+    ] {
+        let mut status = String::new();
+        let mut attempts = 0i32;
+        let mut max_attempts = 0i32;
+        for _ in 0..40 {
+            let row =
+                sqlx::query("SELECT status, attempts, max_attempts FROM apalis.jobs WHERE id = $1")
+                    .bind(jid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            status = row.get("status");
+            attempts = row.get("attempts");
+            max_attempts = row.get("max_attempts");
+            if status == "Pending" || status == "Failed" {
+                break;
+            }
+            assert_ne!(status, "Done", "paused job unexpectedly completed");
+            assert_ne!(status, "Killed", "paused job unexpectedly died");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            status == "Pending" || status == "Failed",
+            "expected Pending or Failed (retriable), got {status}"
+        );
+        assert!(
+            attempts < max_attempts,
+            "snoozed job should preserve retry headroom (attempts={attempts}, max_attempts={max_attempts})"
+        );
+
+        let rec_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM worker_test_sink.records WHERE id = $1")
+                .bind(rec_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rec_count, 0);
+    }
+
+    // 2) Resume flag and queue -> both remaining jobs complete
+    assert_eq!(
+        client
+            .post(format!(
+                "{base_url}/api/v1/graphpg/flags/{noisy_flag}/resume"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base_url}/api/v1/graphpg/queues/{queue_b}/resume"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    for (jid, rec_id, expected_note) in [
+        (&noisy_job_id, &noisy_id, "held-by-flag"),
+        (&queue_paused_job_id, &queued_id, "held-by-queue"),
+    ] {
+        let mut status = String::new();
+        for _ in 0..80 {
+            status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+                .bind(jid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if status == "Done" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(status, "Done");
+        let note: String =
+            sqlx::query_scalar("SELECT note FROM worker_test_sink.records WHERE id = $1")
+                .bind(rec_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(note, expected_note);
+    }
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unknown_target_snooze_and_abort() {
+    let pool = connect_and_setup().await;
+    let queue_snooze = format!("q_unk_snz_{}", Uuid::now_v7().simple());
+    let queue_abort = format!("q_unk_abt_{}", Uuid::now_v7().simple());
+
+    // 1) UnknownTargetPolicy::Snooze leaves future-deploy targets Pending without burning attempts
+    let mut queues = BTreeMap::new();
+    queues.insert(queue_snooze.clone(), QueueConfig::default());
+
+    let snooze_config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(60)),
+            unknown_target: UnknownTargetPolicy::Snooze,
+            unknown_target_snooze: HumanDuration(Duration::from_millis(120)),
+            queues,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(false),
+            listen: free_addr(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let pool_clone = pool.clone();
+    let handle = tokio::spawn(async move {
+        run_with_shutdown(pool_clone, snooze_config, Mode::Prod, None, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let enqueued_at = Utc::now();
+    let snoozed_job = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue_snooze,
+        "future_v2_target",
+        &json!({"v": 2}),
+        enqueued_at,
+        None,
+        0,
+        2,
+    )
+    .await
+    .unwrap();
+
+    let mut status = String::new();
+    let mut attempts = 0i32;
+    let mut max_attempts = 0i32;
+    let mut run_epoch = 0i64;
+    for _ in 0..80 {
+        if handle.is_finished() {
+            let res = handle.await.unwrap();
+            panic!("snooze worker terminated unexpectedly: {res:?}");
+        }
+        let row = sqlx::query(
+            "SELECT status, attempts, max_attempts, EXTRACT(EPOCH FROM run_at)::bigint AS run_epoch FROM apalis.jobs WHERE id = $1",
+        )
+        .bind(&snoozed_job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        status = row.get("status");
+        attempts = row.get("attempts");
+        max_attempts = row.get("max_attempts");
+        run_epoch = row.get("run_epoch");
+        assert_ne!(status, "Killed", "snoozed job unexpectedly dead-lettered");
+        if (status == "Pending" || status == "Failed") && attempts >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        status == "Pending" || status == "Failed",
+        "expected Pending or Failed (retriable), got {status}"
+    );
+    assert_ne!(status, "Killed");
+    assert!(
+        attempts >= 1 && attempts < max_attempts,
+        "snoozed job should preserve retry headroom (attempts={attempts}, max_attempts={max_attempts})"
+    );
+    assert!(run_epoch >= enqueued_at.timestamp());
+
+    let _ = shutdown_tx.send(());
+    handle.await.unwrap().unwrap();
+
+    // 2) UnknownTargetPolicy::Abort dead-letters unknown targets immediately
+    let mut abort_queues = BTreeMap::new();
+    abort_queues.insert(queue_abort.clone(), QueueConfig::default());
+
+    let abort_config = WorkerConfig {
+        database: DatabaseConfig { pool_size: 5 },
+        worker: WorkerSection {
+            schema: "graphpg_worker".to_string(),
+            install: InstallMode::Auto,
+            shutdown_grace: HumanDuration(Duration::from_secs(5)),
+            heartbeat_interval: HumanDuration(Duration::from_secs(5)),
+            missed_heartbeats: 3,
+            batch_size: 5,
+            poll_interval: HumanDuration(Duration::from_millis(60)),
+            unknown_target: UnknownTargetPolicy::Abort,
+            queues: abort_queues,
+            ..Default::default()
+        },
+        board: BoardConfig {
+            enabled: Some(false),
+            listen: free_addr(),
+            auth: None,
+        },
+        ..Default::default()
+    };
+
+    let (shutdown_tx2, shutdown_rx2) = oneshot::channel::<()>();
+    let pool_clone2 = pool.clone();
+    let handle2 = tokio::spawn(async move {
+        run_with_shutdown(pool_clone2, abort_config, Mode::Prod, None, async move {
+            let _ = shutdown_rx2.await;
+        })
+        .await
+    });
+
+    let aborted_job = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue_abort,
+        "removed_target",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        3,
+    )
+    .await
+    .unwrap();
+
+    let mut aborted_status = String::new();
+    for _ in 0..100 {
+        if handle2.is_finished() {
+            let res = handle2.await.unwrap();
+            panic!("abort worker terminated unexpectedly: {res:?}");
+        }
+        aborted_status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&aborted_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if aborted_status == "Killed" || aborted_status == "Failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        aborted_status == "Killed" || aborted_status == "Failed",
+        "expected Killed or Failed, got {aborted_status}"
+    );
+
+    let _ = shutdown_tx2.send(());
+    handle2.await.unwrap().unwrap();
+}

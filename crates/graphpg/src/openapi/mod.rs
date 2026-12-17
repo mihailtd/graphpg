@@ -1,5 +1,5 @@
 pub(crate) mod constraints;
-mod extra;
+pub(crate) mod extra;
 pub mod generator;
 mod input_types;
 

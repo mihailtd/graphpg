@@ -21,14 +21,16 @@ WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates/graphpg/Cargo.toml crates/graphpg/Cargo.toml
 COPY crates/graphpg-ui/Cargo.toml crates/graphpg-ui/Cargo.toml
+COPY crates/graphpg-worker/Cargo.toml crates/graphpg-worker/Cargo.toml
 # Compile the dependencies against empty stand-in sources first. This layer only changes when a
 # Cargo manifest or the lockfile does, so it is reused (including from the CI layer cache)
 # across source-only changes, which is what makes rebuilds fast.
-RUN mkdir -p crates/graphpg/src crates/graphpg-ui/src \
+RUN mkdir -p crates/graphpg/src crates/graphpg-ui/src crates/graphpg-worker/src \
     && echo 'fn main() {}' > crates/graphpg/src/main.rs && touch crates/graphpg/src/lib.rs \
     && touch crates/graphpg-ui/src/lib.rs \
+    && echo 'fn main() {}' > crates/graphpg-worker/src/main.rs && touch crates/graphpg-worker/src/lib.rs \
     && cargo build --release --locked --bin graphpg --features otel \
-    && rm -rf crates/graphpg/src crates/graphpg-ui/src
+    && rm -rf crates/graphpg/src crates/graphpg-ui/src crates/graphpg-worker/src
 COPY crates ./crates
 COPY --from=ui /src/crates/graphpg-ui/assets crates/graphpg-ui/assets
 ENV GRAPHPG_REQUIRE_UI=1

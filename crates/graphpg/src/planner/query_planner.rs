@@ -5273,6 +5273,9 @@ impl<'a> PlanningContext<'a> {
         op: &str,
         value: &serde_json::Value,
     ) -> Option<FilterExpr> {
+        if value.is_null() && op != "isDistinctFrom" {
+            return None;
+        }
         let template = |sql: &str, values: Vec<serde_json::Value>| FilterExpr::Template {
             column: col.name.clone(),
             table_alias: table_alias.to_string(),

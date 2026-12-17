@@ -138,31 +138,46 @@ export default defineConfig({
       if (path.startsWith("docs/") && path !== "docs/") crumbs.push({ name: "Docs", item: `${siteUrl}docs/` });
       crumbs.push({ name: pageData.frontmatter.title ?? pageData.title, item: url });
       const modified = pageData.lastUpdated ? new Date(pageData.lastUpdated).toISOString() : undefined;
+      const graphNodes: Record<string, unknown>[] = [
+        {
+          "@type": "BreadcrumbList",
+          itemListElement: crumbs.map((crumb, i) => ({ "@type": "ListItem", position: i + 1, ...crumb })),
+        },
+        {
+          "@type": "TechArticle",
+          "@id": `${url}#article`,
+          headline: pageData.frontmatter.title ?? pageData.title,
+          description: pageDescription,
+          url,
+          ...(modified ? { dateModified: modified } : {}),
+          image: `${siteUrl}og.png`,
+          inLanguage: "en",
+          author: { "@id": "https://mihai.ltd/#person" },
+          publisher: { "@id": "https://innovi.pro/#organization" },
+          isPartOf: { "@id": `${siteOrigin}/#website` },
+          about: { "@id": `${siteOrigin}/#software` },
+        },
+      ];
+      if (Array.isArray(pageData.frontmatter.faq) && pageData.frontmatter.faq.length > 0) {
+        graphNodes.push({
+          "@type": "FAQPage",
+          "@id": `${url}#faq`,
+          mainEntity: pageData.frontmatter.faq.map((item: { q: string; a: string }) => ({
+            "@type": "Question",
+            name: item.q,
+            acceptedAnswer: {
+              "@type": "Answer",
+              text: item.a,
+            },
+          })),
+        });
+      }
       head.push([
         "script",
         { type: "application/ld+json" },
         JSON.stringify({
           "@context": "https://schema.org",
-          "@graph": [
-            {
-              "@type": "BreadcrumbList",
-              itemListElement: crumbs.map((crumb, i) => ({ "@type": "ListItem", position: i + 1, ...crumb })),
-            },
-            {
-              "@type": "TechArticle",
-              "@id": `${url}#article`,
-              headline: pageData.frontmatter.title ?? pageData.title,
-              description: pageDescription,
-              url,
-              ...(modified ? { dateModified: modified } : {}),
-              image: `${siteUrl}og.png`,
-              inLanguage: "en",
-              author: { "@id": "https://mihai.ltd/#person" },
-              publisher: { "@id": "https://innovi.pro/#organization" },
-              isPartOf: { "@id": `${siteOrigin}/#website` },
-              about: { "@id": `${siteOrigin}/#software` },
-            },
-          ],
+          "@graph": graphNodes,
         }),
       ]);
     }
@@ -198,6 +213,7 @@ export default defineConfig({
       { text: "Docs", link: "/docs/", activeMatch: "^/docs/" },
       { text: "GraphQL", link: "/docs/graphql-api" },
       { text: "REST", link: "/docs/rest-api" },
+      { text: "MCP", link: "/docs/ai-agents#built-in-mcp-server-mcp" },
       { text: "PostgreSQL 19", link: "/docs/postgresql-19" },
       { text: "Changelog", link: "/changelog" },
       {
@@ -207,6 +223,7 @@ export default defineConfig({
           { text: "Releases", link: `${release.repo}/releases` },
           { text: "Versioning", link: "/docs/versioning" },
           { text: "Container image", link: `${release.repo}/pkgs/container/graphpg` },
+          { text: "Worker image", link: `${release.repo}/pkgs/container/graphpg-worker` },
         ],
       },
     ],
@@ -230,6 +247,7 @@ export default defineConfig({
           items: [
             { text: "GraphQL API", link: "/docs/graphql-api" },
             { text: "REST API", link: "/docs/rest-api" },
+            { text: "MCP server", link: "/docs/ai-agents#built-in-mcp-server-mcp" },
             { text: "GraphQL and OpenAPI parity", link: "/docs/graphql-openapi-parity" },
             { text: "Subscriptions", link: "/docs/subscriptions" },
           ],
@@ -245,6 +263,7 @@ export default defineConfig({
           text: "Beyond the schema",
           items: [
             { text: "Event triggers", link: "/docs/events" },
+            { text: "Background worker", link: "/docs/worker" },
             { text: "PostgreSQL extensions", link: "/docs/extensions" },
             { text: "Other databases and files", link: "/docs/foreign-data" },
             { text: "Extending graphpg", link: "/docs/extending" },

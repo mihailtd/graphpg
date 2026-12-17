@@ -412,7 +412,7 @@ async fn test_many_relations_of_a_row_stay_cheap_to_plan() {
     let compiled = SqlCompiler::compile(&plan);
     assert_eq!(
         compiled.sql.matches("LEFT JOIN LATERAL").count(),
-        8,
+        7,
         "{}",
         compiled.sql
     );

@@ -8,6 +8,7 @@ mod common;
 
 mod aggregate_types;
 mod connection_safety;
+mod engine_v16_features;
 mod event_triggers;
 mod extension_search_path;
 mod fdw_remote_keys;

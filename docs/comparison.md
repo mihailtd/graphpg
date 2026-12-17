@@ -2,7 +2,18 @@
 
 graphpg serves a **GraphQL** API and a **REST** API (with an OpenAPI 3.1 description) from the same PostgreSQL schema. This page compares each side with the tools you would otherwise choose: [PostGraphile](#compared-with-other-graphql-tools) and Hasura for GraphQL, [PostgREST](#compared-with-postgrest) for REST. It lists what each one does so you can choose; it is not a ranking. The other tools are mature and, in several areas, broader than graphpg.
 
-> The columns for other tools reflect their documented behaviour at the time of writing (October 2026; PostgREST from [docs.postgrest.org](https://docs.postgrest.org/en/stable/), see [sources](#sources)) and may be out of date. Check their documentation for the version you would use. Where graphpg has no equivalent, the table says so.
+> The columns for other tools reflect their documented behaviour at the time of writing (December 2026; PostGraphile v5 / Grafast v1.2, Hasura v2.51 / v3 DDN + PromptQL, PostgREST from [docs.postgrest.org](https://docs.postgrest.org/en/stable/), see [sources](#sources)) and may be out of date. Check their documentation for the version you would use. Where graphpg has no equivalent, the table says so.
+
+## Quick decision matrix: GraphQL, REST, Background Jobs & MCP on PostgreSQL
+
+| If your primary need is… | Choose | Why |
+| :--- | :--- | :--- |
+| **Both GraphQL and typed OpenAPI 3.1 REST from PostgreSQL** | **`graphpg`** | One single-statement Rust binary serves GraphQL, `/rest`, and pinned TypeScript contracts from SQL migrations. |
+| **Zero-sidecar auto-discoverable MCP server** | **`graphpg`** (`mcp.enabled: true`) | Exposes built-in BM25 `search_schema`, read-only `execute_query`, and `@mcp` SQL function tools at `/mcp` under PostgreSQL Row-Level Security. |
+| **In-process JavaScript/TypeScript GraphQL plugins or custom step plans** | **PostGraphile v5 (Grafast v1.2)** | Extensible Node.js/TypeScript plugin and plan ecosystem, plus in-process `graphile-worker` JS tasks. |
+| **Multi-database data federation + web admin Console / natural-language PromptQL** | **Hasura (v2 / v3 DDN)** | Mature web Console, non-PostgreSQL data connectors, and PromptQL agent platform. |
+| **The broadest HTTP-only REST surface over PostgreSQL** | **PostgREST** | Battle-tested REST proxy since 2014 with custom media-type handlers and per-request role switching. |
+| **PostgreSQL-backed background jobs without Redis** | **`graphpg-worker`** (or `graphile-worker` in Node.js) | Single static Rust binary on `apalis-postgres` with HTTP + SQL targets, debouncing keys, dynamic pause, and `apalis-board` SSO. |
 
 ## GraphQL vs PostgreSQL
 
@@ -21,7 +32,7 @@ A GraphQL server in front of PostgreSQL needs a schema and resolvers that transl
 
 ### At a glance
 
-| | graphpg | PostGraphile v5 (Grafast) | Hasura (v2 / v3 DDN) |
+| | graphpg | PostGraphile v5 (Grafast v1.2) | Hasura (v2.51 / v3 DDN) |
 | :--- | :--- | :--- | :--- |
 | Runtime | Rust, single binary | Node.js library and CLI | Haskell (v2); Rust (v3) |
 | Data sources | One PostgreSQL database, and what it reaches through foreign data wrappers (other databases, files) | PostgreSQL, plus other sources through plugins | Many databases and remote schemas |
@@ -30,7 +41,7 @@ A GraphQL server in front of PostgreSQL needs a schema and resolvers that transl
 
 ### Features
 
-| Feature | graphpg | PostGraphile v5 | Hasura |
+| Feature | graphpg | PostGraphile v5 (Grafast v1.2) | Hasura (v2.51 / v3 DDN) |
 | :--- | :--- | :--- | :--- |
 | Queries compile to one SQL statement | Yes (lateral joins, JSON aggregation) | Plan-based; batches steps | Yes |
 | Relay connections, keyset pagination, `node(id:)` | Yes | Yes | Relay support varies by version |
@@ -58,10 +69,15 @@ A GraphQL server in front of PostgreSQL needs a schema and resolvers that transl
 | Persisted queries and allow-lists | Yes (APQ, Apollo and Code Generator manifests, allow-list) | Yes (`@grafserv/persisted`) | Yes (allow-lists) |
 | Multi-database joins | Through PostgreSQL foreign data wrappers, in one statement ([guide](foreign-data.md)) | Yes, across sources | Yes |
 | Event triggers / webhooks | Yes: captured in the change's transaction, Standard Webhooks signatures, retries and dead letter, cron schedules ([events](events.md)) | No (use a job queue) | Yes |
+| Background job worker | Companion binary `graphpg-worker` (`apalis-postgres`), SQL `enqueue` / `enqueue_many`, HTTP & SQL targets, `apalis-board` SSO ([worker](worker.md), [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Companion `graphile-worker` (in-process JS/TS handlers; [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Scheduled & one-off HTTP events (`v2` Console; remote actions in `v3` DDN) |
 | REST endpoints | Yes ([see below](#compared-with-postgrest)) | No | Yes (REST endpoints from saved queries) |
 | Admin console / schema editor | GraphiQL and Scalar only | Ruru IDE | Full web console |
 | Live schema reload on DDL changes | Yes (`--mode dev`) | Watch mode | Console and metadata API |
-| Telemetry | tracing spans over OTLP, sqlcommenter | Plugins | Built in |
+| Telemetry | OTel spans over OTLP (`db.system.name`, `db.operation.name`, optional `db.query.text`), sqlcommenter ([observability](observability.md)) | Plugins | Built in (`db.query.text` in v3) |
+| Built-in MCP server for AI agents | Yes: native Streamable HTTP `/mcp` with in-memory BM25 `search_schema`, `execute_query`, `@mcp` SQL functions, OAuth + RLS ([AI agents](ai-agents.md#built-in-mcp-server-mcp)) | Community / custom wrapper | PromptQL MCP server (`promptql-mcp`) |
+| Startup plan pre-warming | Yes: validates, limits-checks, and pre-warms `RequestCache` from persisted manifest at startup & reload | `prepare()` API (Grafast v1.2) | Metadata compiled at build time (`v3`) |
+| Transactional per-request SQL hook | `database.pre_request` (runs inside request tx after `SET LOCAL ROLE` & JWT claims; [config](configuration.md#database-level-pre_request-hook)) | Experimental `wrap` on CRUD steps (`@dataplan/pg` 1.2) / `pgSettings` | Session webhook (`v2` / `v3`) |
+| Join-collapse protection | Caps `LEFT JOIN` + `LATERAL` at `MAX_SCOPE_JOINS = 7`, spilling extra relations to scalar subqueries ([performance](performance.md)) | Caps auto `LEFT JOIN`s at 7 (Grafast v1.2) | Relies on PostgreSQL join tree |
 
 ### When something else fits better
 
@@ -272,6 +288,46 @@ Rows differ in three ways worth knowing: field names are **camelCase** (`created
 
 What graphpg's REST API does not do today, from the tables above, in the order we would expect people to hit them: spread embeds, GeoJSON, XML and custom media types, and `Accept-Profile`-style schema selection (graphpg serves each schema at `/rest/{schema}/…` instead).
 
+## Background workers: graphpg-worker, graphile-worker and Hasura
+
+PostgreSQL-backed background workers let applications enqueue durable jobs inside the same transaction as the domain write instead of publishing across a separate Redis or RabbitMQ cluster. This compares [`graphpg-worker`](worker.md) with [Graphile Worker](https://worker.graphile.org/) (`v0.18`, plus commercial Worker Pro) and Hasura's scheduled / one-off event engine (`v2` / `v3` DDN).
+
+| Capability | `graphpg-worker` (`apalis`) | `graphile-worker` (`v0.18`) | Hasura (`v2` / `v3` DDN) |
+| :--- | :--- | :--- | :--- |
+| **Runtime** | Single Rust static binary (~25 MB distroless image), independent of the API process | Node.js / TypeScript worker process (or embedded library) | Haskell (`v2` engine); `v3` DDN relies on connectors / external webhooks |
+| **Backing store** | PostgreSQL (`apalis-postgres` + `graphpg_worker` SQL façade) | PostgreSQL (`graphile_worker` schema) | PostgreSQL metadata tables (`hdb_catalog` in `v2`) |
+| **Handler / target model** | **Configured HTTP webhooks** (Standard Webhooks HMAC-SHA256) **and direct SQL functions** (`SET LOCAL ROLE`) | **In-process JS/TS task functions** registered on the worker (full Node/npm ecosystem) | HTTP webhooks only (static URL + configured headers) |
+| **Key deduplication & debouncing (`job_key_mode`)** | **`dedupe`**, **`replace`** (debounce), **`preserve_run_at`** (coalesce) in `graphpg_worker.enqueue()` | **`replace`** (default), **`preserve_run_at`**, **`unsafe_dedupe`** in `graphile_worker.add_job()` | No key-based replace / debounce mode on scheduled events |
+| **Bulk enqueue** | **`graphpg_worker.enqueue_many(jsonb)`** (single SQL statement) | **`graphile_worker.add_jobs(...)`** (single SQL statement) | Per-event API call or metadata trigger |
+| **Dynamic pause without restarts** | **Per target, per queue, and per job flag** (`pause_target` / `pause_queue` / `pause_flag` + HTTP API) | **`forbiddenFlags`** (`add_job` flags filtered dynamically) | Global cron pause / console toggle (`v2`); no per-tenant job flags |
+| **Cancel / reschedule by key** | **`cancel(queue, key)`** and **`reschedule(queue, key, run_at)`** in SQL | `remove_job(job_key)` and `add_job` with `replace` | Delete/cancel one-off event via Metadata API |
+| **Rolling-deploy safety** | **Default snooze on unknown targets** (`unknown_target: snooze`) preserves retry budget | Drains / ignores unknown tasks when Worker Pro drain options are configured (otherwise fails attempts) | Unknown downstream route returns HTTP error and counts against retries |
+| **Cron & backfill** | `apalis-cron` with IANA timezones + `catch_up: latest \| none` (`schedule_state`) | Crontab with `backfillPeriod` + local timezone | UTC cron triggers (`v2`); no missed-slot backfill policy |
+| **Dead-letter replay** | **`replay(id)`** and **`replay_queue(queue, limit)`** in SQL + HTTP API | `reschedule_jobs` / `permanently_fail_jobs` helpers in SQL/JS | Manual inspect / retry in Hasura v2 Console |
+| **Dashboard & SSO** | **Built-in `apalis-board`** UI, SSE logs, bearer token / trusted header / **native OIDC JWT** (`MIT OR Apache-2.0`) | Commercial add-on (**Graphile Worker Pro**); OSS includes CLI/SQL tables only | Hasura v2 Web Console |
+| **Metrics** | Prometheus `/metrics` (`graphpg_worker_jobs_total`, durations, queue depth, active workers) | Bring your own via Worker events / Prometheus plugin | Hasura Cloud / Enterprise metrics |
+| **License** | `MIT OR Apache-2.0` | MIT (core); commercial license for Worker Pro features | Apache-2.0 (`v2` CE); source-available (`v3` / EE) |
+
+### When each fits better
+
+- **`graphile-worker` fits better** when your team already runs Node.js/TypeScript services and wants workers to execute **in-process JavaScript functions** using existing npm libraries, Prisma/Drizzle TypeScript helpers or SDKs directly inside the worker process without HTTP calls.
+- **Hasura (`v2`) fits better** if you already manage schemas, permissions and one-off webhook events through Hasura's Console and Metadata APIs.
+- **`graphpg-worker` fits better** when you want to keep your application logic in **PostgreSQL functions or HTTP services in any language**, want `apalis-board` + OIDC SSO + Prometheus out of the box with no paid tier, and want a single small Rust binary that pairs natively with graphpg's schema and authentication conventions.
+
+## Frequently asked questions
+
+### How does graphpg compare to PostGraphile v5 and Grafast v1.2?
+Both read PostgreSQL catalogs to serve GraphQL and rely on PostgreSQL Row-Level Security. **PostGraphile v5** runs on Node.js with JavaScript/TypeScript plugins and custom Grafast step plans; **graphpg** is a single static Rust binary with no plugin runtime, serving both GraphQL and typed OpenAPI 3.1 REST, built-in Streamable HTTP `/mcp` tools, hybrid search, PostgreSQL 19 auto-adaptation, and `graphpg-worker`.
+
+### Does graphpg replace Hasura or Hasura DDN v3?
+For teams centered on **PostgreSQL** who want code-first SQL migrations, generated SDL + OpenAPI 3.1 contracts, native `/mcp` tools, and RLS authorization without maintaining separate metadata files, graphpg replaces Hasura with a smaller operational footprint. Hasura DDN still fits better when you need a click-to-configure web Console, federated connectors across many non-PostgreSQL warehouses, or PromptQL.
+
+### Should I choose graphpg or PostgREST for a PostgreSQL REST API?
+Choose **PostgREST** if you need decades-mature REST conventions, custom media types, or token-selected database roles. Choose **graphpg** if you want both GraphQL and REST from the same engine, nested writes in one transaction, keyset cursor pagination, strict OpenAPI 3.1 schemas pinned in CI, and native hybrid search or `/mcp` endpoints.
+
+### Does graphpg work with PostgreSQL 18 and PostgreSQL 19?
+Yes. One `graphpg` binary detects `server_version_num` at startup and uses PostgreSQL 19 features automatically (`ON CONFLICT DO SELECT`, `WAIT FOR LSN`, `COPY FORMAT json`, `IGNORE NULLS` windows, JSONPath string methods) while remaining fully compatible with PostgreSQL 18.
+
 ## Where graphpg is a fit
 
 - You want a **small, self-contained service** that you configure rather than program, deployed as a binary or container.
@@ -286,4 +342,6 @@ Throughput depends on your schema, indexes and hardware far more than on the ser
 ## Sources
 
 - PostgREST: [documentation](https://docs.postgrest.org/en/stable/), in particular [tables and views](https://docs.postgrest.org/en/stable/references/api/tables_views.html), [resource embedding](https://docs.postgrest.org/en/stable/references/api/resource_embedding.html), [pagination and count](https://docs.postgrest.org/en/stable/references/api/pagination_count.html), [aggregate functions](https://docs.postgrest.org/en/stable/references/api/aggregate_functions.html), [functions](https://docs.postgrest.org/en/stable/references/api/functions.html), [preferences](https://docs.postgrest.org/en/stable/references/api/preferences.html), [media type handlers](https://docs.postgrest.org/en/stable/references/api/media_type_handlers.html), [OpenAPI](https://docs.postgrest.org/en/stable/references/api/openapi.html), [authentication](https://docs.postgrest.org/en/stable/references/auth.html), [errors](https://docs.postgrest.org/en/stable/references/errors.html), [schemas](https://docs.postgrest.org/en/stable/references/api/schemas.html), [observability](https://docs.postgrest.org/en/stable/references/observability.html) and [configuration](https://docs.postgrest.org/en/stable/references/configuration.html).
-- graphpg: the [REST API guide](rest-api.md), the [GraphQL API guide](graphql-api.md) and [configuration](configuration.md); the REST behaviour described there is covered by the integration test suite.
+- Graphile Worker: [documentation](https://worker.graphile.org/docs) (job keys, `add_jobs`, `forbiddenFlags`, cron backfill, Worker Pro).
+- `apalis`: [repository](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`, `apalis-board`).
+- graphpg: the [REST API guide](rest-api.md), the [GraphQL API guide](graphql-api.md), the [Background worker guide](worker.md) and [configuration](configuration.md); the REST and worker behaviour described there are covered by the integration test suites.

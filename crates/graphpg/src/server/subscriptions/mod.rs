@@ -293,7 +293,7 @@ impl Hub {
     /// One round: every subscription run again, the changed results sent.
     async fn round(&self, state: &ServerState) {
         self.learn_claims_free(state).await;
-        let jobs = self.jobs();
+        let jobs = self.jobs(state.pre_request_sql.clone());
         if let Some(results) = self.run_jobs(state, jobs).await {
             self.deliver(results);
         }
@@ -341,7 +341,7 @@ impl Hub {
 
     /// The round's statements: subscriptions grouped by compiled SQL and claims (the role
     /// alone when claims cannot change the result), in batches of `subscriptions.batch`.
-    fn jobs(&self) -> Vec<Job> {
+    fn jobs(&self, pre_request: Option<String>) -> Vec<Job> {
         // Subscriptions by (parameters, last hash), of a group keyed by (claims, SQL)
         type Rows = HashMap<(Vec<String>, Option<String>), Vec<u64>>;
         type Key = (Option<Vec<(String, String)>>, String);
@@ -377,12 +377,19 @@ impl Hub {
         };
         let mut jobs = Vec::new();
         for ((settings, _), (query, rows)) in keyed {
-            let settings = settings.map(|settings| {
-                Arc::new(AuthSessionContext {
+            let settings = match settings {
+                Some(settings) => Some(Arc::new(AuthSessionContext {
                     settings,
+                    pre_request: pre_request.clone(),
                     ..Default::default()
-                })
-            });
+                })),
+                None => pre_request.clone().map(|sql| {
+                    Arc::new(AuthSessionContext {
+                        pre_request: Some(sql),
+                        ..Default::default()
+                    })
+                }),
+            };
             let rows: Vec<Row> = rows
                 .into_iter()
                 .map(|((params, last_hash), ids)| Row {

@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://moonrepo.dev/schemas/workspace.json
 projects:
   graphpg: crates/graphpg
+  graphpg-worker: crates/graphpg-worker
   graphpg-ui: crates/graphpg-ui
   graphiql-ui: packages/graphiql-ui
   website: packages/website

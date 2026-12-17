@@ -2,9 +2,9 @@
 
 # graphpg
 
-A GraphQL **and REST** server for PostgreSQL. Point it at a database and it serves a GraphQL API and a REST API (described by an OpenAPI 3.1 document) generated from the schema: tables, relations, constraints, types, functions and privileges. There is no resolver code to write and no schema to maintain in two places.
+A GraphQL, **REST** and **MCP** server for PostgreSQL. Point it at a database and it serves a GraphQL API, a REST API (described by an OpenAPI 3.1 document) and a Streamable HTTP MCP server generated from the schema: tables, relations, constraints, types, functions and privileges. There is no resolver code to write and no schema to maintain in two places.
 
-For AI work it covers two jobs. **Agents that use your data** get typed tools over it: vector, BM25 and hybrid search from your indexes, and [MCP](docs/ai-agents.md#mcp-tools-through-apollo-mcp-server) through Apollo's MCP Server, limited to the operations you list and to what Row-Level Security lets the agent's token see. **Agents that build applications** get a typed contract to code against: the GraphQL SDL and the OpenAPI document are generated from the database, pinned in CI, and errors carry typed codes. See [AI agents](docs/ai-agents.md) and [end-to-end type safety](docs/type-safety.md).
+For AI work it covers two jobs. **Agents that use your data** get an automatic **built-in Streamable HTTP [MCP server](docs/ai-agents.md#built-in-mcp-server-mcp)** at `/mcp` (`search_schema` BM25 discovery over the SDL, read-only `execute_query`, built-in generic instructions and `graphpg_usage` prompt, plus `@mcp` SQL functions as tools) — or [Apollo MCP Server](docs/ai-agents.md#mcp-tools-through-apollo-mcp-server) for federated routers — alongside vector, BM25 and hybrid search from your indexes, limited to what Row-Level Security lets the agent's token see. **Agents that build applications** get a typed contract to code against: the GraphQL SDL and the OpenAPI document are generated from the database, pinned in CI, and errors carry typed codes. See [AI agents](docs/ai-agents.md) and [end-to-end type safety](docs/type-safety.md).
 
 graphpg is a single Rust binary. It reads PostgreSQL's catalogs at startup, builds the APIs, and compiles each request into one SQL statement (lateral joins and JSON aggregation, so nested selections don't cause N+1 queries). Both APIs are planned onto the same engine, so they share filters, pagination, nested writes, typed errors, authorization and safety limits.
 
@@ -24,7 +24,7 @@ Run the published container image against your own database:
 ```bash
 docker run --rm -p 4000:4000 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
-  ghcr.io/mihailtd/graphpg:1.5.2 --mode dev
+  ghcr.io/mihailtd/graphpg:1.6.0 --mode dev
 ```
 
 The image is a static binary on `distroless/static` (about 27 MB with the embedded GraphiQL and Scalar UIs, no shell, non-root, signed with Sigstore). See [running in a container](docs/configuration.md#running-in-a-container).
@@ -51,6 +51,14 @@ The same data over REST:
 curl -g 'localhost:4000/rest/posts?filter[status][eq]=PUBLISHED&order=-createdAt&first=5&include=tags'
 curl -X POST localhost:4000/rest/authors -H 'content-type: application/json' \
      -d '{"username": "ada", "displayName": "Ada", "posts": {"create": [{"title": "Hello", "body": "Hi there"}]}}'    # a nested write
+```
+
+And over MCP (with `mcp.enabled: true`):
+
+```bash
+curl -s localhost:4000/mcp \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_schema","arguments":{"query":"posts"}}}'
 ```
 
 ## Built for PostgreSQL 19 (and 18)
@@ -81,7 +89,10 @@ Read the [PostgreSQL 19 guide](docs/postgresql-19.md) and check extension readin
 - **Authorization from the database**: OAuth 2.0 bearer tokens are verified and their claims are made available to **Row-Level Security** policies; with `rbac.enabled`, the GraphQL schema, REST API and OpenAPI document are pruned to what the connecting role may do, from `GRANT`s.
 - **Safety limits for both APIs**: page size, query depth, estimated cost, bulk size, request size and `statement_timeout`, enforced on the plan before any SQL runs; production errors never carry PostgreSQL's own messages ([limits](docs/configuration.md#safety-limits)). Optional [rate limits](docs/configuration.md#rate-limits) per client, and [persisted queries](docs/graphql-api.md#persisted-queries) with an allow-list of operations for production.
 - **Pinned schemas**: `graphpg schema export` writes the GraphQL SDL and the OpenAPI document; `--check` fails CI when they are out of date, and production refuses to start on drift.
+- **Built-in MCP server (`/mcp`)**: zero-config automatic Streamable HTTP MCP server with BM25 schema search (`search_schema`), read-only-by-default GraphQL execution (`execute_query`), built-in generic instructions and `graphpg_usage` prompt, `@mcp` SQL functions auto-discovered as typed tools, OAuth 2.0 Bearer auth and PostgreSQL Row-Level Security ([AI agents](docs/ai-agents.md#built-in-mcp-server-mcp)).
+- **Transactional `database.pre_request` hook**: execute a SQL function inside every request transaction after role and JWT settings for dynamic RLS setup or token revocation across GraphQL, REST, `/mcp` and subscriptions.
 - **Event triggers**: signed webhooks on row changes, captured in the change's own transaction, and on cron schedules; at-least-once delivery shared by every instance, with retries and a dead letter ([events](docs/events.md)).
+- **Background worker (`graphpg-worker`)**: companion static binary (`apalis-postgres`, `apalis-cron` and embedded `apalis-board`) for durable named queues, SQL & signed HTTP targets, `job_key_mode` debouncing/coalescing, bulk `enqueue_many`, dynamic target/queue/flag pausing, cron backfill, Prometheus metrics and OIDC SSO ([worker](docs/worker.md)).
 - **Subscriptions (live queries)**, opt-in: any query field as a `subscription`, its result sent again when it changes, under Row-Level Security; over WebSocket (`graphql-transport-ws`), SSE and multipart HTTP; batched re-runs on read replicas, nothing installed in the database ([subscriptions](docs/subscriptions.md)).
 - **Apollo Federation v2** subgraph mode, `@defer` / `@stream`, streaming NDJSON/CSV export and `COPY` import, read replicas, OpenTelemetry spans.
 
@@ -94,7 +105,7 @@ The guides are also published as a website at <https://graphpg.com>.
 | | |
 | :--- | :--- |
 | [PostgreSQL 19](docs/postgresql-19.md) | Automatic PG 19 / 18 adaptation (`ON CONFLICT DO SELECT`, `WAIT FOR LSN`, `COPY FORMAT json`, `IGNORE NULLS` windows, JSONPath string methods, `EXPLAIN IO`), how the version is detected, and upgrade notes |
-| [AI agents](docs/ai-agents.md) | MCP tools for agents through Apollo's MCP Server, vector and hybrid search for retrieval, typed contracts for agents that write code, and the guardrails |
+| [AI agents](docs/ai-agents.md) | Built-in automatic `/mcp` server (`search_schema`, `execute_query`, `@mcp` SQL functions), Apollo MCP Server, vector/BM25/hybrid search and guardrails |
 | [End-to-end type safety](docs/type-safety.md) | From a migration to TypeScript errors in the app: exporting the SDL and OpenAPI document, GraphQL Code Generator and openapi-typescript, what a column rename looks like, where the chain stops |
 | [Configuration](docs/configuration.md) | Running graphpg, environment variables, `graphpg.yaml`, safety limits, pinned schemas, multiple schemas, dev mode |
 | [Schema mapping](docs/schema-mapping.md) | How tables, types, functions and constraints become GraphQL and REST |
@@ -105,6 +116,7 @@ The guides are also published as a website at <https://graphpg.com>.
 | [Performance](docs/performance.md) | Indexes and settings, replicas |
 | [Observability](docs/observability.md) | Prometheus metrics, OpenTelemetry traces, metrics and logs (OTLP), JSON logs; Grafana LGTM |
 | [Event triggers](docs/events.md) | Webhooks on row changes (captured in the change's transaction) and on schedules: delivery, retries, signatures |
+| [Background worker](docs/worker.md) | Durable PostgreSQL job queues (`graphpg-worker`): SQL `enqueue` / `enqueue_many`, HTTP and SQL targets, cron backfill, dynamic pause, `apalis-board` SSO |
 | [Subscriptions](docs/subscriptions.md) | Live queries: transports, authentication and RLS, what they cost, scaling on replicas, Apollo Router |
 | [Other databases and files](docs/foreign-data.md) | Foreign data wrappers (`postgres_fdw`, `file_fdw`, Parquet, S3): keys, relations, authorization, performance and caveats |
 | [Extending graphpg](docs/extending.md) | Where computed fields, custom operations, side effects, jobs and external logic go, and why there are no plugins |

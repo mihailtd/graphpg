@@ -631,15 +631,6 @@ async fn run(
         }
     };
     if let Some(persisted) = &persisted {
-        let problems = persisted.check(&schema);
-        if !problems.is_empty() {
-            let report = problems.join("\n");
-            if mode == Mode::Prod {
-                eprintln!("persisted query manifest: operations that do not validate against the schema:\n{report}");
-                std::process::exit(1);
-            }
-            tracing::warn!("persisted query manifest: operations that do not validate against the schema:\n{report}");
-        }
         tracing::info!(
             manifest = persisted.manifest_len(),
             allow_list = persisted.allow_list(),
@@ -677,6 +668,30 @@ async fn run(
         Some(doc) if state.serves_openapi_document() => state.with_openapi_document(doc),
         _ => state,
     });
+    if let Some(report) = state.warm_persisted() {
+        if !report.problems.is_empty() && mode == Mode::Prod {
+            eprintln!(
+                "persisted query manifest: operations that do not validate against the schema:\n{}",
+                report.problems.join("\n")
+            );
+            std::process::exit(1);
+        }
+        tracing::info!(
+            documents = report.documents_warmed,
+            operations = report.operations_warmed,
+            "persisted queries pre-warmed"
+        );
+    }
+    if config.mcp.enabled {
+        let idx = state.rebuild_mcp_index();
+        tracing::info!(
+            path = %config.mcp.path,
+            indexed_fields = idx.doc_count(),
+            function_tools = idx.function_tool_count(),
+            mutations = config.mcp.mutations,
+            "mcp endpoint ready"
+        );
+    }
 
     // Live queries: their re-runs, every `subscriptions.interval`
     if let Some(hub) = &state.subscriptions {

@@ -2,6 +2,8 @@
 
 graphpg calls your HTTP endpoints when rows change (**event triggers**) and on a schedule (**scheduled events**). It's the transactional outbox pattern, built from PostgreSQL alone: no message broker, no logical replication slot, no extension.
 
+> Need named queues, debounced/coalesced job keys, bulk enqueueing, direct SQL function targets, dynamic target/flag pausing or the `apalis-board` dashboard? Use the companion [`graphpg-worker`](worker.md) binary.
+
 - [How it works](#how-it-works)
 - [Quick start](#quick-start)
 - [Change events](#change-events)

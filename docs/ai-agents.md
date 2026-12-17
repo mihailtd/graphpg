@@ -45,9 +45,42 @@ curl -X POST localhost:4000/rest/documents/search/hybrid -H 'content-type: appli
 - **graphpg does not compute embeddings.** The caller embeds the query with the model that embedded the rows and passes the `vector`. An agent cannot produce a vector itself, so for an agent's tool either embed in your tool code, or expose a function: a `STABLE` SQL function that embeds in the database (an extension such as pgai) and searches becomes a query field like any other.
 - Indexes of pgvector (`hnsw`, `ivfflat`), pgvectorscale (`diskann`), VectorChord, ParadeDB BM25, `pg_trgm`, PGroonga and full-text search all give search fields. See [search fields](graphql-api.md#search-fields), [REST search methods](rest-api.md#search-methods) and [extensions](extensions.md).
 
-### MCP tools through Apollo MCP Server
+### Built-in MCP server (`/mcp`)
 
-graphpg does not speak the Model Context Protocol itself. [Apollo MCP Server](https://www.apollographql.com/docs/apollo-mcp-server) (MIT) does, and turns GraphQL operations against any endpoint into MCP tools: point it at graphpg's `/graphql`, give it the operations the agent may run, and each one becomes a typed tool, its inputs taken from the operation's variables.
+graphpg speaks the **Model Context Protocol (Streamable HTTP JSON-RPC 2.0)** out of the box when `mcp.enabled: true`. Instead of running a sidecar process or maintaining manual tool manifests, `/mcp` auto-discovers your live PostgreSQL API automatically at startup and on every schema reload:
+
+- **In-memory BM25 schema search (`search_schema`):** indexes all RBAC-pruned root `Query` fields (plus `Mutation` fields when `mcp.mutations: true`), their arguments, referenced types, input filters, enums, and SQL comments into an in-memory Okapi BM25 index (no external embedding model or extra database tables needed).
+- **Validated GraphQL execution (`execute_query`):** runs queries through the exact same OAuth 2.0 JWT, PostgreSQL Row-Level Security (`SET LOCAL ROLE` + `request.jwt.claims`), `database.pre_request` hook, and `limits.depth` / `limits.cost` / `limits.max_page_size` pipeline as `/graphql`. Read-only by default (`mcp.mutations: false` rejects mutations and subscriptions).
+- **Auto-discovered `@mcp` SQL function tools:** add `@mcp` (or `@mcp <description>`) to any `COMMENT ON FUNCTION ...` in SQL migrations to expose that PostgreSQL function directly as a typed 1-hop MCP tool with JSON Schema inputs (`@notNull`, enums, composite inputs) — `STABLE` functions are read-only, while `VOLATILE` functions require `mcp.mutations: true`.
+- **Built-in GraphPG dialect instructions & prompt:** `initialize` returns a concise `instructions` string (also available via `prompts/list` / `prompts/get` as `graphpg_usage`) teaching any MCP client `search_schema` -> `execute_query`, `nodes`/`filter` (`equalTo`, `ilike`, ...)/`orderBy` conventions, and OAuth/RLS semantics automatically — with optional `mcp.instructions` in `graphpg.yaml` to append domain-specific notes.
+- **RBAC + RLS aligned:** `/mcp` indexes and serves only what the configured role may access, enforces per-user RLS on every tool call, and supports `DELETE /mcp` session teardown (`204`).
+
+**1. Enable `/mcp` in `graphpg.yaml`:**
+
+```yaml
+mcp:
+  enabled: true
+  path: /mcp
+  server_name: blog-api
+  mutations: false          # keep read-only for assistant sessions
+  # instructions: "Prefer postsFuzzySearch for title lookups."
+```
+
+**2. Optionally annotate high-value SQL functions for 1-hop tools:**
+
+```sql
+CREATE FUNCTION app_public.greet_member(member_id uuid)
+RETURNS text LANGUAGE sql STABLE AS $$ ... $$;
+
+COMMENT ON FUNCTION app_public.greet_member(uuid)
+IS '@mcp Look up a personalized greeting for a member';
+```
+
+**3. Connect any Streamable HTTP MCP client** (Vercel AI SDK, Claude Desktop via remote HTTP connector, Cursor, or internal agent services) directly to `http://localhost:4000/mcp` with `Authorization: Bearer <token>`.
+
+### MCP tools through Apollo MCP Server (federated gateways)
+
+If you sit an **Apollo Router** or federated multi-subgraph gateway in front of graphpg, [Apollo MCP Server](https://www.apollographql.com/docs/apollo-mcp-server) (MIT) turns GraphQL operations against any endpoint into MCP tools: point it at graphpg's `/graphql`, give it the operations the agent may run, and each one becomes a typed tool, its inputs taken from the operation's variables.
 
 **1. The operations.** One file per tool. The operation name is the tool's name; its variables are the tool's inputs. With the [blog example](https://github.com/mihailtd/graphpg/tree/main/examples/blog):
 
@@ -135,3 +168,14 @@ An agent writing an application needs to know what the API accepts and returns, 
 - **Authorization enforced at the data layer.** When agents write application code, they routinely omit tenant filters or scoping parameters in newly created queries. PostgreSQL Row-Level Security enforces authorization directly in the database engine, ensuring that no unfiltered query generated by an AI agent can leak records across tenants or users. Auditing takes place on declarative SQL policies rather than scattered controllers. See [Why Row-Level Security Is the Only Reliable Auth for AI-Built Apps](https://mihai.ltd/blog/row-level-security-ai-coding-agents).
 - **Less code to write.** There are no resolvers: the agent's work is SQL (tables, constraints, policies, functions) and client code, both of which it can test. Behaviour goes in the database, where every API sees it ([extending graphpg](extending.md)).
 - **Feedback while it works.** In dev mode, `debug.sql` and `debug.explain` return the SQL a request ran and its plan; `/debug/statements` and `graphpg advise --statements` name the indexes the slowest operations lack ([performance](performance.md)). `graphpg export-config-schema` gives `graphpg.yaml` a JSON Schema of your real tables and columns, so a configuration mistake is caught by the editor.
+
+## Frequently asked questions
+
+### Can AI agents run arbitrary SQL or access unauthorized tables through `/mcp`?
+No. `/mcp` never accepts raw SQL — `execute_query` validates GraphQL queries against the RBAC-pruned schema, enforces `limits.depth`, `limits.cost`, `limits.max_page_size`, and `statement_timeout`, and runs inside PostgreSQL transactions under the caller's OAuth 2.0 role and Row-Level Security policies.
+
+### How does `/mcp` stay up to date when the database schema changes?
+`search_schema` uses an in-memory BM25 index over the live GraphQL schema, and PostgreSQL functions annotated with `COMMENT ON FUNCTION ... IS '@mcp ...'` become typed MCP tools automatically. Both rebuild whenever `graphpg` restarts or reloads on DDL changes — no manifest file or external embedding pipeline required.
+
+### Why use Row-Level Security instead of passing user IDs from the LLM?
+An LLM or prompt-injected tool call can pass any argument value. With OAuth 2.0 Bearer tokens + PostgreSQL RLS (and `database.pre_request`), tenant and user identity comes from the verified cryptographic token and PostgreSQL session settings — never from tool parameters.

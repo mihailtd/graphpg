@@ -16,9 +16,10 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Relations of one row joined as `LEFT JOIN LATERAL` at most: the rest are scalar subqueries
-/// (PostgreSQL's own `join_collapse_limit`, past which its join search is what costs).
-const MAX_LATERALS: usize = 8;
+/// Relations of one row joined in `FROM` (`LEFT JOIN` + `LEFT JOIN LATERAL`) at most before
+/// spilling remaining relations into correlated scalar subqueries, keeping the outer `FROM`
+/// list within PostgreSQL's default `join_collapse_limit = 8` (base table + 7 joins).
+const MAX_SCOPE_JOINS: usize = 7;
 
 /// Quoted schema-qualified name: `"schema"."name"`.
 pub fn quote_qualified(schema: &str, name: &str) -> String {
@@ -71,6 +72,10 @@ struct JoinScope {
 }
 
 impl JoinScope {
+    fn join_count(&self) -> usize {
+        self.joined.len() + self.laterals.len()
+    }
+
     /// Appends `LEFT JOIN <table> <alias> ON <on>` unless `alias` is already joined.
     fn join(&mut self, table: String, alias: &str, on: String) {
         if self.joined.insert(alias.to_string()) {
@@ -1600,6 +1605,8 @@ impl SqlCompiler {
                 && join.junction.is_none()
                 && where_conditions.is_empty()
                 && !join.columns.is_empty()
+                && (scope.joined.contains(table_alias.as_str())
+                    || scope.join_count() < MAX_SCOPE_JOINS)
             {
                 scope.join(
                     quote_qualified(schema, table),
@@ -1631,7 +1638,11 @@ impl SqlCompiler {
             Some(parent_rows),
         ) = (step, scope.parent_rows.clone())
         {
-            if join.batch && join.junction.is_none() && join.columns.len() == 1 {
+            if join.batch
+                && join.junction.is_none()
+                && join.columns.len() == 1
+                && (scope.laterals.contains_key(&step_id) || scope.join_count() < MAX_SCOPE_JOINS)
+            {
                 let alias = match scope.laterals.get(&step_id) {
                     Some(alias) => alias.clone(),
                     None => {
@@ -1653,12 +1664,10 @@ impl SqlCompiler {
         if let Some(alias) = scope.laterals.get(&step_id) {
             return format!("{alias}.data");
         }
-        // Past MAX_LATERALS, a relation is a scalar subquery: the same loop per parent row
-        // through the relation's index, and NULL without a row, but outside the parent's join
-        // search. Lateral joins only, a row with many relations (a FHIR `Patient` has 95
-        // to-many ones) made PostgreSQL's planner search their join orders: 970 MB and 170 ms
-        // to plan 95. Below it, laterals execute a little faster (10% on typical queries).
-        if scope.laterals.len() >= MAX_LATERALS {
+        // Past MAX_SCOPE_JOINS, a relation is compiled as a scalar subquery: the same loop per
+        // parent row through the relation's index, and NULL without a row, but outside the parent's
+        // join search (avoiding PostgreSQL `join_collapse_limit` planner collapse on wide schemas).
+        if scope.join_count() >= MAX_SCOPE_JOINS {
             return format!("({})", Self::compile_lateral_body(step, plan, params));
         }
         let alias = format!("_lat{}", scope.laterals.len());
