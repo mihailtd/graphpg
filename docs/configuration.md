@@ -97,6 +97,7 @@ database:
   schemas: [auth, app]          # the first is the default schema (default: app_public)
   sql_comments: true            # sqlcommenter comments on every statement
   replica_wait_timeout: 50ms    # PostgreSQL 19+: bound `WAIT FOR LSN` on standbys (`off` for none)
+  pre_request: app.setup_request   # optional SQL function run in every request transaction after claims
 
 server:
   host: 0.0.0.0
@@ -149,6 +150,12 @@ limits:                         # shared by GraphQL and REST, enforced on the pl
 
 events: { ... }                 # webhooks on row changes and schedules (see events.md)
 subscriptions: { enabled: false }   # live queries: subscriptions re-run every interval (see subscriptions.md)
+mcp:                            # built-in automatic Streamable HTTP MCP endpoint (see ai-agents.md)
+  enabled: false
+  path: /mcp
+  server_name: graphpg
+  mutations: false              # read-only by default (search_schema + execute_query + STABLE @mcp functions)
+  # instructions: "..."         # optional domain guidance appended to initialize.instructions & graphpg_usage
 
 auth: { ... }                   # OAuth 2.0 bearer tokens (see authentication.md)
 rbac: { enabled: false }        # prune the APIs to what a role may access
@@ -175,6 +182,7 @@ openapi:
 telemetry:                      # logs, metrics, traces: see observability.md
   logs: { level: info, format: json }
   metrics: { enabled: true, path: /metrics }   # default: on in dev, off in prod
+  traces: { sample_ratio: 1, record_sql: false }
   otlp: { endpoint: http://otel-collector:4318 }
 
 dev:                            # settings that differ in dev mode
@@ -269,6 +277,17 @@ extensions:
 ```
 
 ---
+
+### Database-level `pre_request` hook
+
+Set `database.pre_request` to a zero-argument SQL function (`func` or `schema.func`) when every request must perform additional PostgreSQL setup inside its transaction — after `SET LOCAL ROLE` and JWT session settings (`request.jwt.claims`) are applied, and before GraphQL, REST, bulk `/export`/`/import`, subscription or `/mcp` SQL runs:
+
+```yaml
+database:
+  pre_request: app.prepare_request
+```
+
+If the function calls `set_config(..., true)` it populates session variables for Row-Level Security policies; if it calls `RAISE EXCEPTION '...' USING ERRCODE = 'PT403'`, the request is rejected with status 403 and rolled back cleanly.
 
 ### Error detail
 

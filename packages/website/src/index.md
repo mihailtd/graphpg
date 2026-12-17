@@ -31,10 +31,10 @@ features:
     details: A vector index and a lexical one give semantic, BM25 and hybrid search fields, fused by reciprocal rank in one SQL statement, scoped by filters and Row-Level Security.
     link: /docs/ai-agents#retrieval-vector-bm25-and-hybrid-search
     linkText: Search for RAG
-  - title: MCP tools for your agents
-    details: Put Apollo's MCP Server in front of graphpg and each GraphQL operation you list becomes a typed tool, run with the agent's own token.
-    link: /docs/ai-agents#mcp-tools-through-apollo-mcp-server
-    linkText: Set up MCP
+  - title: Auto-discoverable MCP server
+    details: Built-in /mcp exposes in-memory BM25 schema search, read-only GraphQL execution, and @mcp-annotated SQL functions directly under PostgreSQL Row-Level Security.
+    link: /docs/ai-agents#built-in-mcp-server-mcp
+    linkText: Set up /mcp
   - title: Guardrails in the database
     details: Each agent gets a role, its rows and nothing else. Page size, depth, cost and timeouts are checked before any SQL runs; an allow-list can limit it to known operations.
     link: /docs/ai-agents#guardrails
@@ -273,53 +273,40 @@ curl -X POST localhost:4000/rest/documents/search/hybrid \
 
 <section class="home-section">
 
-<p class="eyebrow">MCP</p>
+<p class="eyebrow">Built-in MCP</p>
 
-## Tools for your agents, from operations you choose
+## Native `/mcp` with zero-config auto-discovery — no sidecar needed
 
-[Apollo MCP Server](https://www.apollographql.com/docs/apollo-mcp-server) turns GraphQL operations into MCP tools. Point it at graphpg, list the operations an agent may run, and give it the agent's token: each call runs as that role, under its policies and limits.
+Enable `mcp.enabled: true` and graphpg automatically serves an in-memory BM25 `search_schema` index, validated `execute_query` execution (read-only by default), and any PostgreSQL function annotated with `COMMENT ON FUNCTION ... IS '@mcp ...'` at `/mcp`. Every call runs under the caller's OAuth 2.0 token, Row-Level Security policies, `database.pre_request` hook, and query cost limits.
 
 ::: code-group
 
-```yaml [mcp.yaml]
-endpoint: http://localhost:4000/graphql
-transport:
-  type: stdio
-headers:
-  Authorization: "Bearer ${env.GRAPHPG_AGENT_TOKEN}"
-schema:
-  source: local
-  path: ./schema.graphql          # graphpg export-graphql
-operations:
-  source: local
-  paths:
-    - ./operations/SearchPosts.graphql
-    - ./operations/AddComment.graphql
-overrides:
-  mutation_mode: explicit         # listed mutations only
+```yaml [graphpg.yaml]
+mcp:
+  enabled: true
+  path: /mcp
+  server_name: blog-api
+  mutations: false
 ```
 
-```graphql [SearchPosts.graphql]
-query SearchPosts($query: String!) {
-  postsFuzzySearch(query: $query, first: 5) {
-    hits { score node { id title excerpt(length: 200) } }
-  }
-}
+```sql [Optional 1-hop @mcp function]
+CREATE FUNCTION app_public.greet_member(member_id uuid)
+RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'Hello' $$;
+
+COMMENT ON FUNCTION app_public.greet_member(uuid)
+IS '@mcp Look up a greeting for a member';
 ```
 
-```json [Claude Desktop]
-{
-  "mcpServers": {
-    "graphpg": {
-      "command": "apollo-mcp-server",
-      "args": ["/path/to/mcp.yaml"],
-      "env": { "GRAPHPG_AGENT_TOKEN": "..." }
-    }
-  }
-}
+```bash [Call search_schema]
+curl -X POST http://localhost:4000/mcp \
+  -H "Authorization: Bearer $GRAPHPG_AGENT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_schema","arguments":{"query":"posts fuzzy search"}}}'
 ```
 
 :::
+
+<p>Read the <a href="./docs/ai-agents#built-in-mcp-server-mcp">Built-in MCP guide →</a> (or <a href="./docs/ai-agents#mcp-tools-through-apollo-mcp-server">Apollo MCP Server</a> for federated routers)</p>
 
 </section>
 
@@ -460,7 +447,66 @@ curl 'localhost:4000/rest/rpc/popular_tags'
     <h3>Index advice</h3>
     <p><code>graphpg advise --statements</code> surfaces <code>pg_stat_statements</code> generic vs custom plan counts (PG 19+), <code>EXPLAIN IO</code>, and missing indexes checked with hypopg.</p>
   </div>
+  <div class="capability">
+    <h3>Background worker</h3>
+    <p>Companion <code>graphpg-worker</code> binary on <code>apalis-postgres</code>: SQL and webhook targets, debouncing, bulk enqueue, dynamic pausing and embedded <code>apalis-board</code> with OIDC SSO.</p>
+  </div>
 </div>
+
+</section>
+
+<section class="home-section">
+
+<p class="eyebrow">Background jobs</p>
+
+## Durable job queues from PostgreSQL alone
+
+Run `graphpg-worker` alongside graphpg when you need named queues, delayed workflows, debounced job keys, direct SQL targets, dynamic tenant/target pausing and an operational UI without adding Redis or RabbitMQ. Enqueue, cancel and reschedule atomically inside the database transaction.
+
+::: code-group
+
+```sql [Enqueue in SQL]
+SELECT graphpg_worker.enqueue(
+  p_queue           => 'workflows',
+  p_target          => 'post_visit_feedback',
+  p_payload         => jsonb_build_object('encounter_id', NEW.id),
+  p_run_at          => now() + interval '1 hour',
+  p_idempotency_key => 'feedback:' || NEW.id,
+  p_job_key_mode    => 'replace',
+  p_flags           => ARRAY['tenant:' || NEW.tenant_id]
+);
+```
+
+```yaml [graphpg-worker.yaml]
+worker:
+  unknown_target: snooze
+  queues:
+    workflows: { concurrency: 8, timeout: 30s }
+  targets:
+    post_visit_feedback:
+      kind: http
+      queue: workflows
+      url: ${APP_INTERNAL_URL}/api/internal/jobs/feedback
+      secret: ${WORKER_WEBHOOK_SECRET}
+
+board:
+  listen: 127.0.0.1:8081
+  auth:
+    oidc:
+      issuer: https://auth.example.com
+      audience: graphpg-worker-board
+```
+
+```bash [Docker]
+docker run --rm -p 8081:8081 \
+  -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
+  -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
+  ghcr.io/mihailtd/graphpg-worker:1.6.0 --mode dev
+```
+
+:::
+
+<p>Read the <a href="./docs/worker">Background worker guide →</a> or compare with <a href="./docs/comparison#background-workers-graphpg-worker-graphile-worker-and-hasura">graphile-worker and Hasura →</a></p>
 
 </section>
 

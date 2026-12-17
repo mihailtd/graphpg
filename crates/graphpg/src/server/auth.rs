@@ -58,6 +58,9 @@ pub struct AuthSessionContext {
     pub expires_at: Option<u64>,
     /// The token's `sub`, the client counted by per-client limits.
     pub subject: Option<String>,
+    /// Optional SQL statement (`SELECT "schema"."func"()`) run after settings inside each
+    /// request's transaction (`database.pre_request`).
+    pub pre_request: Option<String>,
 }
 
 impl AuthSessionContext {
@@ -79,11 +82,17 @@ impl AuthSessionContext {
     /// Applies the role and settings to the transaction open on `conn`. Inside a transaction
     /// the caller opened, they stay in effect until that transaction ends.
     pub async fn apply<C: Connection>(&self, conn: &C) -> Result<(), ExecutionError> {
-        let statement = conn.prepare(APPLY_SQL).await?;
-        let (names, values) = self.arrays();
-        conn.client()
-            .query_one(&statement, &[&names, &values])
-            .await?;
+        if !self.settings.is_empty() {
+            let statement = conn.prepare(APPLY_SQL).await?;
+            let (names, values) = self.arrays();
+            conn.client()
+                .query_one(&statement, &[&names, &values])
+                .await?;
+        }
+        if let Some(pre_request_sql) = &self.pre_request {
+            let statement = conn.prepare(pre_request_sql).await?;
+            conn.client().execute(&statement, &[]).await?;
+        }
         Ok(())
     }
 
@@ -92,11 +101,14 @@ impl AuthSessionContext {
         &self,
         client: &impl tokio_postgres::GenericClient,
     ) -> Result<(), tokio_postgres::Error> {
-        let (names, values) = self.arrays();
-        client
-            .query_one(APPLY_SQL, &[&names, &values])
-            .await
-            .map(|_| ())
+        if !self.settings.is_empty() {
+            let (names, values) = self.arrays();
+            client.query_one(APPLY_SQL, &[&names, &values]).await?;
+        }
+        if let Some(pre_request_sql) = &self.pre_request {
+            client.execute(pre_request_sql, &[]).await?;
+        }
+        Ok(())
     }
 }
 
@@ -338,6 +350,7 @@ impl Authenticator {
                 .get("sub")
                 .filter(|v| !v.is_null())
                 .map(setting_value),
+            pre_request: None,
         }
     }
 }

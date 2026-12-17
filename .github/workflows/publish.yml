@@ -40,6 +40,7 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  WORKER_IMAGE: ghcr.io/${{ github.repository }}-worker
   # A release: a pushed tag, or one republished by hand
   RELEASE: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -139,6 +140,7 @@ jobs:
       packages: read
     outputs:
       digests: ${{ steps.scanned.outputs.digests }}
+      worker_digests: ${{ steps.scanned.outputs.worker_digests }}
     env:
       SHA: ${{ needs.verify-tag.outputs.sha }}
       PLATFORMS: ${{ needs.plan.outputs.platforms }}
@@ -177,12 +179,13 @@ jobs:
         if: steps.run.outputs.ok == 'true'
         name: main's images are the commit's, one per planned platform
         run: |
+          want=$(jq -c '[.[].platform] | sort' <<< "$PLATFORMS")
+
           index="${IMAGE}:sha-${SHA::7}"
           if ! manifest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}'); then
             echo "::notice::no image $index: building the tag"; exit 0
           fi
           have=$(jq -c '[.manifests[].platform | .os + "/" + .architecture] | sort' <<< "$manifest")
-          want=$(jq -c '[.[].platform] | sort' <<< "$PLATFORMS")
           if [ "$have" != "$want" ]; then
             echo "::notice::$index has $have, not $want: building the tag"; exit 0
           fi
@@ -195,24 +198,48 @@ jobs:
             fi
             echo "$arch=$digest" >> "$GITHUB_OUTPUT"
           done
+
+          worker_index="${WORKER_IMAGE}:sha-${SHA::7}"
+          if ! worker_manifest=$(docker buildx imagetools inspect "$worker_index" --format '{{json .Manifest}}'); then
+            echo "::notice::no image $worker_index: building the tag"; exit 0
+          fi
+          worker_have=$(jq -c '[.manifests[].platform | .os + "/" + .architecture] | sort' <<< "$worker_manifest")
+          if [ "$worker_have" != "$want" ]; then
+            echo "::notice::$worker_index has $worker_have, not $want: building the tag"; exit 0
+          fi
+          for m in $(jq -r '.manifests[] | .platform.architecture + "=" + .digest' <<< "$worker_manifest"); do
+            arch=${m%%=*} digest=${m#*=}
+            revision=$(docker buildx imagetools inspect "${WORKER_IMAGE}@${digest}" --format '{{json .Image}}' \
+              | jq -r '.config.Labels["org.opencontainers.image.revision"]')
+            if [ "$revision" != "$SHA" ]; then
+              echo "::notice::$worker_index's $arch image is from $revision: building the tag"; exit 0
+            fi
+            echo "worker_${arch}=$digest" >> "$GITHUB_OUTPUT"
+          done
+
           echo "index=$(jq -r .digest <<< "$manifest")" >> "$GITHUB_OUTPUT"
+          echo "worker_index=$(jq -r .digest <<< "$worker_manifest")" >> "$GITHUB_OUTPUT"
       - name: envsubst for cosign-installer
-        if: steps.images.outputs.index != ''
+        if: steps.images.outputs.index != '' && steps.images.outputs.worker_index != ''
         run: command -v envsubst || { sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base; }
-      - if: steps.images.outputs.index != ''
+      - if: steps.images.outputs.index != '' && steps.images.outputs.worker_index != ''
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - id: signed
-        if: steps.images.outputs.index != ''
+        if: steps.images.outputs.index != '' && steps.images.outputs.worker_index != ''
         name: Signed by this workflow on main
         env:
           INDEX: ${{ steps.images.outputs.index }}
+          WORKER_INDEX: ${{ steps.images.outputs.worker_index }}
         run: |
           if cosign verify "${IMAGE}@${INDEX}" \
+              --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish.yml@refs/heads/main" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null \
+            && cosign verify "${WORKER_IMAGE}@${WORKER_INDEX}" \
               --certificate-identity "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish.yml@refs/heads/main" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::${IMAGE}@${INDEX} is not signed by main's Publish workflow: building the tag"
+            echo "::notice::${IMAGE}@${INDEX} or ${WORKER_IMAGE}@${WORKER_INDEX} is not signed by main's Publish workflow: building the tag"
           fi
       # Scanned again: a vulnerability may have been published since main's build. A finding
       # sends the tag to a fresh build, which takes the base image's fixes, if there are any
@@ -242,22 +269,53 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
+      - id: scan-worker-amd64
+        if: steps.signed.outputs.ok == 'true' && steps.images.outputs.worker_amd64 != ''
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+          image-ref: ${{ env.WORKER_IMAGE }}@${{ steps.images.outputs.worker_amd64 }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - id: scan-worker-arm64
+        if: steps.signed.outputs.ok == 'true' && steps.images.outputs.worker_arm64 != ''
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+          image-ref: ${{ env.WORKER_IMAGE }}@${{ steps.images.outputs.worker_arm64 }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
       - id: scanned
         if: steps.signed.outputs.ok == 'true'
         name: Promote
         env:
           AMD64: ${{ steps.images.outputs.amd64 }}
           ARM64: ${{ steps.images.outputs.arm64 }}
+          WORKER_AMD64: ${{ steps.images.outputs.worker_amd64 }}
+          WORKER_ARM64: ${{ steps.images.outputs.worker_arm64 }}
           AMD64_SCAN: ${{ steps.scan-amd64.outcome }}
           ARM64_SCAN: ${{ steps.scan-arm64.outcome }}
+          WORKER_AMD64_SCAN: ${{ steps.scan-worker-amd64.outcome }}
+          WORKER_ARM64_SCAN: ${{ steps.scan-worker-arm64.outcome }}
         run: |
-          for scan in "$AMD64_SCAN" "$ARM64_SCAN"; do
+          for scan in "$AMD64_SCAN" "$ARM64_SCAN" "$WORKER_AMD64_SCAN" "$WORKER_ARM64_SCAN"; do
             if [ "$scan" = failure ]; then
               echo "::notice::main's images have known vulnerabilities now: building the tag"; exit 0
             fi
           done
-          echo "Promoting ${AMD64} ${ARM64}"
+          echo "Promoting ${AMD64} ${ARM64} and worker ${WORKER_AMD64} ${WORKER_ARM64}"
           echo "digests=$(xargs <<< "$AMD64 $ARM64")" >> "$GITHUB_OUTPUT"
+          echo "worker_digests=$(xargs <<< "$WORKER_AMD64 $WORKER_ARM64")" >> "$GITHUB_OUTPUT"
 
   # One native build per platform, pushed by digest (untagged) and scanned before any tag exists
   build:
@@ -340,12 +398,58 @@ jobs:
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
+      - id: meta-worker
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.WORKER_IMAGE }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ env.SHA }}
+      - id: build-worker
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/worker.Dockerfile
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-worker.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            REVISION=${{ env.SHA }}
+          outputs: type=image,name=${{ env.WORKER_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=worker-${{ matrix.slug }}
+          cache-to: ${{ github.event_name != 'workflow_dispatch' && format('type=gha,scope=worker-{0},mode=max', matrix.slug) || '' }}
+          provenance: false
+          sbom: false
+      - name: Scan the worker image for known vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          cache: ${{ runner.environment == 'github-hosted' }}
+          image-ref: ${{ env.WORKER_IMAGE }}@${{ steps.build-worker.outputs.digest }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Export the worker digest
+        env:
+          DIGEST: ${{ steps.build-worker.outputs.digest }}
+          DIGESTS: ${{ runner.temp }}/worker-digests
+        run: |
+          rm -rf "$DIGESTS" && mkdir -p "$DIGESTS"
+          touch "$DIGESTS/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-digests-${{ matrix.slug }}
+          path: ${{ runner.temp }}/worker-digests/*
+          if-no-files-found: error
+          retention-days: 1
 
-  # Tag the per-platform images as one multi-arch image, and sign it
+  # Tag the per-platform images as one multi-arch image, and sign them
   merge:
     needs: [build, plan, verify-tag, promote]
     # verify-tag is skipped on branch pushes; without this, that skip would propagate through `build` and skip the merge too
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.promote.outputs.digests != '') }}
+    if: ${{ !cancelled() && (needs.build.result == 'success' || (needs.promote.outputs.digests != '' && needs.promote.outputs.worker_digests != '')) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
@@ -353,6 +457,7 @@ jobs:
       id-token: write # keyless signing with the workflow's OIDC identity
     outputs:
       digest: ${{ steps.inspect.outputs.digest }}
+      worker_digest: ${{ steps.inspect-worker.outputs.digest }}
     env:
       SHA: ${{ needs.verify-tag.outputs.sha || github.sha }}
       PLATFORMS: ${{ needs.plan.outputs.platforms }}
@@ -360,27 +465,37 @@ jobs:
       # when it is the newest release, so republishing an older one moves just its own tag
       FLOATING: ${{ github.ref_type == 'tag' || needs.verify-tag.outputs.newest == 'true' }}
     steps:
-      - run: rm -rf "$RUNNER_TEMP/digests"
+      - run: rm -rf "$RUNNER_TEMP/digests" "$RUNNER_TEMP/worker-digests"
       - if: needs.promote.outputs.digests == ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: digests-*
           merge-multiple: true
+      - if: needs.promote.outputs.digests == ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/worker-digests
+          pattern: worker-digests-*
+          merge-multiple: true
       - name: main's images, promoted
         if: needs.promote.outputs.digests != ''
         env:
           DIGESTS: ${{ needs.promote.outputs.digests }}
+          WORKER_DIGESTS: ${{ needs.promote.outputs.worker_digests }}
         run: |
-          mkdir -p "$RUNNER_TEMP/digests"
+          mkdir -p "$RUNNER_TEMP/digests" "$RUNNER_TEMP/worker-digests"
           for digest in $DIGESTS; do touch "$RUNNER_TEMP/digests/${digest#sha256:}"; done
+          for digest in $WORKER_DIGESTS; do touch "$RUNNER_TEMP/worker-digests/${digest#sha256:}"; done
       - name: One image per platform, built or promoted by this run
         run: |
           expected=$(jq length <<< "$PLATFORMS")
-          found=$(find "$RUNNER_TEMP/digests" -type f | wc -l)
-          if [ "$found" != "$expected" ]; then
-            echo "::error::$found digests for $expected platforms:"; ls -la "$RUNNER_TEMP/digests"; exit 1
-          fi
+          for dir in digests worker-digests; do
+            found=$(find "$RUNNER_TEMP/$dir" -type f | wc -l)
+            if [ "$found" != "$expected" ]; then
+              echo "::error::$dir has $found digests for $expected platforms:"; ls -la "$RUNNER_TEMP/$dir"; exit 1
+            fi
+          done
       - id: short
         run: echo "sha=${SHA::7}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -420,15 +535,46 @@ jobs:
             echo "::error::the image has $have, not $want"; exit 1
           fi
           echo "digest=$(jq -r .digest <<< "$manifest")" >> "$GITHUB_OUTPUT"
+      - id: meta-worker
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.WORKER_IMAGE }}
+          tags: |
+            type=raw,value=sha-${{ steps.short.outputs.sha }}
+            type=edge,branch=main,enable=${{ github.event_name == 'push' }}
+            type=semver,pattern={{version}},value=${{ env.TAG }},enable=${{ env.RELEASE }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }},enable=${{ env.FLOATING }}
+            type=semver,pattern={{major}},value=${{ env.TAG }},enable=${{ env.FLOATING }}
+          flavor: latest=${{ env.FLOATING == 'true' && !contains(env.TAG, '-') }}
+      - name: Create the multi-platform worker image
+        working-directory: ${{ runner.temp }}/worker-digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${WORKER_IMAGE}@sha256:%s " *)
+      - id: inspect-worker
+        run: |
+          first=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools inspect "$first"
+          manifest=$(docker buildx imagetools inspect "$first" --format '{{json .Manifest}}')
+          have=$(jq -c '[.manifests[].platform | .os + "/" + .architecture] | sort' <<< "$manifest")
+          want=$(jq -c '[.[].platform] | sort' <<< "$PLATFORMS")
+          if [ "$have" != "$want" ]; then
+            echo "::error::the worker image has $have, not $want"; exit 1
+          fi
+          echo "digest=$(jq -r .digest <<< "$manifest")" >> "$GITHUB_OUTPUT"
       # cosign-installer runs envsubst (gettext-base), which GitHub's runners have and slimmer
       # self-hosted images may not
       - name: envsubst for cosign-installer
         run: command -v envsubst || { sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base; }
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-      - name: Sign the image (keyless)
+      - name: Sign the images (keyless)
         env:
           DIGEST: ${{ steps.inspect.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+          WORKER_DIGEST: ${{ steps.inspect-worker.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign sign --yes "${WORKER_IMAGE}@${WORKER_DIGEST}"
 
   release:
     if: ${{ !cancelled() && needs.merge.result == 'success' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
@@ -442,37 +588,49 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           DIGEST: ${{ needs.merge.outputs.digest }}
+          WORKER_DIGEST: ${{ needs.merge.outputs.worker_digest }}
         with:
           script: |
-            const { TAG: tag, DIGEST: digest, IMAGE: image } = process.env;
+            const { TAG: tag, DIGEST: digest, WORKER_DIGEST: workerDigest, IMAGE: image, WORKER_IMAGE: workerImage } = process.env;
             const version = tag.replace(/^v/, "");
             const fence = "```";
             const body = [
-              "## Container image",
+              "## Container images",
               "",
               `${fence}bash`,
               `docker pull ${image}:${version}`,
+              `docker pull ${workerImage}:${version}`,
               fence,
               "",
-              `Digest: \`${digest}\`. The image is signed with Sigstore:`,
+              `- \`${image}:${version}\` digest: \`${digest}\``,
+              `- \`${workerImage}:${version}\` digest: \`${workerDigest}\``,
+              "",
+              "Both images are signed with Sigstore:",
               "",
               `${fence}bash`,
               `cosign verify ${image}@${digest} \\`,
+              `  --certificate-identity-regexp '^https://github.com/${context.repo.owner}/${context.repo.repo}/' \\`,
+              "  --certificate-oidc-issuer https://token.actions.githubusercontent.com",
+              `cosign verify ${workerImage}@${workerDigest} \\`,
               `  --certificate-identity-regexp '^https://github.com/${context.repo.owner}/${context.repo.repo}/' \\`,
               "  --certificate-oidc-issuer https://token.actions.githubusercontent.com",
               fence,
               "",
               "",
             ].join("\n");
+            const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
             // Republished: the Release exists, its notes stay and its digests change
             const existing = await github.rest.repos
               .getReleaseByTag({ ...context.repo, tag })
               .then((r) => r.data, (e) => (e.status === 404 ? null : Promise.reject(e)));
             if (existing) {
+              const updated = existing.body
+                .replace(new RegExp(`(${escapeRegex(image)}(?::[^\`\\s]+)?[^\\n]*?)sha256:[0-9a-f]{64}`, "g"), `$1${digest}`)
+                .replace(new RegExp(`(${escapeRegex(workerImage)}(?::[^\`\\s]+)?[^\\n]*?)sha256:[0-9a-f]{64}`, "g"), `$1${workerDigest}`);
               await github.rest.repos.updateRelease({
                 ...context.repo,
                 release_id: existing.id,
-                body: existing.body.replace(/sha256:[0-9a-f]{64}/g, digest),
+                body: updated,
               });
               return;
             }

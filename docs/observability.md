@@ -20,6 +20,7 @@ telemetry:
     listen: 0.0.0.0:9464          # optional: a port of its own, off the API's port
   traces:
     sample_ratio: 1               # share of new traces kept (callers' sampled traces are always kept)
+    record_sql: false             # record parameterized `db.query.text` on `db.operation` spans (off by default)
   otlp:
     endpoint: http://otel-collector:4318   # default: OTEL_EXPORTER_OTLP_ENDPOINT, else no export
     headers:
@@ -83,7 +84,7 @@ Each request runs in a server span named after its route, `GET /rest/{resource}`
 
 - **GraphQL:** `graphql.parse`, `graphql.plan`, `graphql.compile`, `graphql.execute`.
 - **REST:** `rest.execute`.
-- **Both:** one `postgresql` client span per database operation, with `db.system.name`.
+- **Both:** one `postgresql` client span per database operation (`db.operation`), carrying `db.system.name = "postgresql"`, `db.operation.name` (`SELECT` or `TRANSACTION`), and optional parameterized `db.query.text` when `telemetry.traces.record_sql: true` (bounded to 4 KB, never including bound parameter values).
 
 Spans carry the request's `request_id` (the `X-Request-Id` header). A failed request (5xx) or database operation is marked as an error. Tempo's service graph shows PostgreSQL as a node below graphpg.
 

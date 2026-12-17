@@ -49,7 +49,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          pattern='^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|rust-toolchain\.toml|pnpm-(lock|workspace)\.yaml|package\.json|crates/[^/]+/(Cargo\.toml|build\.rs)|packages/[^/]+/package\.json)$'
+          pattern='^(Dockerfile|docker/worker\.Dockerfile|\.dockerignore|Cargo\.(toml|lock)|rust-toolchain\.toml|pnpm-(lock|workspace)\.yaml|package\.json|crates/[^/]+/(Cargo\.toml|build\.rs)|packages/[^/]+/package\.json)$'
           if git diff --name-only "$BASE...$HEAD" | grep -Eq "$pattern"; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -275,6 +275,13 @@ jobs:
           load: true
           tags: graphpg:ci
           cache-from: type=gha,scope=amd64
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/worker.Dockerfile
+          load: true
+          tags: graphpg-worker:ci
+          cache-from: type=gha,scope=worker-amd64
       - name: Load the blog example
         run: psql postgres://postgres:postgres@localhost:5432/blog -v ON_ERROR_STOP=1 -f examples/blog/schema.sql
       - name: Run the container
@@ -295,4 +302,27 @@ jobs:
           docker stop --time 5 graphpg
           status=$(docker inspect graphpg --format '{{.State.ExitCode}}')
           docker rm graphpg >/dev/null
+          test "$status" = "0"
+      - name: Run the worker container
+        run: |
+          docker rm -f graphpg-worker >/dev/null 2>&1 || true
+          printf '%s\n' \
+            'worker:' \
+            '  queues:' \
+            '    default:' \
+            '      concurrency: 1' \
+            'board:' \
+            '  enabled: true' \
+            '  listen: 127.0.0.1:8081' \
+            > "$RUNNER_TEMP/worker.yaml"
+          docker run -d --name graphpg-worker --network host \
+            -e DATABASE_URL=postgres://postgres:postgres@localhost:5432/blog \
+            -v "$RUNNER_TEMP/worker.yaml:/app/graphpg-worker.yaml:ro" \
+            graphpg-worker:ci --config /app/graphpg-worker.yaml --mode dev
+          for i in $(seq 1 30); do curl -sf localhost:8081/ready && break; sleep 1; done
+          curl -sf localhost:8081/health | grep -q '"status":"ok"'
+          curl -sf localhost:8081/metrics | grep -q 'graphpg_worker_build_info'
+          docker stop --time 5 graphpg-worker
+          status=$(docker inspect graphpg-worker --format '{{.State.ExitCode}}')
+          docker rm graphpg-worker >/dev/null
           test "$status" = "0"

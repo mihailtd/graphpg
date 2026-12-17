@@ -1607,6 +1607,8 @@ impl<'a> CatalogInspector<'a> {
                 row_argument: row_table.is_some(),
                 deprecation: None,
                 not_null: false,
+                mcp: false,
+                mcp_description: None,
             });
         }
         Ok(())

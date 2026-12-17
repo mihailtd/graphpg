@@ -127,6 +127,7 @@ for (const [from, to] of pages) {
   }
   // the <title> only: the page keeps its own heading
   if (seo[from]?.title) fields.title = seo[from].title;
+  if (Array.isArray(seo[from]?.faq) && seo[from].faq.length > 0) fields.faq = seo[from].faq;
   writeFileSync(join(src, to), frontmatter(fields) + rewriteLinks(markdown, from));
 }
 

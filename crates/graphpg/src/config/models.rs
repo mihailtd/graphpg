@@ -79,6 +79,9 @@ pub struct Config {
     /// Live queries: GraphQL subscriptions whose result is sent again when it changes.
     #[serde(default)]
     pub subscriptions: SubscriptionsConfig,
+    /// Built-in automatic Streamable HTTP MCP server (`search_schema`, `execute_query`, and `@mcp` SQL functions).
+    #[serde(default)]
+    pub mcp: McpConfig,
 }
 
 /// A number given as text, which is what `${NAME}` produces: `port: '${PORT}'`.
@@ -731,6 +734,10 @@ pub struct DatabaseConfig {
     /// immediately without waiting).
     #[serde(deserialize_with = "timeout", default)]
     pub replica_wait_timeout: Option<Timeout>,
+    /// Optional SQL function (`func` or `schema.func`) called inside every request's
+    /// transaction after role and JWT settings are applied (`SELECT schema.func()`).
+    #[serde(default)]
+    pub pre_request: Option<String>,
 }
 
 fn default_pool_size() -> usize {
@@ -751,6 +758,7 @@ impl Default for DatabaseConfig {
             schemas: Vec::new(),
             sql_comments: true,
             replica_wait_timeout: None,
+            pre_request: None,
         }
     }
 }
@@ -764,6 +772,49 @@ impl DatabaseConfig {
         } else {
             self.schemas.clone()
         }
+    }
+
+    /// Validates a `pre_request` function name (`func` or `schema.func`) and returns the
+    /// exact SQL statement `SELECT "schema"."func"()` / `SELECT "func"()`.
+    pub fn parse_pre_request_sql(name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if trimmed.is_empty() || parts.is_empty() || parts.len() > 2 {
+            return Err(format!(
+                "database.pre_request: invalid function name {name:?} (expected `func` or `schema.func`)"
+            ));
+        }
+        let valid_ident = |part: &str| {
+            !part.is_empty()
+                && part.len() <= 63
+                && part
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        if !parts.iter().all(|p| valid_ident(p)) {
+            return Err(format!(
+                "database.pre_request: invalid SQL identifier {name:?} (expected `func` or `schema.func`)"
+            ));
+        }
+        let sql = match parts.as_slice() {
+            [func] => format!("SELECT \"{func}\""),
+            [schema, func] => format!("SELECT \"{schema}\".\"{func}\""),
+            _ => unreachable!(),
+        };
+        Ok(format!("{sql}()"))
+    }
+
+    /// Problems with `database` settings.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if let Some(name) = &self.pre_request {
+            if let Err(err) = Self::parse_pre_request_sql(name) {
+                problems.push(err);
+            }
+        }
+        problems
     }
 }
 
@@ -1291,6 +1342,73 @@ impl Default for MetricsConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// Expose the built-in automatic Streamable HTTP MCP server (`search_schema`, `execute_query`, and `@mcp` SQL functions).
+    #[serde(default, deserialize_with = "switch")]
+    pub enabled: bool,
+    /// Endpoint path serving the MCP JSON-RPC protocol (default `/mcp`).
+    #[serde(default = "default_mcp_path")]
+    pub path: String,
+    /// Server name returned in MCP `initialize` responses (default `graphpg`).
+    #[serde(default = "default_mcp_server_name")]
+    pub server_name: String,
+    /// Allow Mutation operations in `execute_query` and `VOLATILE` `@mcp` SQL functions (`false` = read-only).
+    #[serde(default, deserialize_with = "switch")]
+    pub mutations: bool,
+    /// Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance
+    /// in `initialize.instructions` and the `graphpg_usage` prompt.
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+fn default_mcp_path() -> String {
+    "/mcp".to_string()
+}
+
+fn default_mcp_server_name() -> String {
+    "graphpg".to_string()
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_mcp_path(),
+            server_name: default_mcp_server_name(),
+            mutations: false,
+            instructions: None,
+        }
+    }
+}
+
+impl McpConfig {
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.enabled {
+            if !self.path.starts_with('/') || self.path.trim().len() < 2 {
+                problems.push(
+                    "mcp.path must start with `/` and be a non-empty path (for example `/mcp`)"
+                        .to_string(),
+                );
+            } else if matches!(
+                self.path.as_str(),
+                "/graphql" | "/health" | "/live" | "/ready"
+            ) {
+                problems.push(format!(
+                    "mcp.path ({}) conflicts with a built-in server route",
+                    self.path
+                ));
+            }
+            if self.server_name.trim().is_empty() {
+                problems.push("mcp.server_name must not be empty".to_string());
+            }
+        }
+        problems
+    }
+}
+
 /// Request traces: one span per request, with planning, compilation and execution inside it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1299,6 +1417,9 @@ pub struct TracesConfig {
     /// follows the caller's decision.
     #[serde(default = "default_sample_ratio", deserialize_with = "lenient")]
     pub sample_ratio: f64,
+    /// Record parameterized `db.query.text` on `db.operation` spans (off by default).
+    #[serde(default, deserialize_with = "switch")]
+    pub record_sql: bool,
 }
 
 fn default_sample_ratio() -> f64 {
@@ -1309,6 +1430,7 @@ impl Default for TracesConfig {
     fn default() -> Self {
         Self {
             sample_ratio: default_sample_ratio(),
+            record_sql: false,
         }
     }
 }

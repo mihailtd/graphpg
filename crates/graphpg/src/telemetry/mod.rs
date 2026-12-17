@@ -17,6 +17,19 @@ pub mod otel;
 use crate::config::models::LogFormat;
 use crate::config::TelemetryConfig;
 pub use metrics::metrics;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static RECORD_SQL: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables recording parameterized `db.query.text` on `db.operation` spans.
+pub fn set_record_sql(enabled: bool) {
+    RECORD_SQL.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether `db.query.text` is recorded on `db.operation` spans.
+pub fn record_sql() -> bool {
+    RECORD_SQL.load(Ordering::Relaxed)
+}
 
 /// Keeps the exporters running; flushes what they hold when dropped.
 pub struct TelemetryGuard {
@@ -68,6 +81,7 @@ pub fn init(config: &TelemetryConfig, export: bool) -> TelemetryGuard {
     if config.metrics.enabled {
         metrics().enable_prometheus();
     }
+    set_record_sql(config.traces.record_sql);
 
     #[cfg(feature = "otel")]
     let providers = if export {

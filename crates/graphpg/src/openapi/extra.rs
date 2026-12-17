@@ -71,7 +71,7 @@ fn json_content(schema: Value) -> Value {
 }
 
 /// A GraphQL input type as JSON Schema (scalars by name, enums, input objects).
-fn graphql_schema(schema: &Schema, ty: &Type, depth: usize) -> Value {
+pub(crate) fn graphql_schema(schema: &Schema, ty: &Type, depth: usize) -> Value {
     let inner = match ty {
         Type::List(inner) | Type::NonNullList(inner) => {
             json!({ "type": "array", "items": graphql_schema(schema, inner, depth) })

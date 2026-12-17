@@ -223,9 +223,11 @@ impl Config {
                 }
             }
             let mut problems = config.limits.problems();
+            problems.extend(config.database.problems());
             problems.extend(config.server.cors.problems());
             problems.extend(config.telemetry.problems());
             problems.extend(config.graphql.persisted_queries.problems());
+            problems.extend(config.mcp.problems());
             problems.extend(config.reload.problems());
             problems.extend(config.events.problems());
             problems.extend(config.subscriptions.problems());

@@ -359,6 +359,9 @@ pub struct ServerState {
     pub replica_wait_timeout: Option<crate::config::models::Timeout>,
     /// Authenticates requests (OAuth 2.0 bearer tokens); `None` when authentication is off.
     pub auth: Option<Arc<super::Authenticator>>,
+    /// Optional SQL statement (`SELECT "schema"."func"()`) run inside every request's
+    /// transaction after role and JWT settings (`database.pre_request`).
+    pub pre_request_sql: Option<String>,
     /// Serve the GraphiQL IDE at `/graphiql` (development and pre-production only).
     pub graphiql: bool,
     /// Serve the Scalar OpenAPI UI at `/scalar` (development and pre-production only).
@@ -384,6 +387,8 @@ pub struct ServerState {
     pub rate_limiter: Option<Arc<super::RateLimiter>>,
     /// Persisted queries and the allow-list (`graphql.persisted_queries`); `None` when off.
     pub persisted: Option<Arc<super::PersistedQueries>>,
+    /// Cached automatic MCP BM25 index + `@mcp` SQL function tools, rebuilt on reload.
+    mcp_index: std::sync::RwLock<Option<Arc<super::mcp::McpIndex>>>,
     /// Live queries (`subscriptions.enabled`); `None` when off. Its re-runs start with
     /// [`Hub::start`](super::subscriptions::Hub::start).
     pub subscriptions: Option<Arc<super::subscriptions::Hub>>,
@@ -456,6 +461,7 @@ impl ServerState {
             next_replica: std::sync::atomic::AtomicUsize::new(0),
             replica_wait_timeout: None,
             auth: None,
+            pre_request_sql: None,
             graphiql: false,
             scalar: false,
             graphql_enabled: true,
@@ -471,6 +477,7 @@ impl ServerState {
             introspection: false,
             rate_limiter: None,
             persisted: None,
+            mcp_index: std::sync::RwLock::new(None),
             subscriptions: None,
             reload_requests: std::sync::OnceLock::new(),
             reloads: std::sync::atomic::AtomicU64::new(0),
@@ -511,6 +518,56 @@ impl ServerState {
     ) -> Self {
         self.persisted = persisted;
         self
+    }
+
+    /// Returns the cached automatic MCP index, building it lazily if not yet initialized.
+    pub fn mcp_index(&self) -> Arc<super::mcp::McpIndex> {
+        if let Some(cached) = self.mcp_index.read().unwrap().as_ref() {
+            return cached.clone();
+        }
+        self.rebuild_mcp_index()
+    }
+
+    /// Rebuilds the in-memory BM25 schema index and `@mcp` SQL function tools from the live
+    /// schema/catalog and pre-warms `@mcp` function queries into `self.cache`.
+    pub fn rebuild_mcp_index(&self) -> Arc<super::mcp::McpIndex> {
+        let schema = self.current_schema();
+        let catalog = self.current_catalog();
+        let settings = self.settings();
+        let mcp_config = settings
+            .config
+            .as_ref()
+            .map(|c| c.mcp.clone())
+            .unwrap_or_default();
+        let idx = Arc::new(super::mcp::McpIndex::build(&schema, &catalog, &mcp_config));
+        if !idx.function_tools.is_empty() {
+            let map: serde_json::Map<String, serde_json::Value> = idx
+                .function_tools
+                .iter()
+                .map(|t| (t.name.clone(), serde_json::Value::String(t.query.clone())))
+                .collect();
+            if let Ok(json_str) = serde_json::to_string(&map) {
+                let pq_cfg = crate::config::models::PersistedQueriesConfig {
+                    enabled: true,
+                    automatic: false,
+                    manifest: None,
+                    allow_list: false,
+                };
+                if let Ok(pq) = super::PersistedQueries::with_manifest(&pq_cfg, Some(&json_str)) {
+                    let limits = settings.limits.plan_limits();
+                    pq.warm(
+                        &schema,
+                        &catalog,
+                        &self.default_schema,
+                        &limits,
+                        self.sql_comments,
+                        &self.cache,
+                    );
+                }
+            }
+        }
+        *self.mcp_index.write().unwrap() = Some(idx.clone());
+        idx
     }
 
     /// Sets custom error configurations.
@@ -696,6 +753,14 @@ impl ServerState {
         self
     }
 
+    /// Sets a transactional `pre_request` SQL function (`func` or `schema.func`).
+    pub fn with_pre_request(mut self, func: Option<&str>) -> Self {
+        self.pre_request_sql = func.and_then(|name| {
+            crate::config::models::DatabaseConfig::parse_pre_request_sql(name).ok()
+        });
+        self
+    }
+
     /// Serves the GraphQL API at `/graphql`, `/export` and `/import/...`, or not (the default is on).
     pub fn with_graphql_enabled(mut self, on: bool) -> Self {
         self.graphql_enabled = on;
@@ -741,6 +806,9 @@ impl ServerState {
         self.graphiql = config.graphql.ui;
         self.scalar = config.openapi.ui;
         self.sql_comments = config.database.sql_comments;
+        self.pre_request_sql = config.database.pre_request.as_deref().and_then(|name| {
+            crate::config::models::DatabaseConfig::parse_pre_request_sql(name).ok()
+        });
         self.replica_wait_timeout = config.database.replica_wait_timeout;
         self.rate_limiter = super::RateLimiter::new(&config.limits.rate_limit);
         self.subscriptions = config
@@ -748,6 +816,7 @@ impl ServerState {
             .enabled
             .then(|| super::subscriptions::Hub::new(config.subscriptions.clone()));
         *self.openapi_document.lock().unwrap() = None;
+        *self.mcp_index.get_mut().unwrap() = None;
         let settings = self.settings_mut();
         settings.limits = config.limits.clone();
         settings.errors = config.errors.clone();
@@ -762,15 +831,28 @@ impl ServerState {
         self
     }
 
-    /// The role and settings a request runs with: `None` when authentication is off.
+    /// The role and settings a request runs with: `None` when authentication is off and no
+    /// `database.pre_request` hook is configured.
     pub async fn authenticate(
         &self,
         headers: &HeaderMap,
     ) -> Result<Option<super::AuthSessionContext>, super::AuthError> {
-        match &self.auth {
-            Some(auth) => auth.authenticate(headers).await.map(Some),
-            None => Ok(None),
+        let mut ctx = match &self.auth {
+            Some(auth) => Some(auth.authenticate(headers).await?),
+            None => None,
+        };
+        if let Some(sql) = &self.pre_request_sql {
+            match &mut ctx {
+                Some(c) => c.pre_request = Some(sql.clone()),
+                None => {
+                    ctx = Some(super::AuthSessionContext {
+                        pre_request: Some(sql.clone()),
+                        ..Default::default()
+                    });
+                }
+            }
         }
+        Ok(ctx)
     }
 
     pub fn current_schema(&self) -> Arc<Valid<Schema>> {
@@ -834,12 +916,31 @@ impl ServerState {
         fixed
     }
 
-    pub fn reload(&self, schema: Valid<Schema>, catalog: DatabaseCatalog) {
-        if let Some(persisted) = &self.persisted {
-            for problem in persisted.check(&schema) {
-                tracing::warn!("persisted query manifest: {problem}");
-            }
+    /// Pre-warms `self.cache` with all valid operations from the configured persisted query
+    /// manifest and returns the warm report.
+    pub fn warm_persisted(&self) -> Option<super::persisted::WarmReport> {
+        let persisted = self.persisted.as_ref()?;
+        let schema = self.current_schema();
+        let catalog = self.current_catalog();
+        let limits = self.settings().limits.plan_limits();
+        let report = persisted.warm(
+            &schema,
+            &catalog,
+            &self.default_schema,
+            &limits,
+            self.sql_comments,
+            &self.cache,
+        );
+        for problem in &report.problems {
+            tracing::warn!("persisted query manifest: {problem}");
         }
+        for warning in &report.limit_warnings {
+            tracing::warn!("persisted query manifest limit warning: {warning}");
+        }
+        Some(report)
+    }
+
+    pub fn reload(&self, schema: Valid<Schema>, catalog: DatabaseCatalog) {
         *self.schema.write().unwrap() = Arc::new(schema);
         *self.catalog.write().unwrap() = Arc::new(catalog);
         self.reloads
@@ -849,6 +950,17 @@ impl ServerState {
         // schema will not be reused
         self.pool.manager().statement_caches.clear();
         self.cache.clear();
+        self.warm_persisted();
+        let mcp_enabled = self
+            .settings()
+            .config
+            .as_ref()
+            .is_some_and(|c| c.mcp.enabled);
+        if mcp_enabled {
+            self.rebuild_mcp_index();
+        } else {
+            *self.mcp_index.write().unwrap() = None;
+        }
         if let Some(hub) = &self.subscriptions {
             hub.schema_changed();
         }
@@ -863,6 +975,7 @@ const FIXED_SETTINGS: &[&str] = &[
     "/database/statement_cache",
     "/database/sql_comments",
     "/database/replica_wait_timeout",
+    "/database/pre_request",
     "/auth",
     "/debug/sql",
     "/debug/explain",
@@ -884,6 +997,7 @@ const FIXED_SETTINGS: &[&str] = &[
     "/limits/statement_timeout",
     "/subscriptions",
     "/events",
+    "/mcp",
     "/telemetry",
     "/reload",
     "/watch",
@@ -1379,6 +1493,27 @@ pub(crate) async fn execute_json(
     req: GraphQLRequest,
     peer: Option<std::net::IpAddr>,
 ) -> (StatusCode, serde_json::Value) {
+    execute_internal(state, auth_ctx, req, peer, false).await
+}
+
+/// Answers an internal `/mcp` tool execution without subjecting it to `/graphql`'s separate
+/// persisted-query allow-list (`mcp` already validated and selected the operation from its own source).
+pub(crate) async fn execute_mcp_json(
+    state: Arc<ServerState>,
+    auth_ctx: Option<super::AuthSessionContext>,
+    req: GraphQLRequest,
+    peer: Option<std::net::IpAddr>,
+) -> (StatusCode, serde_json::Value) {
+    execute_internal(state, auth_ctx, req, peer, true).await
+}
+
+async fn execute_internal(
+    state: Arc<ServerState>,
+    auth_ctx: Option<super::AuthSessionContext>,
+    req: GraphQLRequest,
+    peer: Option<std::net::IpAddr>,
+    bypass_persisted: bool,
+) -> (StatusCode, serde_json::Value) {
     let mut metric = OperationMetric {
         kind: "",
         name: String::new(),
@@ -1391,6 +1526,7 @@ pub(crate) async fn execute_json(
         &mut metric,
         auth_ctx,
         peer,
+        bypass_persisted,
     )
     .await;
     let status = response.status();
@@ -1464,9 +1600,20 @@ async fn run_graphql(
         Ok(ctx) => ctx,
         Err(err) => return err.into_response(),
     };
-    run_authenticated(state, request_headers, req, get, metric, auth_ctx, peer).await
+    run_authenticated(
+        state,
+        request_headers,
+        req,
+        get,
+        metric,
+        auth_ctx,
+        peer,
+        false,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_authenticated(
     state: Arc<ServerState>,
     request_headers: HeaderMap,
@@ -1475,25 +1622,30 @@ async fn run_authenticated(
     metric: &mut OperationMetric,
     auth_ctx: Option<super::AuthSessionContext>,
     peer: Option<std::net::IpAddr>,
+    bypass_persisted: bool,
 ) -> Response {
     // The text of the operation: sent, or persisted and named by hash or id
-    let query = match super::persisted::resolve(
-        state.persisted.as_deref(),
-        req.query.as_deref(),
-        req.extensions.as_ref(),
-        req.document_id.as_deref(),
-    ) {
-        Ok(query) => query,
-        Err(rejection) => {
-            return errors_response(
-                rejection.status,
-                vec![GraphQLError {
-                    message: rejection.message,
-                    path: None,
-                    extensions: Some(serde_json::json!({ "code": rejection.code })),
-                }],
-                None,
-            )
+    let query = if bypass_persisted {
+        Arc::<str>::from(req.query.as_deref().unwrap_or_default())
+    } else {
+        match super::persisted::resolve(
+            state.persisted.as_deref(),
+            req.query.as_deref(),
+            req.extensions.as_ref(),
+            req.document_id.as_deref(),
+        ) {
+            Ok(query) => query,
+            Err(rejection) => {
+                return errors_response(
+                    rejection.status,
+                    vec![GraphQLError {
+                        message: rejection.message,
+                        path: None,
+                        extensions: Some(serde_json::json!({ "code": rejection.code })),
+                    }],
+                    None,
+                )
+            }
         }
     };
     let schema = state.current_schema();

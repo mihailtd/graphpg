@@ -15,9 +15,23 @@ export const seo = {
       "What changed in each graphpg release: new GraphQL and REST features, PostgreSQL version support, fixes and upgrade notes.",
   },
   "docs/ai-agents.md": {
-    title: "PostgreSQL for AI agents: MCP, hybrid search, RLS",
+    title: "PostgreSQL MCP server & AI agents: hybrid search, RLS",
     description:
-      "Give AI agents typed access to PostgreSQL: vector, BM25 and hybrid search, MCP tools through Apollo MCP Server, Row-Level Security and query cost limits.",
+      "Built-in Streamable HTTP /mcp server for PostgreSQL, vector/BM25/hybrid search, persisted query allow-lists, Row-Level Security and OpenTelemetry guardrails.",
+    faq: [
+      {
+        q: "Can AI agents run arbitrary SQL or access unauthorized tables through /mcp?",
+        a: "No. /mcp never accepts raw SQL — execute_query validates GraphQL queries against the RBAC-pruned schema, enforces query depth, cost, and page-size limits, and executes under the caller's OAuth 2.0 role and PostgreSQL Row-Level Security policies.",
+      },
+      {
+        q: "How does /mcp stay up to date when the database schema changes?",
+        a: "search_schema uses an in-memory BM25 index over the live GraphQL schema, and PostgreSQL functions annotated with @mcp in SQL comments become typed MCP tools automatically. Both rebuild on startup and schema reloads with no manual manifest or embedding pipeline required.",
+      },
+      {
+        q: "Why use Row-Level Security instead of passing user IDs from the LLM?",
+        a: "With OAuth 2.0 Bearer tokens and PostgreSQL RLS, tenant and user identity comes from the verified cryptographic token and session settings rather than LLM tool arguments, preventing cross-tenant leaks from prompt injection.",
+      },
+    ],
   },
   "docs/authentication.md": {
     title: "Authentication and Row-Level Security (JWT, OAuth)",
@@ -25,9 +39,27 @@ export const seo = {
       "graphpg validates OAuth 2.0 / JWT access tokens and passes their claims to PostgreSQL, where Row-Level Security policies decide which rows each request sees.",
   },
   "docs/comparison.md": {
-    title: "graphpg vs PostGraphile, Hasura and PostgREST",
+    title: "graphpg vs PostGraphile v5 (Grafast v1.2), Hasura & PostgREST",
     description:
-      "GraphQL vs PostgreSQL explained, and graphpg compared with PostGraphile, Hasura and PostgREST: features, authorization, runtime and throughput benchmarks.",
+      "Compare graphpg against PostGraphile v5 (Grafast v1.2), Hasura (v2/v3 DDN), PostgREST and graphile-worker across GraphQL, REST, MCP, background jobs and SQL.",
+    faq: [
+      {
+        q: "How does graphpg compare to PostGraphile v5 and Grafast v1.2?",
+        a: "Both read PostgreSQL catalogs to serve GraphQL with RLS. PostGraphile v5 runs on Node.js with JS/TS plugins and custom Grafast step plans; graphpg is a static Rust binary serving GraphQL, typed OpenAPI 3.1 REST, built-in /mcp tools, hybrid search, PG 19 auto-adaptation and graphpg-worker.",
+      },
+      {
+        q: "Does graphpg replace Hasura or Hasura DDN v3?",
+        a: "For PostgreSQL-first teams wanting code-first SQL migrations, generated SDL + OpenAPI contracts, native /mcp tools and RLS without metadata files, graphpg replaces Hasura cleanly. Hasura DDN fits better for click-to-configure web consoles, multi-source connectors or PromptQL.",
+      },
+      {
+        q: "Should I choose graphpg or PostgREST for a PostgreSQL REST API?",
+        a: "Choose PostgREST for custom media types or token-selected database roles. Choose graphpg when you want GraphQL and REST together, nested writes in one transaction, keyset pagination, OpenAPI 3.1 CI pinning, hybrid search and built-in /mcp.",
+      },
+      {
+        q: "Does graphpg work with PostgreSQL 18 and PostgreSQL 19?",
+        a: "Yes. One compiled graphpg binary detects server_version_num at startup and turns PostgreSQL 19 features on automatically while staying compatible with PostgreSQL 18.",
+      },
+    ],
   },
   "docs/configuration.md": {
     title: "Configuration: graphpg.yaml reference",
@@ -123,5 +155,24 @@ export const seo = {
     title: "PostgreSQL views in GraphQL and REST",
     description:
       "Expose PostgreSQL views and materialized views as GraphQL types and REST resources: keys, relations, writes through views, and security.",
+  },
+  "docs/worker.md": {
+    title: "Background worker: durable PostgreSQL job queues",
+    description:
+      "graphpg-worker: PostgreSQL-backed queues on apalis with SQL and HTTP webhook targets, job keys, bulk enqueue, dynamic pausing and apalis-board SSO.",
+    faq: [
+      {
+        q: "Do I need Redis or RabbitMQ to run graphpg-worker?",
+        a: "No. graphpg-worker stores queues, locks, retries, dead letters, paused flags and cron state in PostgreSQL alone via apalis-postgres.",
+      },
+      {
+        q: "When should I use events: triggers vs graphpg-worker?",
+        a: "Use events: for lightweight row-change webhooks dispatched inline by graphpg. Use graphpg-worker for process isolation, per-queue concurrency and rate limits, SQL function targets, job_key_mode debouncing, dynamic target/queue/flag pause and apalis-board.",
+      },
+      {
+        q: "Is apalis-board safe to expose in production?",
+        a: "In --mode prod, board.enabled defaults to false and refuses to start unless board.auth configures bearer_token, trusted_header or asymmetric OIDC JWT validation.",
+      },
+    ],
   },
 };

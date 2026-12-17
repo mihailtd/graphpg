@@ -16,7 +16,7 @@ After five executions of a statement, PostgreSQL may switch to a *generic plan*,
 
 **Memory.** Each cached statement holds its plan in the connection's PostgreSQL backend: `database.statement_cache` (512 per connection by default; `0` for none) bounds them. A few hundred distinct operations, a typical application, fit. With very many distinct operations on a wide schema (a crawl of every field of 177 FHIR tables: 150,000 statements), the backends of a 20-connection pool held about 3.8 GB at 512, 2.7 GB at 64: lower it there, or lower `pool_size`. Each backend also caches the catalog of the tables it touched, around 100 MB per backend on that schema, whatever the cache size.
 
-**Many relations in one row.** Relations of a row are `LEFT JOIN LATERAL`s up to eight (PostgreSQL's `join_collapse_limit`), scalar subqueries past that: as joins, PostgreSQL's planner searched their join orders, and a row of a hundred relations took gigabytes and hundreds of milliseconds to plan. Both forms read a relation through its foreign key's index, once per parent row.
+**Many relations in one row.** Relations of a row are compiled as `LEFT JOIN` / `LEFT JOIN LATERAL` up to `MAX_SCOPE_JOINS = 7` (staying under PostgreSQL's `join_collapse_limit = 8` including the base table) and correlated scalar subqueries past that: as flat joins, a wide row (such as a clinical entity with dozens of foreign keys) caused PostgreSQL's planner to explore factorial join orders. Both forms read related rows through foreign-key indexes once per parent row.
 
 ### Connections and pagination
 
@@ -79,7 +79,7 @@ A `PERIOD` foreign key is served by a GiST index on the referencing columns and 
 
 ## Operations
 
-- **Request cache**: a document is parsed and validated once; an operation run again with the same variables reuses its compiled SQL. Both are bounded and emptied on schema reloads. (Compiled statements depend on variable values — enum values, which fields an input sets, list lengths — so they are not shared across values.)
+- **Request cache**: a document is parsed and validated once; an operation run again with the same variables reuses its compiled SQL. Both are bounded, emptied on schema reloads, and pre-warmed at startup/reload from `graphql.persisted_queries.manifest` so persisted operations serve without cold-start planning latency. (Compiled statements depend on variable values — enum values, which fields an input sets, list lengths — so they are not shared across values.)
 - **Estimated counts**: `totalCount(estimate: true)` reads table statistics (`reltuples`, summed over partitions) without conditions and the planner's `EXPLAIN` estimate with them; nested connections count exactly.
 - **Streaming exports**: `POST /export` with a query whose single root field is a connection streams its nodes as NDJSON (`"format": "ndjson"`, the default), a JSON array (`"format": "json"`), or CSV (`"format": "csv"`). On PostgreSQL 19+, homogeneous exports stream directly from PostgreSQL via `COPY (SELECT ...) TO STDOUT (FORMAT json[, FORCE_ARRAY])`; on PostgreSQL 18 (or parameterized fallback cases), NDJSON and JSON read pre-serialized JSON text from a 1,000-row portal without intermediate Rust value allocations.
 - **COPY imports**: `POST /import/<Type>` with `Create<Type>Input` rows, one JSON object per line: checked like mutation input, streamed into a binary `COPY` of a staging table and inserted in one statement, in one transaction. Constraint violations are reported as in mutations.

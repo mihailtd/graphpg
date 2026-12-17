@@ -23,7 +23,7 @@ graphpg stays a generic engine: what it serves comes from the database. Behavior
 | Validation and business rules | Constraints, triggers and RLS policies; their violations become typed error codes | [Errors](graphql-api.md#errors), [Authentication](authentication.md) |
 | Side effects: emails, payments, calls to other services | Event triggers: signed webhooks on row changes, captured in the change's transaction, and on schedules | [Event triggers](events.md) |
 | Data that updates on screens as it changes | Subscriptions: any query field, its result sent again when it changes, under the same policies | [Subscriptions](subscriptions.md) |
-| Background jobs | A function of your own that records the job and enqueues it, for example with pgmq, in one transaction | [Message queues](extensions.md#message-queues-pgmq) |
+| Background jobs | Run the companion [`graphpg-worker`](worker.md) binary (`graphpg_worker.enqueue()` in SQL, HTTP webhooks and SQL function targets, `apalis-board`), or use `pgmq` directly | [Background worker](worker.md), [Message queues](extensions.md#message-queues-pgmq) |
 | Data from another database or from files | Foreign data wrappers, joined to your tables in the same statement | [Other databases and files](foreign-data.md) |
 | Renaming, hiding, describing | `graphpg.yaml` | [Configuration](configuration.md) |
 | Logic that cannot live in SQL: a third-party API, heavy computation | A service of your own beside graphpg, composed at the gateway with Apollo Federation (graphpg serves a subgraph) | [Federation](federation-and-rbac.md) |

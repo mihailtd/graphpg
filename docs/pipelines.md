@@ -5,8 +5,8 @@ How code gets checked, built and released. The workflows live in [`.github/workf
 | Trigger | Workflow | What happens | Publishes? |
 |---|---|---|---|
 | Pull request (any branch) | CI | static checks, tests, example, container build | no |
-| Push to `main` | Publish (runs CI first) | everything above, then build, scan, tag, sign | image `:edge`, `:sha-…` |
-| Tag `vX.Y.Z` | Publish | tag verification, then `main`'s images for the commit promoted (or, without them, as for `main`), plus a GitHub Release | image `:X.Y.Z`, `:X.Y`, `:X`, `:latest` |
+| Push to `main` | Publish (runs CI first) | everything above, then build, scan, tag, sign | images `graphpg` + `graphpg-worker`: `:edge`, `:sha-…` |
+| Tag `vX.Y.Z` | Publish | tag verification, then `main`'s images for the commit promoted (or, without them, as for `main`), plus a GitHub Release | images `:X.Y.Z`, `:X.Y`, `:X`, `:latest` |
 | Push to `main` touching the docs | Pages | build the documentation website, deploy it | the site on GitHub Pages |
 | Weekly | Dependabot | opens PRs for Cargo, npm, GitHub Actions and Docker updates | no |
 
@@ -31,7 +31,7 @@ flowchart LR
 - **test** runs the Rust integration tests against a real PostgreSQL service container.
 - **e2e** runs `moon run e2e:typecheck e2e:test`. moon installs the pinned toolchains (`.moon/toolchains.yml`), builds the `graphpg` binary, then the vitest suite uses Drizzle to migrate and seed the database, starts the binary and sends GraphQL requests to it.
 - **example** starts graphpg against `examples/blog` and checks the documented query returns data.
-- **image** (pull requests only) builds the production Dockerfile without pushing, runs the container against PostgreSQL and checks it serves and shuts down cleanly. It catches a broken Dockerfile before it reaches `main`.
+- **image** (pull requests only) builds the production Dockerfiles (`Dockerfile` and `docker/worker.Dockerfile`) without pushing, runs the containers against PostgreSQL and checks they serve and shut down cleanly. It catches a broken Dockerfile before it reaches `main`.
 
 ## Publish (`publish.yml`)
 
