@@ -4,6 +4,7 @@ use crate::config::InstallMode;
 use apalis_postgres::PostgresStorage;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -552,6 +553,32 @@ $$;
     )
 }
 
+/// Runs the `apalis-postgres` migrations with `apalis` first on the search path.
+///
+/// Some of them create objects without naming a schema (`generate_ulid()`, the `pgcrypto` and
+/// `hstore` extensions). On the default path those go to `public`, where a role that does not own
+/// the database may not create anything (PostgreSQL 15+). They run on a connection of their own, so
+/// that the path never reaches the statements of `sql` targets on the worker's pool.
+async fn setup_apalis(pool: &PgPool) -> Result<(), DbError> {
+    let setup_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "SELECT set_config('search_path', concat_ws(', ', 'apalis', nullif(current_setting('search_path'), '')), false)",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let res = PostgresStorage::setup(&setup_pool).await;
+    setup_pool.close().await;
+    Ok(res?)
+}
+
 /// Installs or verifies the `apalis` tables and `graphpg_worker` SQL façade.
 pub async fn setup_database(
     pool: &PgPool,
@@ -568,7 +595,7 @@ pub async fn setup_database(
                 .execute(&mut *conn)
                 .await?;
             let setup_res = async {
-                PostgresStorage::setup(pool).await?;
+                setup_apalis(pool).await?;
                 let ddl = render_facade_sql(schema);
                 sqlx::raw_sql(AssertSqlSafe(ddl))
                     .execute(&mut *conn)

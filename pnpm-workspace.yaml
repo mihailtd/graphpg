@@ -16,7 +16,10 @@ allowBuilds:
 # it works with the current one. Drop once drizzle-kit ships with a patched esbuild.
 overrides:
   esbuild: ^0.28.2
-  # vitepress pins vite and markdown-it below their security fixes (vite < 8.3.3, markdown-it < 15.0.3).
+  # vitepress pins vite and markdown-it below their security fixes (vite < 8.3.7, markdown-it < 15.0.3).
   # Drop once vitepress ships with the patched versions.
-  vite: ^8.3.3
+  vite: ^8.3.7
   markdown-it: ^15.0.3
+  # monaco-editor pins dompurify at 3.4.15, which carries security advisories (< 3.5.0).
+  # Drop once the monaco-editor GraphiQL uses ships with a patched one.
+  dompurify: ^3.5.2

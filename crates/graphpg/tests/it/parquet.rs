@@ -34,7 +34,7 @@ entities:
 
 async fn app() -> Option<axum::Router> {
     let Ok(url) = std::env::var("DUCKDB_DATABASE_URL") else {
-        eprintln!("SKIPPED: set DUCKDB_DATABASE_URL to a PostgreSQL with pg_duckdb (docker.io/pgduckdb/pgduckdb:18-v1.2.2)");
+        eprintln!("SKIPPED: set DUCKDB_DATABASE_URL to a PostgreSQL with pg_duckdb (docker.io/pgduckdb/pgduckdb:18-v1.2.3)");
         return None;
     };
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();

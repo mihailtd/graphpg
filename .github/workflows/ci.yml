@@ -92,7 +92,7 @@ jobs:
       # pg_duckdb on its own (tests/it/parquet.rs): its threads crash the server next to the pgrx
       # extensions of the image above
       duckdb:
-        image: docker.io/pgduckdb/pgduckdb:18-v1.2.2
+        image: docker.io/pgduckdb/pgduckdb:18-v1.2.3
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5435:5432"]
@@ -101,7 +101,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
       # ParadeDB (tests/it/paradedb.rs): its own image, pg_search with pgvector
       paradedb:
-        image: docker.io/paradedb/paradedb:0.28.0-pg18
+        image: docker.io/paradedb/paradedb:0.28.4-pg18
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5436:5432"]
@@ -134,7 +134,7 @@ jobs:
         run: moon run graphiql-ui:build
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:
@@ -173,7 +173,7 @@ jobs:
         run: ln -sfn "$CI_TARGET_CACHE" target
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: runner.environment == 'github-hosted'
         with:

@@ -2,7 +2,7 @@
 
 # --- Build: UI assets ------------------------------------------------------------------
 # Base images are pinned by digest; Dependabot proposes updates.
-FROM node:26-alpine@sha256:6f08a523443ddedf52941874c203475b0ad503e859ad70cb26ab8be9a517dbd5 AS ui
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS ui
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 # pnpm at the version package.json pins (Node 26 images no longer ship Corepack)
@@ -15,7 +15,7 @@ RUN pnpm --filter @graphpg/graphiql-ui run build
 
 # --- Build: a fully static musl binary -------------------------------------------------
 # Base images are pinned by digest; Dependabot proposes updates.
-FROM rust:1.100.1-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev build-base cmake perl
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./

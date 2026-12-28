@@ -20,16 +20,20 @@ use tower::ServiceExt;
 
 async fn setup(schema: &str, yaml: &str) -> Option<(axum::Router, DatabaseCatalog)> {
     let Ok(url) = std::env::var("PARADEDB_DATABASE_URL") else {
-        eprintln!("SKIPPED: set PARADEDB_DATABASE_URL to a PostgreSQL with pg_search (docker.io/paradedb/paradedb:0.28.0-pg18)");
+        eprintln!("SKIPPED: set PARADEDB_DATABASE_URL to a PostgreSQL with pg_search (docker.io/paradedb/paradedb:0.28.4-pg18)");
         return None;
     };
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    // Locked and unlocked in statements of their own: a batch is one transaction, and the other test
+    // must not start before the extensions are committed
+    db.batch_execute("SELECT pg_advisory_lock(7461028)")
+        .await
+        .unwrap();
     db.batch_execute(&format!(
-        "SELECT pg_advisory_lock(7461028);
-         CREATE EXTENSION IF NOT EXISTS pg_search;
+        "CREATE EXTENSION IF NOT EXISTS pg_search;
          CREATE EXTENSION IF NOT EXISTS vector;
          DROP SCHEMA IF EXISTS {schema} CASCADE;
          CREATE SCHEMA {schema};
@@ -58,11 +62,13 @@ async fn setup(schema: &str, yaml: &str) -> Option<(axum::Router, DatabaseCatalo
          SET client_min_messages = error;
          CREATE INDEX notes_search ON notes USING bm25 (id, text) WITH (key_field = 'id');
          RESET client_min_messages;
-         RESET search_path;
-         SELECT pg_advisory_unlock(7461028);"
+         RESET search_path;"
     ))
     .await
     .unwrap();
+    db.batch_execute("SELECT pg_advisory_unlock(7461028)")
+        .await
+        .unwrap();
     let config = Config::from_yaml(yaml).unwrap();
     let catalog = CatalogInspector::new(&db)
         .inspect_schema_with_config(schema, &config)
