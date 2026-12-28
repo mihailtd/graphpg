@@ -110,7 +110,7 @@ All queue writes and operational mutations live in PostgreSQL functions under `w
 | **`cancel`** | `cancel(p_queue, p_idempotency_key) -> boolean` — marks a matching `Pending` or `Queued` job `Killed` inside the caller's transaction (for example, cancelling a scheduled appointment reminder when the appointment is cancelled). |
 | **`reschedule`** | `reschedule(p_queue, p_idempotency_key, p_run_at) -> boolean` — updates `run_at` on a `Pending` job (for example, when an appointment moves) and sends `NOTIFY` if `p_run_at <= now()`. |
 | **`replay`** | `replay(p_job_id) -> boolean` — resets one `Killed` or `Failed` job back to `Pending` (`attempts = 0`, `run_at = now()`) and wakes workers. |
-| **`replay_queue`** | `replay_queue(p_queue, p_limit DEFAULT 100) -> integer` — atomically replays up to `p_limit` dead/failed jobs in `p_queue` using `FOR UPDATE SKIP LOCKED`. |
+| **`replay_queue`** | `replay_queue(p_queue, p_limit DEFAULT 100) -> integer` — atomically replays up to `p_limit` dead/failed jobs in `p_queue` using `FOR UPDATE SKIP LOCKED`. Jobs stopped by `cancel` are skipped; `replay` brings one back by ID. |
 | **`pause_target` / `resume_target`** | `pause_target(p_target, p_reason DEFAULT NULL)` / `resume_target(p_target) -> boolean` |
 | **`pause_queue` / `resume_queue`** | `pause_queue(p_queue, p_reason DEFAULT NULL)` / `resume_queue(p_queue) -> boolean` |
 | **`pause_flag` / `resume_flag`** | `pause_flag(p_flag, p_reason DEFAULT NULL)` / `resume_flag(p_flag) -> boolean` |
@@ -181,6 +181,8 @@ Executes a PostgreSQL statement inside a transaction directly from the worker po
 - **Retries and backoff:** Retries use `backoff * 2^(attempt - 1)` capped at `max_backoff` (default `10s` to `1h`) with optional ±20% `jitter`, persisting the delayed `run_at` in PostgreSQL before returning to `apalis`. Once `attempt >= max_attempts`, the job is dead-lettered (`Killed`).
 - **Rolling-deploy safety (`unknown_target: snooze`):** During a rolling upgrade, a newly deployed app pod may enqueue a job for a target that an older worker pod does not yet know. With `worker.unknown_target: snooze` (the default), the older worker leaves the job retriable (`run_at` pushed forward by `unknown_target_snooze`, `max_attempts` incremented so retry budget is preserved) instead of dead-lettering it. Set `abort` to dead-letter unknown targets immediately.
 - **Retention:** When `worker.retention.enabled` is `true` (default), a background loop periodically calls `<schema>.cleanup(...)` to delete `Done` rows older than `completed` (`7d`) and `Killed` / exhausted `Failed` rows older than `dead` (`30d`).
+- **Restarts and several instances:** Each start registers its queue workers under names of its own, so a restarted worker processes jobs right away and any number of instances can share a database. Jobs that a crashed instance was running are queued again once its heartbeat is `heartbeat_interval * missed_heartbeats` old (default `1m`). The retention loop deletes registrations unused for a day.
+- **Failed workers:** A queue or cron worker that fails (for example because the database went away) starts again by itself after `1s`, doubled on each further failure up to `30s`. Until it runs, `/ready` answers `503`. Jobs it was running are queued again like those of a crashed instance, so targets may see a job twice.
 
 ## Cron schedules and backfill
 
@@ -222,13 +224,13 @@ Paused jobs are snoozed by `pause_recheck_interval` (default `30s`) without cons
 Health probes and metrics are served outside `board.auth` so Kubernetes and Prometheus can always reach them (and remain available even when `board.enabled: false` in production):
 
 - `GET /health` — process liveness (`200 {"status":"ok"}`).
-- `GET /ready` — PostgreSQL connectivity check (`SELECT 1`; `200` or `503`).
+- `GET /ready` — `200` when PostgreSQL answers (`SELECT 1`) and every queue and cron worker is running, else `503` with the reason.
 - `GET /metrics` (configurable via `telemetry.metrics.path`) — Prometheus text format:
   - `graphpg_worker_build_info{version}`
   - `graphpg_worker_jobs_total{queue, target, outcome}` (`completed` | `retry` | `dead` | `snoozed`)
   - `graphpg_worker_job_duration_seconds{queue, target}` histogram
   - `graphpg_worker_queue_depth{queue, state}` gauge from `apalis.jobs`
-  - `graphpg_worker_active_workers` gauge from `apalis.workers`
+  - `graphpg_worker_active_workers` gauge from `apalis.workers`: workers with a heartbeat within `heartbeat_interval * missed_heartbeats`
 
 CLI commands:
 

@@ -10,11 +10,12 @@ use graphpg_worker::config::{
     TrustedHeaderAuth, UnknownTargetPolicy, WorkerConfig, WorkerSection,
 };
 use graphpg_worker::db::{
-    cancel_job, cleanup_jobs, enqueue_job, enqueue_job_with_flags, enqueue_job_with_mode,
-    enqueue_many_jobs, record_schedule_slot, reschedule_job, setup_database, JobKeyMode, NewJob,
+    cancel_job, cleanup_jobs, cleanup_workers, enqueue_job, enqueue_job_with_flags,
+    enqueue_job_with_mode, enqueue_many_jobs, record_schedule_slot, replay_job, replay_queue,
+    reschedule_job, setup_database, JobKeyMode, NewJob,
 };
 use graphpg_worker::metrics::WorkerMetrics;
-use graphpg_worker::server::build_router;
+use graphpg_worker::server::{build_router, WorkerHealth};
 use graphpg_worker::signing::verify_webhook;
 use graphpg_worker::worker::{make_storage, run_with_shutdown};
 use http_body_util::BodyExt;
@@ -689,6 +690,7 @@ async fn board_auth_protects_board_while_keeping_probes_open() {
         None,
         true,
         None,
+        Arc::new(WorkerHealth::default()),
     );
 
     // Probes stay open
@@ -1489,6 +1491,7 @@ async fn oidc_jwks_board_auth_with_zitadel_role_claim() {
         None,
         true,
         None,
+        Arc::new(WorkerHealth::default()),
     );
 
     let sign_jwt = |claims: Value| -> String {
@@ -2037,4 +2040,321 @@ async fn unknown_target_snooze_and_abort() {
 
     let _ = shutdown_tx2.send(());
     handle2.await.unwrap().unwrap();
+}
+
+/// A worker on `queue` alone, whose target `noop` runs `SELECT 1`.
+fn noop_config(queue: &str) -> WorkerConfig {
+    let mut config = WorkerConfig::default();
+    config.board.listen = free_addr();
+    config.worker.poll_interval = HumanDuration(Duration::from_millis(100));
+    config
+        .worker
+        .queues
+        .insert(queue.to_string(), QueueConfig::default());
+    config.worker.targets.insert(
+        "noop".to_string(),
+        TargetConfig::Sql {
+            queue: queue.to_string(),
+            role: None,
+            statement: "SELECT 1".to_string(),
+            statement_timeout: None,
+            pass_payload: false,
+        },
+    );
+    config
+}
+
+struct RunningWorker {
+    base_url: String,
+    stop: oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<Result<(), graphpg_worker::worker::RuntimeError>>,
+}
+
+impl RunningWorker {
+    fn start(pool: &PgPool, config: WorkerConfig) -> Self {
+        let base_url = format!("http://{}", config.board.listen);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(run_with_shutdown(
+            pool.clone(),
+            config,
+            Mode::Dev,
+            None,
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        Self {
+            base_url,
+            stop,
+            handle,
+        }
+    }
+
+    /// The status and body of `/ready` (`None` while the server does not answer).
+    async fn ready(&self) -> Option<(StatusCode, String)> {
+        let resp = reqwest::get(format!("{}/ready", self.base_url))
+            .await
+            .ok()?;
+        Some((resp.status(), resp.text().await.ok()?))
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.handle
+            .await
+            .expect("join")
+            .expect("worker stops cleanly");
+    }
+}
+
+/// Waits until `queue` has `count` registered workers.
+async fn wait_for_registrations(pool: &PgPool, queue: &str, count: i64) {
+    let mut seen = 0;
+    for _ in 0..100 {
+        seen = sqlx::query_scalar("SELECT count(*) FROM apalis.workers WHERE worker_type = $1")
+            .bind(queue)
+            .fetch_one(pool)
+            .await
+            .expect("count workers");
+        if seen == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{seen} workers registered on {queue}, expected {count}");
+}
+
+async fn run_noop_job(pool: &PgPool, queue: &str) {
+    let id = enqueue_job(
+        pool,
+        "graphpg_worker",
+        queue,
+        "noop",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .expect("enqueue");
+    let mut status = String::new();
+    for _ in 0..100 {
+        status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&id)
+            .fetch_one(pool)
+            .await
+            .expect("job status");
+        if status == "Done" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the job is {status}, expected Done");
+}
+
+#[tokio::test]
+async fn restarted_and_concurrent_workers_process_jobs() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_restart_{}", Uuid::now_v7().simple());
+
+    let first = RunningWorker::start(&pool, noop_config(&queue));
+    wait_for_registrations(&pool, &queue, 1).await;
+    run_noop_job(&pool, &queue).await;
+    first.stop().await;
+
+    // Right after the stop: the first worker's heartbeat is still recent
+    let second = RunningWorker::start(&pool, noop_config(&queue));
+    wait_for_registrations(&pool, &queue, 2).await;
+    run_noop_job(&pool, &queue).await;
+
+    // Another one next to it
+    let third = RunningWorker::start(&pool, noop_config(&queue));
+    wait_for_registrations(&pool, &queue, 3).await;
+    for worker in [&second, &third] {
+        let (status, body) = worker.ready().await.expect("/ready answers");
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    second.stop().await;
+    run_noop_job(&pool, &queue).await;
+    third.stop().await;
+}
+
+/// Polls `/ready` until it answers `expected`, and returns the body.
+async fn wait_for_ready_status(worker: &RunningWorker, expected: StatusCode) -> String {
+    let mut last = None;
+    for _ in 0..200 {
+        last = worker.ready().await;
+        if let Some((status, body)) = &last {
+            if *status == expected {
+                return body.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("/ready answers {last:?}, expected {expected}");
+}
+
+#[tokio::test]
+async fn failed_queue_worker_starts_again() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_failed_{}", Uuid::now_v7().simple());
+    let mut config = noop_config(&queue);
+    config.worker.heartbeat_interval = HumanDuration(Duration::from_secs(1));
+    let worker = RunningWorker::start(&pool, config);
+    wait_for_registrations(&pool, &queue, 1).await;
+    wait_for_ready_status(&worker, StatusCode::OK).await;
+
+    // Its registration is lost: the next heartbeat fails and ends the worker
+    sqlx::query("DELETE FROM apalis.workers WHERE worker_type = $1")
+        .bind(&queue)
+        .execute(&pool)
+        .await
+        .expect("delete the registration");
+    let body = wait_for_ready_status(&worker, StatusCode::SERVICE_UNAVAILABLE).await;
+    assert!(body.contains(&queue), "{body}");
+
+    wait_for_ready_status(&worker, StatusCode::OK).await;
+    run_noop_job(&pool, &queue).await;
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_restart() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_refused_{}", Uuid::now_v7().simple());
+    // The database refuses every registration on this queue
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE FUNCTION public.{queue}() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER {queue} BEFORE INSERT ON apalis.workers FOR EACH ROW
+             WHEN (NEW.worker_type = '{queue}') EXECUTE FUNCTION public.{queue}();"
+    )))
+    .execute(&pool)
+    .await
+    .expect("create the trigger");
+
+    let worker = RunningWorker::start(&pool, noop_config(&queue));
+    wait_for_ready_status(&worker, StatusCode::SERVICE_UNAVAILABLE).await;
+    // Past the first restart, into the second delay (2s)
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (status, body) = worker.ready().await.expect("/ready answers");
+    let stopped = tokio::time::timeout(Duration::from_secs(1), worker.stop()).await;
+
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "DROP FUNCTION public.{queue}() CASCADE"
+    )))
+    .execute(&pool)
+    .await
+    .expect("drop the trigger");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    stopped.expect("stops during the delay");
+}
+
+#[tokio::test]
+async fn replay_queue_skips_cancelled_jobs() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_replay_{}", Uuid::now_v7().simple());
+    let mut ids = Vec::new();
+    for key in ["cancelled", "dead", "dead-without-result"] {
+        ids.push(
+            enqueue_job(
+                &pool,
+                "graphpg_worker",
+                &queue,
+                "noop",
+                &json!({}),
+                Utc::now(),
+                Some(key),
+                0,
+                1,
+            )
+            .await
+            .expect("enqueue"),
+        );
+    }
+    assert!(cancel_job(&pool, "graphpg_worker", &queue, "cancelled")
+        .await
+        .expect("cancel"));
+    for (id, result) in [(&ids[1], Some(json!({"Err": "boom"}))), (&ids[2], None)] {
+        sqlx::query("UPDATE apalis.jobs SET status = 'Killed', last_result = $2 WHERE id = $1")
+            .bind(id)
+            .bind(result)
+            .execute(&pool)
+            .await
+            .expect("dead-letter");
+    }
+
+    assert_eq!(
+        replay_queue(&pool, "graphpg_worker", &queue, 100)
+            .await
+            .expect("replay_queue"),
+        2
+    );
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM apalis.jobs WHERE id = ANY($1) ORDER BY array_position($1, id)",
+    )
+    .bind(&ids)
+    .fetch_all(&pool)
+    .await
+    .expect("statuses");
+    assert_eq!(statuses, ["Killed", "Pending", "Pending"]);
+
+    // By id, a cancelled job can still be brought back
+    assert!(replay_job(&pool, "graphpg_worker", &ids[0])
+        .await
+        .expect("replay"));
+}
+
+#[tokio::test]
+async fn cleanup_workers_keeps_recent_referenced_and_foreign_registrations() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_workers_{}", Uuid::now_v7().simple());
+    let old = format!("graphpg-worker-{queue}-old-0");
+    let referenced = format!("graphpg-worker-{queue}-referenced-0");
+    let recent = format!("graphpg-worker-{queue}-recent-0");
+    let foreign = format!("another-app-{queue}");
+    for (id, age_hours) in [(&old, 48), (&referenced, 48), (&recent, 1), (&foreign, 48)] {
+        sqlx::query(
+            "INSERT INTO apalis.workers (id, worker_type, storage_name, layers, last_seen)
+             VALUES ($1, $2, 'PgStorage', '', now() - make_interval(hours => $3))",
+        )
+        .bind(id)
+        .bind(&queue)
+        .bind(age_hours)
+        .execute(&pool)
+        .await
+        .expect("insert worker");
+    }
+    let job = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "noop",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .expect("enqueue");
+    sqlx::query("UPDATE apalis.jobs SET status = 'Done', lock_by = $2 WHERE id = $1")
+        .bind(&job)
+        .bind(&referenced)
+        .execute(&pool)
+        .await
+        .expect("lock the job");
+
+    cleanup_workers(&pool).await.expect("cleanup");
+    let mut left: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM apalis.workers WHERE worker_type = $1")
+            .bind(&queue)
+            .fetch_all(&pool)
+            .await
+            .expect("workers");
+    left.sort();
+    let mut expected = vec![referenced, recent, foreign];
+    expected.sort();
+    assert_eq!(left, expected);
 }

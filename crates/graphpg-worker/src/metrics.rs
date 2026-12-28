@@ -84,7 +84,7 @@ impl WorkerMetrics {
         }
     }
 
-    pub async fn render_prometheus(&self, pool: &PgPool) -> String {
+    pub async fn render_prometheus(&self, pool: &PgPool, dead_after: Duration) -> String {
         let mut out = String::new();
         out.push_str("# HELP graphpg_worker_build_info Build metadata.\n");
         out.push_str("# TYPE graphpg_worker_build_info gauge\n");
@@ -161,12 +161,13 @@ impl WorkerMetrics {
         }
 
         if let Ok(active) = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint FROM apalis.workers WHERE last_seen > now() - interval '5 minutes'",
+            "SELECT COUNT(*)::bigint FROM apalis.workers WHERE last_seen > now() - make_interval(secs => $1)",
         )
+        .bind(dead_after.as_secs_f64())
         .fetch_one(pool)
         .await
         {
-            out.push_str("# HELP graphpg_worker_active_workers Active workers seen within the last 5 minutes.\n");
+            out.push_str("# HELP graphpg_worker_active_workers Workers with a recent heartbeat (heartbeat_interval * missed_heartbeats).\n");
             out.push_str("# TYPE graphpg_worker_active_workers gauge\n");
             out.push_str(&format!("graphpg_worker_active_workers {active}\n"));
         }
