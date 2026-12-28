@@ -56,4 +56,10 @@ export const articles = [
       "Why AI coding agents routinely introduce data leaks in application-layer authorization, and how PostgreSQL RLS turns authorization into an auditable data-layer barrier.",
     url: "https://mihai.ltd/blog/row-level-security-ai-coding-agents",
   },
+  {
+    title: "How to Build a Text-to-GraphQL Agent With Schema Search",
+    description:
+      "How BM25 schema search, read-only execution and useful errors let an AI agent answer questions from PostgreSQL through a schema too large for a prompt.",
+    url: "https://mihai.ltd/blog/text-to-graphql-schema-search-rag",
+  },
 ];

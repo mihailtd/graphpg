@@ -140,6 +140,14 @@ overrides:
 
 For a shared server, use `transport.type: streamable_http` with `transport.auth` (an OAuth resource server), and forward each user's token with `forward_headers: [authorization]`, so every call runs as the person the agent acts for. Keep `introspection.execute` off unless the agent may write its own operations; `mutation_mode` decides whether those may write. Option names follow Apollo MCP Server 2.0; see its [configuration reference](https://www.apollographql.com/docs/apollo-mcp-server/config-file).
 
+### Worked example: an assistant inside an application
+
+[Innovi Care](https://innovi.care), a clinical application on graphpg, has one assistant for its doctors and its patients. It searches the schema and runs read-only GraphQL queries with the signed-in person's token, and it fills in the page the person is looking at through WebMCP. Three articles describe it:
+
+- [How to build a text-to-GraphQL agent with schema search](https://mihai.ltd/blog/text-to-graphql-schema-search-rag): finding the right fields in a schema that is too large for a prompt
+- [One AI assistant for two portals with permissions in the database](https://innovi.pro/blog/one-ai-assistant-two-portals-database-permissions): the architecture, and what row-level security does and does not cover
+- [How to build generic WebMCP page tools for AI agents in React](https://mihai.ltd/blog/webmcp-generic-page-tools-react-agent): the browser side, with confirmations the model cannot fake
+
 ### Guardrails
 
 An agent is a client you trust less than your own code. What graphpg already does for any client is what bounds it:
