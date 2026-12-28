@@ -6,7 +6,7 @@ use crate::executor::{
     compute_backoff_delay, ExecutionError, JobEnvelope, JobExecutor, PauseCache,
 };
 use crate::metrics::WorkerMetrics;
-use crate::server::build_router;
+use crate::server::{build_router, WorkerHealth};
 use apalis::prelude::*;
 use apalis_board::axum::sse::TracingBroadcaster;
 use apalis_cron::{CronScheduler, Tick};
@@ -21,6 +21,9 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{Duration, Instant};
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct QueueName {
@@ -30,6 +33,53 @@ struct QueueName {
 #[derive(Clone)]
 struct QueueRetry {
     retry: RetryConfig,
+}
+
+/// Delay before a failed worker starts again, doubled on each failure up to the maximum.
+const RESTART_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Everything needed to build the worker of a queue, again after a failure.
+#[derive(Clone)]
+struct QueueWorker {
+    /// `graphpg-worker-{queue}-{instance}`
+    name: String,
+    queue: String,
+    config: QueueConfig,
+    storage: PostgresStorage<JobEnvelope>,
+    poll_interval: Duration,
+    executor: Arc<JobExecutor>,
+    pool: PgPool,
+}
+
+impl QueueWorker {
+    fn monitor(&self, attempt: usize) -> Monitor {
+        let this = self.clone();
+        let builder = move || {
+            WorkerBuilder::new(format!("{}-{attempt}", this.name))
+                .backend(with_pubsub_and_poll(
+                    this.storage.clone(),
+                    this.poll_interval,
+                ))
+                .data(this.executor.clone())
+                .data(this.pool.clone())
+                .data(QueueName {
+                    name: this.queue.clone(),
+                })
+                .data(QueueRetry {
+                    retry: this.config.effective_retry(),
+                })
+                .concurrency(this.config.concurrency)
+                .timeout(this.config.timeout.0)
+                .enable_tracing()
+                .catch_panic()
+        };
+        match self.config.rate_limit.clone() {
+            Some(rl) => Monitor::new()
+                .register(move |_| builder().rate_limit(rl.max, rl.per.0).build(handle_job)),
+            None => Monitor::new().register(move |_| builder().build(handle_job)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -210,6 +260,65 @@ pub fn missed_slot(
     latest
 }
 
+fn restart_backoff(failures: u32) -> Duration {
+    RESTART_BACKOFF
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(MAX_RESTART_BACKOFF)
+}
+
+/// Runs the worker that `build` makes until shutdown, starting a new one when it fails.
+///
+/// apalis can restart a worker itself, but only at once: while the database is down that is a busy
+/// loop. `build` gets the number of the start, for a name apalis has not seen yet.
+async fn supervise(
+    label: String,
+    health: Arc<WorkerHealth>,
+    grace: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    build: impl Fn(usize) -> Monitor,
+) -> Result<(), MonitorError> {
+    let mut failures: u32 = 0;
+    let mut attempt = 0;
+    loop {
+        let started = Instant::now();
+        let (running, running_label) = (health.clone(), label.clone());
+        let mut signal = shutdown.clone();
+        let result = build(attempt)
+            .on_event(move |_, event| {
+                // Sent once the worker is registered, then on every heartbeat
+                if matches!(event, Event::HeartBeat) && running.mark_running(&running_label) {
+                    tracing::info!(worker = %running_label, "worker is running again");
+                }
+            })
+            .shutdown_timeout(grace)
+            .run_with_signal(async move {
+                let _ = signal.wait_for(|v| *v).await;
+                Ok(())
+            })
+            .await;
+        if *shutdown.borrow() {
+            return result;
+        }
+
+        health.mark_stopped(&label);
+        if started.elapsed() >= MAX_RESTART_BACKOFF {
+            failures = 0;
+        }
+        let delay = restart_backoff(failures);
+        failures = failures.saturating_add(1);
+        attempt += 1;
+        let error = match result {
+            Ok(()) => "ended without an error".to_string(),
+            Err(err) => err.to_string(),
+        };
+        tracing::error!(worker = %label, %error, restart_in = ?delay, "worker stopped");
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.wait_for(|v| *v) => return Ok(()),
+        }
+    }
+}
+
 /// Runs all queue workers, cron schedulers, retention loop, and Axum board server until `shutdown` resolves.
 pub async fn run_with_shutdown<F>(
     pool: PgPool,
@@ -230,57 +339,34 @@ where
     let board_enabled = config.board_enabled(mode);
 
     let mut board_storages = Vec::with_capacity(queues.len());
-    let mut monitor = Monitor::new();
+    // apalis refuses to register a name whose heartbeat is recent, so a name shared with another
+    // instance, or with this one before a restart, would leave the queue without a worker.
+    let instance = Uuid::now_v7().simple().to_string();
+    let health = Arc::new(WorkerHealth::default());
+    let grace = config.worker.shutdown_grace.0;
+    let (tx, rx) = watch::channel(false);
+    let mut workers = JoinSet::new();
 
     for (queue_name, qcfg) in &queues {
         let storage = make_storage(&pool, queue_name, qcfg, &config);
         board_storages.push((queue_name.clone(), storage.clone()));
 
-        let qname = queue_name.clone();
-        let qcfg_cloned = qcfg.clone();
-        let retry = qcfg.effective_retry();
-        let exec_cloned = executor.clone();
-        let pool_cloned = pool.clone();
-        let poll_interval = config.worker.poll_interval.0;
-
-        if let Some(rl) = qcfg_cloned.rate_limit.clone() {
-            monitor = monitor.register(move |idx| {
-                WorkerBuilder::new(format!("graphpg-worker-{qname}-{idx}"))
-                    .backend(with_pubsub_and_poll(storage.clone(), poll_interval))
-                    .data(exec_cloned.clone())
-                    .data(pool_cloned.clone())
-                    .data(QueueName {
-                        name: qname.clone(),
-                    })
-                    .data(QueueRetry {
-                        retry: retry.clone(),
-                    })
-                    .concurrency(qcfg_cloned.concurrency)
-                    .timeout(qcfg_cloned.timeout.0)
-                    .enable_tracing()
-                    .catch_panic()
-                    .rate_limit(rl.max, rl.per.0)
-                    .build(handle_job)
-            });
-        } else {
-            monitor = monitor.register(move |idx| {
-                WorkerBuilder::new(format!("graphpg-worker-{qname}-{idx}"))
-                    .backend(with_pubsub_and_poll(storage.clone(), poll_interval))
-                    .data(exec_cloned.clone())
-                    .data(pool_cloned.clone())
-                    .data(QueueName {
-                        name: qname.clone(),
-                    })
-                    .data(QueueRetry {
-                        retry: retry.clone(),
-                    })
-                    .concurrency(qcfg_cloned.concurrency)
-                    .timeout(qcfg_cloned.timeout.0)
-                    .enable_tracing()
-                    .catch_panic()
-                    .build(handle_job)
-            });
-        }
+        let worker = QueueWorker {
+            name: format!("graphpg-worker-{queue_name}-{instance}"),
+            queue: queue_name.clone(),
+            config: qcfg.clone(),
+            storage,
+            poll_interval: config.worker.poll_interval.0,
+            executor: executor.clone(),
+            pool: pool.clone(),
+        };
+        workers.spawn(supervise(
+            format!("queue {queue_name}"),
+            health.clone(),
+            grace,
+            rx.clone(),
+            move |attempt| worker.monitor(attempt),
+        ));
     }
 
     let now = Utc::now();
@@ -330,15 +416,29 @@ where
             }
         }
 
-        monitor = monitor.register(move |idx| {
-            let backend = CronScheduler::new(schedule.clone()).with_timezone(tz);
-            WorkerBuilder::new(format!("graphpg-cron-{sname}-{idx}"))
-                .backend(backend)
-                .data(ctx.clone())
-                .enable_tracing()
-                .catch_panic()
-                .build(handle_cron_tick)
-        });
+        let cron_health = health.clone();
+        let label = format!("schedule {sched_name}");
+        let cron_label = label.clone();
+        workers.spawn(supervise(
+            label,
+            health.clone(),
+            grace,
+            rx.clone(),
+            move |attempt| {
+                // Cron workers have no registration, and so no heartbeat
+                cron_health.mark_running(&cron_label);
+                let (schedule, ctx, sname) = (schedule.clone(), ctx.clone(), sname.clone());
+                Monitor::new().register(move |_| {
+                    let backend = CronScheduler::new(schedule.clone()).with_timezone(tz);
+                    WorkerBuilder::new(format!("graphpg-cron-{sname}-{attempt}"))
+                        .backend(backend)
+                        .data(ctx.clone())
+                        .enable_tracing()
+                        .catch_panic()
+                        .build(handle_cron_tick)
+                })
+            },
+        ));
     }
 
     let router = build_router(
@@ -349,6 +449,7 @@ where
         broadcaster,
         board_enabled,
         Some(pause_cache),
+        health,
     );
 
     let listener = TcpListener::bind(&config.board.listen)
@@ -360,7 +461,6 @@ where
     let bound_addr = listener.local_addr()?;
     tracing::info!(addr = %bound_addr, board_enabled, "HTTP server listening");
 
-    let (tx, mut rx) = watch::channel(false);
     tokio::spawn(async move {
         shutdown.await;
         let _ = tx.send(true);
@@ -396,6 +496,9 @@ where
                         tracing::warn!(error = %err, "retention cleanup failed");
                     }
                 }
+                if let Err(err) = db::cleanup_workers(&retention_pool).await {
+                    tracing::warn!(error = %err, "cleanup of old worker registrations failed");
+                }
             }
         });
     }
@@ -405,17 +508,21 @@ where
         let _ = server_rx.wait_for(|v| *v).await;
     });
 
-    let shutdown_grace = config.worker.shutdown_grace.0;
-    let monitor_fut = monitor
-        .shutdown_timeout(shutdown_grace)
-        .run_with_signal(async move {
-            let _ = rx.wait_for(|v| *v).await;
-            Ok(())
-        });
+    let workers_fut = async {
+        let mut result = Ok(());
+        while let Some(joined) = workers.join_next().await {
+            let outcome = match joined {
+                Ok(outcome) => outcome.map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            result = result.and(outcome);
+        }
+        result
+    };
 
-    let (server_res, monitor_res) = tokio::join!(server_fut, monitor_fut);
+    let (server_res, workers_res) = tokio::join!(server_fut, workers_fut);
     server_res?;
-    monitor_res.map_err(|e| RuntimeError::Monitor(e.to_string()))?;
+    workers_res.map_err(RuntimeError::Monitor)?;
     Ok(())
 }
 
@@ -423,6 +530,13 @@ where
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn restart_backoff_doubles_up_to_the_maximum() {
+        let secs: Vec<u64> = (0..7).map(|n| restart_backoff(n).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(restart_backoff(u32::MAX), MAX_RESTART_BACKOFF);
+    }
 
     #[test]
     fn missed_slot_respects_catch_up_mode() {

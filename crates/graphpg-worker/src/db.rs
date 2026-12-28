@@ -401,6 +401,8 @@ BEGIN
             FROM apalis.jobs
             WHERE job_type = p_queue
               AND status IN ('Killed', 'Failed')
+              -- What `cancel` stores: cancelled jobs stay cancelled.
+              AND last_result IS DISTINCT FROM jsonb_build_object('Err', 'cancelled')
             ORDER BY run_at ASC, id ASC
             LIMIT greatest(coalesce(p_limit, 100), 0)
             FOR UPDATE SKIP LOCKED
@@ -1047,6 +1049,20 @@ pub async fn cleanup_jobs(
         .bind(dead.as_secs_f64())
         .fetch_one(pool)
         .await
+}
+
+/// Deletes the registrations of `graphpg-worker` instances gone for a day (each start adds its
+/// own), except those a job still refers to (`apalis.jobs.lock_by`).
+pub async fn cleanup_workers(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        "DELETE FROM apalis.workers w
+         WHERE w.id LIKE 'graphpg-worker-%'
+           AND w.last_seen < now() - interval '1 day'
+           AND NOT EXISTS (SELECT FROM apalis.jobs j WHERE j.lock_by = w.id)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 #[cfg(test)]

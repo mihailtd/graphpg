@@ -19,7 +19,41 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The queue and cron workers that are down (waiting to start again), which `/ready` reports.
+#[derive(Debug, Default)]
+pub struct WorkerHealth {
+    stopped: Mutex<BTreeSet<String>>,
+}
+
+impl WorkerHealth {
+    pub fn mark_stopped(&self, worker: &str) {
+        self.stopped
+            .lock()
+            .expect("worker health mutex poisoned")
+            .insert(worker.to_string());
+    }
+
+    /// Returns whether the worker was marked as stopped.
+    pub fn mark_running(&self, worker: &str) -> bool {
+        self.stopped
+            .lock()
+            .expect("worker health mutex poisoned")
+            .remove(worker)
+    }
+
+    pub fn stopped(&self) -> Vec<String> {
+        self.stopped
+            .lock()
+            .expect("worker health mutex poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
 
 #[derive(Clone)]
 struct ServerDeps {
@@ -27,6 +61,9 @@ struct ServerDeps {
     metrics: Arc<WorkerMetrics>,
     schema: String,
     pause_cache: Option<Arc<PauseCache>>,
+    health: Arc<WorkerHealth>,
+    /// How long after its last heartbeat a worker counts as dead.
+    dead_after: Duration,
 }
 
 #[derive(Clone)]
@@ -46,6 +83,7 @@ struct PauseBody {
 }
 
 /// Builds the Axum router serving health probes, Prometheus metrics, and optionally `apalis-board` + ops APIs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_router(
     pool: PgPool,
     config: &WorkerConfig,
@@ -54,12 +92,19 @@ pub fn build_router(
     broadcaster: Option<Arc<Mutex<TracingBroadcaster>>>,
     board_enabled: bool,
     pause_cache: Option<Arc<PauseCache>>,
+    worker_health: Arc<WorkerHealth>,
 ) -> Router {
     let deps = ServerDeps {
         pool,
         metrics,
         schema: config.worker.schema.clone(),
         pause_cache,
+        health: worker_health,
+        dead_after: config
+            .worker
+            .heartbeat_interval
+            .0
+            .saturating_mul(u32::try_from(config.worker.missed_heartbeats).unwrap_or(u32::MAX)),
     };
 
     let mut router = Router::new()
@@ -123,6 +168,16 @@ async fn health() -> impl IntoResponse {
 }
 
 async fn ready(State(deps): State<ServerDeps>) -> impl IntoResponse {
+    let stopped = deps.health.stopped();
+    if !stopped.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "not_ready",
+                "error": format!("workers stopped: {}", stopped.join(", ")),
+            })),
+        );
+    }
     match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&deps.pool)
         .await
@@ -136,7 +191,10 @@ async fn ready(State(deps): State<ServerDeps>) -> impl IntoResponse {
 }
 
 async fn metrics_handler(State(deps): State<ServerDeps>) -> Response {
-    let body = deps.metrics.render_prometheus(&deps.pool).await;
+    let body = deps
+        .metrics
+        .render_prometheus(&deps.pool, deps.dead_after)
+        .await;
     Response::builder()
         .status(StatusCode::OK)
         .header(
