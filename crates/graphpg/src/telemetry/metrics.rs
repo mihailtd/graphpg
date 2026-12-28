@@ -89,7 +89,7 @@ impl HistogramCell {
         self.count.fetch_add(1, Ordering::Relaxed);
         let _ = self
             .sum
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
                 Some((f64::from_bits(bits) + value).to_bits())
             });
     }

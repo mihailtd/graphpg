@@ -33,7 +33,7 @@ impl Receiver {
                     let json = serde_json::from_str(&body).unwrap_or(Value::Null);
                     r.seen.lock().unwrap().push((headers, json, body));
                     if r.fail_first
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                         .is_ok()
                     {
                         StatusCode::INTERNAL_SERVER_ERROR
