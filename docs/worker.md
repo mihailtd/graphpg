@@ -76,6 +76,15 @@ worker:
 
 On startup (`install: auto`, the default), `graphpg-worker` runs `apalis-postgres` migrations (`apalis.jobs`, `apalis.workers`) and installs the idempotent SQL façade in the configured schema (`graphpg_worker`).
 
+The first start needs `CREATE` on the database, for those two schemas. It needs nothing in `public`:
+
+```sql
+CREATE ROLE background_worker LOGIN PASSWORD '...';
+GRANT CREATE ON DATABASE app TO background_worker;
+```
+
+The extensions the queue uses (`pgcrypto` for older migrations, `hstore`) are trusted, so the same grant covers them; when they are not installed yet, they go into the `apalis` schema.
+
 Enqueue a job from any PostgreSQL function, trigger or migration — inside the same transaction as your write:
 
 ```sql

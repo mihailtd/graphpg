@@ -20,7 +20,7 @@ use graphpg_worker::worker::{make_storage, run_with_shutdown};
 use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::net::TcpListener as StdTcpListener;
@@ -138,6 +138,127 @@ async fn sql_facade_dedup_reschedule_and_cancel() {
             .expect("fetch cancelled job");
     assert_eq!(row.get::<String, _>("status"), "Killed");
     assert_eq!(row.get::<String, _>("err"), "cancelled");
+}
+
+/// The first setup on a new database, by a role that may create schemas in it but nothing in
+/// `public` (#307), then a job through that install.
+#[tokio::test]
+async fn first_setup_needs_only_create_on_the_database() {
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(db_url())
+        .await
+        .expect("connect to PostgreSQL (set TEST_DATABASE_URL)");
+    let name = format!("worker_setup_{}", Uuid::now_v7().simple());
+    for sql in [
+        format!("CREATE ROLE {name} LOGIN PASSWORD 'worker'"),
+        format!("CREATE DATABASE {name} TEMPLATE template0"),
+        format!("GRANT CREATE ON DATABASE {name} TO {name}"),
+    ] {
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&admin)
+            .await
+            .expect("create the role and its database");
+    }
+
+    let options: PgConnectOptions = db_url().parse().expect("database URL");
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(options.username(&name).password("worker").database(&name))
+        .await
+        .expect("connect as the worker role");
+    // In a task of its own: a failed assertion must not leave the database and the role behind
+    let outcome = tokio::spawn(first_setup_and_job(pool.clone())).await;
+    pool.close().await;
+
+    for sql in [
+        format!("DROP DATABASE {name} WITH (FORCE)"),
+        format!("DROP ROLE {name}"),
+    ] {
+        sqlx::query(AssertSqlSafe(sql))
+            .execute(&admin)
+            .await
+            .expect("drop the role and its database");
+    }
+    outcome.expect("setup and job");
+}
+
+async fn first_setup_and_job(pool: PgPool) {
+    let can_create: bool = sqlx::query_scalar("SELECT has_schema_privilege('public', 'CREATE')")
+        .fetch_one(&pool)
+        .await
+        .expect("privilege");
+    assert!(!can_create, "the role must not be able to create in public");
+
+    // Twice: the second start finds everything installed
+    for _ in 0..2 {
+        setup_database(&pool, "graphpg_worker", InstallMode::Auto)
+            .await
+            .expect("setup without CREATE on public");
+    }
+
+    // The worker's own connections keep the role's search path
+    let path: String = sqlx::query_scalar("SELECT current_setting('search_path')")
+        .fetch_one(&pool)
+        .await
+        .expect("search_path");
+    assert_eq!(path, "\"$user\", public");
+
+    let mut config = WorkerConfig::default();
+    config.board.listen = free_addr();
+    config
+        .worker
+        .queues
+        .insert("q".to_string(), QueueConfig::default());
+    config.worker.targets.insert(
+        "noop".to_string(),
+        TargetConfig::Sql {
+            queue: "q".to_string(),
+            role: None,
+            statement: "SELECT 1".to_string(),
+            statement_timeout: None,
+            pass_payload: false,
+        },
+    );
+    let id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        "q",
+        "noop",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .expect("enqueue");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = tokio::spawn(run_with_shutdown(
+        pool.clone(),
+        config,
+        Mode::Dev,
+        None,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let mut status = String::new();
+    for _ in 0..100 {
+        status = sqlx::query_scalar("SELECT status FROM apalis.jobs WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("job status");
+        if status == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(());
+    worker.await.expect("join").expect("worker stops cleanly");
+    assert_eq!(status, "Done");
 }
 
 #[tokio::test]
