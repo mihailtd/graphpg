@@ -586,31 +586,33 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn password_guessing_is_slowed_down() {
-        let login = login(json!({ "password": { "username": "ops", "password": "right" } }));
+        let (right, wrong) = (random_token(), random_token());
+        let login = login(json!({ "password": { "username": "ops", "password": right } }));
         let start = tokio::time::Instant::now();
         for _ in 0..20 {
             assert_eq!(
-                login.check_password("ops", "wrong").await,
+                login.check_password("ops", &wrong).await,
                 Err(PasswordError::Wrong)
             );
         }
         assert!(start.elapsed() >= Duration::from_secs(4), "{start:?}");
         assert_eq!(
-            login.check_password("other", "right").await,
+            login.check_password("other", &right).await,
             Err(PasswordError::Wrong)
         );
-        assert_eq!(login.check_password("ops", "right").await, Ok(()));
+        assert_eq!(login.check_password("ops", &right).await, Ok(()));
     }
 
     #[test]
     fn id_token_must_answer_this_sign_in() {
         let claims = |value: Value| value.as_object().unwrap().clone();
-        let good = claims(json!({ "sub": "1", "nonce": "n", "azp": "board" }));
-        assert_eq!(check_claims(&good, "n", "board"), Ok("1".into()));
-        assert!(check_claims(&good, "other", "board").is_err());
-        assert!(check_claims(&good, "n", "other").is_err());
-        assert!(check_claims(&claims(json!({ "sub": "1" })), "n", "board").is_err());
-        assert!(check_claims(&claims(json!({ "nonce": "n" })), "n", "board").is_err());
+        let (nonce, other) = (random_token(), random_token());
+        let good = claims(json!({ "sub": "1", "nonce": nonce, "azp": "board" }));
+        assert_eq!(check_claims(&good, &nonce, "board"), Ok("1".into()));
+        assert!(check_claims(&good, &other, "board").is_err());
+        assert!(check_claims(&good, &nonce, "other").is_err());
+        assert!(check_claims(&claims(json!({ "sub": "1" })), &nonce, "board").is_err());
+        assert!(check_claims(&claims(json!({ "nonce": nonce })), &nonce, "board").is_err());
     }
 
     #[test]
