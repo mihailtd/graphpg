@@ -1,1 +1,0 @@
-- `limits.request_body_bytes` also bounds the `variables` and `extensions` of `GET /graphql` (413). Until now only the length of the URL did.
