@@ -7,7 +7,7 @@
 // As for GraphiQL (packages/graphiql-ui), files are written gzip-compressed only and
 // `manifest.json.gz` last, so its presence means the directory is complete.
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import esbuild from "esbuild";
@@ -35,9 +35,12 @@ const page = (script, style) => `<!doctype html>
 </html>
 `;
 
-function publish({ outputFiles }) {
+function publish({ outputFiles, metafile }) {
   const files = new Map(outputFiles.map((f) => [f.path.slice(outDir.length + 1), Buffer.from(f.contents)]));
-  const script = [...files.keys()].find((n) => /^worker\.[A-Z0-9]+\.js$/.test(n));
+  // The page loads the entry, which loads the chunks it needs
+  const { outputs } = metafile;
+  const entry = Object.keys(outputs).find((path) => outputs[path].entryPoint?.endsWith("src/app.jsx"));
+  const script = entry && basename(entry);
   const style = [...files.keys()].find((n) => /^worker\.[A-Z0-9]+\.css$/.test(n));
   if (!script || !style) {
     throw new Error(`the build has no script or no style: ${[...files.keys()].join(", ")}`);
@@ -59,6 +62,9 @@ function publish({ outputFiles }) {
 const options = {
   entryPoints: { worker: resolve(root, "src/app.jsx") },
   entryNames: "worker.[hash]",
+  chunkNames: "worker.[hash]",
+  splitting: true,
+  metafile: true,
   bundle: true,
   minify: true,
   format: "esm",

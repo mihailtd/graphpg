@@ -32,19 +32,43 @@ export async function request(path, options = {}) {
     if (response.status === 401 && path.startsWith(API)) {
       for (const listener of signedOut) listener();
     }
-    throw new Error(body?.error ?? MESSAGES[response.status] ?? `The worker answered ${response.status}.`);
+    const message = body?.error ?? MESSAGES[response.status] ?? `The worker answered ${response.status}.`;
+    throw Object.assign(new Error(message), { status: response.status, body });
   }
   if (body === null) throw new Error("The answer is not from the worker. Reload the page to sign in again.");
   return body;
 }
 
+/** Requests `path` of the API, with `body` as JSON if there is one. */
+export function api(path, method = "GET", body = undefined, options = {}) {
+  const json = body !== undefined && {
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  };
+  return request(API + path, { method, ...json, ...options });
+}
+
+/** Where `path` of the API is, for a link. */
+export const apiHref = (path) => API + path;
+
 /** Runs an action such as pausing: `post("queues", name, "pause", { reason })`. */
 export function post(kind, name, action, body) {
-  return request(`${API}${kind}/${encodeURIComponent(name)}/${action}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body ?? {}),
-  });
+  return api(`${kind}/${encodeURIComponent(name)}/${action}`, "POST", body ?? {});
+}
+
+/** `path`, loaded once; nothing while it is null. */
+export function useLoaded(path) {
+  const [state, setState] = useState({ path: null, data: null, error: null });
+  useEffect(() => {
+    if (!path) return undefined;
+    const abort = new AbortController();
+    api(path, "GET", undefined, { signal: abort.signal }).then(
+      (data) => setState({ path, data, error: null }),
+      (error) => abort.signal.aborted || setState({ path, data: null, error }),
+    );
+    return () => abort.abort();
+  }, [path]);
+  return state.path === path ? state : { data: null, error: null };
 }
 
 /** `path`, loaded now and every few seconds while the page is visible. Keeps the last answer on errors. */

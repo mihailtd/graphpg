@@ -113,14 +113,7 @@ aside nav {
   gap: 2px;
 }
 
-aside nav h2 {
-  margin: 18px 10px 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-aside nav a,
-.soon {
+aside nav a {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -137,10 +130,6 @@ aside nav a:hover {
 aside nav a[aria-current] {
   color: #fff;
   background: var(--brand-fill);
-}
-
-aside nav .soon {
-  color: var(--muted);
 }
 
 aside footer {
@@ -406,6 +395,10 @@ dialog .alert,
   margin: 0;
 }
 
+dialog label.switch {
+  display: flex;
+}
+
 /* Steps of workflows */
 
 .steps {
@@ -453,6 +446,345 @@ dialog .alert,
 
 .steps .alert {
   margin-bottom: 0;
+}
+
+.steps:not(:first-child),
+.more {
+  margin-top: 12px;
+}
+
+.more > summary {
+  cursor: pointer;
+}
+
+.more > :not(summary) {
+  margin-top: 10px;
+}
+
+.signal {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The graph of a workflow */
+
+.canvas {
+  position: relative;
+  height: 340px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.canvas.tall {
+  height: min(560px, 70vh);
+}
+
+.react-flow {
+  --xy-background-color: var(--bg);
+  --xy-background-pattern-color: var(--line);
+  --xy-edge-stroke: var(--muted);
+  --xy-edge-stroke-selected: var(--brand);
+  --xy-connectionline-stroke: var(--brand);
+  --xy-handle-background-color: var(--muted);
+  --xy-handle-border-color: var(--bg);
+  --xy-controls-button-background-color: var(--panel);
+  --xy-controls-button-background-color-hover: var(--line);
+  --xy-controls-button-color: var(--text);
+  --xy-controls-button-color-hover: var(--text);
+  --xy-controls-button-border-color: var(--line);
+  --xy-attribution-background-color: transparent;
+  border-radius: 8px;
+}
+
+.react-flow__attribution a {
+  color: var(--muted);
+}
+
+.react-flow__edge.selected .react-flow__edge-path {
+  stroke-width: 3;
+}
+
+.node {
+  width: 210px;
+  padding: 7px 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--brand-fill);
+  border-radius: 8px;
+}
+
+.node.data {
+  border-left-color: var(--good);
+}
+
+.node.flow {
+  border-left-color: var(--warn);
+}
+
+.selected > .node {
+  outline: 2px solid var(--brand);
+}
+
+.react-flow__node:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 4px;
+}
+
+.node.good,
+.node.bad,
+.node.info {
+  color: var(--text);
+  border-color: currentColor;
+}
+
+.node.good {
+  border-color: var(--good);
+}
+
+.node.bad {
+  border-color: var(--bad);
+}
+
+.node.info {
+  border-color: var(--info);
+}
+
+.node.neutral {
+  opacity: 0.55;
+}
+
+.node-kind {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.node-name,
+.node-detail {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-detail {
+  min-height: 18px;
+  font:
+    11.5px / 18px ui-monospace,
+    monospace;
+  color: var(--muted);
+}
+
+.node-exits {
+  display: flex;
+  justify-content: space-around;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.node-exits span {
+  position: relative;
+  padding: 0 12px;
+}
+
+.react-flow__handle {
+  width: 10px;
+  height: 10px;
+}
+
+.node-exits .react-flow__handle {
+  bottom: -8px;
+}
+
+.react-flow__controls-button {
+  padding: 5px;
+}
+
+.canvas-empty {
+  position: absolute;
+  inset: 45% 0 auto;
+  text-align: center;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* The editor */
+
+.editor {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 400px;
+  height: 100dvh;
+  padding: 18px 0 0;
+}
+
+.editor.wide {
+  grid-template-columns: minmax(0, 1fr) minmax(400px, 62%);
+}
+
+.editor .page-header {
+  grid-column: 1 / -1;
+  padding: 0 24px;
+  margin-bottom: 14px;
+}
+
+.editor .page-header > div:first-child {
+  flex: 1 1 260px;
+}
+
+.editor .canvas {
+  height: auto;
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+.editor [role="status"] {
+  min-height: 21px;
+}
+
+.title {
+  width: min(420px, 100%);
+  font-size: 18px;
+}
+
+.toolbar {
+  position: absolute;
+  z-index: 5;
+  top: 12px;
+  left: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.panel {
+  position: relative;
+  padding: 16px 20px 40px;
+  overflow-y: auto;
+  border: solid var(--line);
+  border-width: 1px 0 0 1px;
+}
+
+.panel h2 {
+  font-size: 17px;
+}
+
+.widen {
+  position: absolute;
+  top: 14px;
+  right: 20px;
+}
+
+.form > :is(h2, header) {
+  min-height: 30px;
+  padding-right: 90px;
+}
+
+.wide .panel {
+  --code-height: 70vh;
+}
+
+.form,
+.form-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.form {
+  gap: 16px;
+}
+
+.form header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.form-field {
+  gap: 4px;
+  justify-items: start;
+}
+
+.form-field > :is(input, select, textarea, .code, .query-start) {
+  width: 100%;
+}
+
+.form-field label,
+.form-field .label,
+.form legend {
+  font-weight: 600;
+}
+
+.form-field abbr {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.hint {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.switch {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.rows {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.row,
+.input-row,
+.query-start {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  width: 100%;
+}
+
+.row > :is(input, span),
+.query-start input {
+  flex: 1;
+  min-width: 0;
+}
+
+.input-row {
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.input-row > input {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.link {
+  padding: 0;
+  color: var(--brand);
+  background: none;
+  border: 0;
+}
+
+.problems {
+  padding-left: 18px;
+  overflow-wrap: anywhere;
+}
+
+.last-result {
+  margin-top: 20px;
 }
 
 /* Signing in */
@@ -541,16 +873,36 @@ dialog .alert,
     flex-flow: row wrap;
   }
 
-  aside nav h2,
   aside footer {
     display: none;
   }
 
-  .soon {
-    gap: 6px;
-  }
-
   main {
     padding: 18px 14px 40px;
+  }
+
+  .editor,
+  .editor.wide {
+    grid-template-rows: auto 55vh auto;
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    padding: 14px 0 0;
+  }
+
+  .editor .page-header {
+    padding: 0 14px;
+  }
+
+  .editor .canvas {
+    border-width: 1px 0;
+  }
+
+  .panel {
+    padding: 14px;
+    border: 0;
+  }
+
+  .widen {
+    display: none;
   }
 }

@@ -261,7 +261,7 @@ export function Jobs({ query }) {
           ["Target", (job) => job.target ?? <span className="muted">–</span>],
           ["Attempts", (job) => `${job.attempts} of ${job.max_attempts}`, "num"],
           ["Run at", (job) => <Time value={job.run_at} />],
-          ["Finished", (job) => <Time value={job.done_at} />],
+          ["Finished", (job) => <Time value={job.waiting ? null : job.done_at} />],
         ]}
       />
       <nav className="actions pager" aria-label="Pages">
@@ -281,6 +281,8 @@ const Field = ({ name, children }) => (
 
 export function JobDetail({ id }) {
   const { data: job, error, reload } = useApi(`jobs/${encodeURIComponent(id)}`);
+  const canCancel =
+    job && !job.cancelled && ["Pending", "Failed"].includes(job.status) && job.attempts < job.max_attempts;
   const canReplay = job && ["Failed", "Killed"].includes(job.status);
   return (
     <Page
@@ -293,21 +295,33 @@ export function JobDetail({ id }) {
       error={error}
       loading={!job}
       actions={
-        canReplay && (
+        canCancel ? (
           <ConfirmButton
-            label="Replay"
-            title="Replay this job?"
-            text={
-              job.steps
-                ? "It continues now, with all its attempts. Requests and statements that succeeded are not repeated."
-                : "It runs again now, with all its attempts."
-            }
-            className="primary"
+            label="Cancel"
+            title="Cancel this job?"
+            text="It does not run any more. What it did so far stays."
             onConfirm={async () => {
-              await post("jobs", id, "replay");
+              await post("jobs", id, "cancel");
               reload();
             }}
           />
+        ) : (
+          canReplay && (
+            <ConfirmButton
+              label="Replay"
+              title="Replay this job?"
+              text={
+                job.steps
+                  ? "It continues now, with all its attempts. Requests and statements that succeeded are not repeated."
+                  : "It runs again now, with all its attempts."
+              }
+              className="primary"
+              onConfirm={async () => {
+                await post("jobs", id, "replay");
+                reload();
+              }}
+            />
+          )
         )
       }
     >
@@ -318,7 +332,9 @@ export function JobDetail({ id }) {
             <Field name="Queue">
               <a href={href("jobs", { queue: job.queue })}>{job.queue}</a>
             </Field>
-            <Field name="Target">{job.target}</Field>
+            <Field name="Target">
+              {job.steps ? <a href={href(`workflows/${encodeURIComponent(job.target)}`)}>{job.target}</a> : job.target}
+            </Field>
             <Field name="Attempts">{`${job.attempts} of ${job.max_attempts}`}</Field>
             <Field name="Priority">{`${job.priority}`}</Field>
             <Field name="Run at">
@@ -328,7 +344,7 @@ export function JobDetail({ id }) {
               <Time value={job.started_at} />
             </Field>
             <Field name="Finished">
-              <Time value={job.done_at} />
+              <Time value={job.waiting ? null : job.done_at} />
             </Field>
             <Field name="Worker">{job.worker && <code>{job.worker}</code>}</Field>
             <Field name="Key">{job.idempotency_key && <code>{job.idempotency_key}</code>}</Field>
@@ -337,10 +353,10 @@ export function JobDetail({ id }) {
               <a href={href("logs", { job: job.id })}>Logs of this job</a>
             </Field>
           </dl>
-          {job.steps && <StepRuns steps={job.steps} />}
+          {job.steps && <StepRuns job={job} onSignal={reload} />}
           <h2>Payload</h2>
           <Json value={job.payload ?? null} />
-          {job.result !== null && (
+          {job.result !== null && !job.waiting && (
             <>
               <h2>{job.result?.Err === undefined ? "Result" : "Error"}</h2>
               <Json value={job.result?.Err ?? job.result?.Ok ?? job.result} />
@@ -352,17 +368,20 @@ export function JobDetail({ id }) {
   );
 }
 
+const TargetName = ({ name, workflows }) =>
+  workflows?.some((workflow) => workflow.name === name) ? (
+    <a href={href(`workflows/${encodeURIComponent(name)}`)}>{name}</a>
+  ) : (
+    name
+  );
+
 const JOB_STATUS = { Pending: "Waiting", Queued: "Waiting", Failed: "Retrying", Killed: "Failed" };
 
 export function Schedules() {
   const { data, error } = useApi("schedules");
+  const { data: workflows } = useApi("workflows");
   return (
-    <Page
-      title="Schedules"
-      hint="Defined under worker.schedules in the configuration file."
-      error={error}
-      loading={!data}
-    >
+    <Page title="Schedules" hint="Of the configuration file, and of workflows." error={error} loading={!data}>
       <Table
         label="Schedules"
         rows={data ?? []}
@@ -373,7 +392,7 @@ export function Schedules() {
             "Schedule",
             (s) => (
               <>
-                {s.name} {s.paused && <Badge tone="warn">Paused</Badge>}
+                {s.name.replace(/^workflow:/, "")} {s.paused && <Badge tone="warn">Paused</Badge>}
               </>
             ),
           ],
@@ -385,7 +404,7 @@ export function Schedules() {
               </>
             ),
           ],
-          ["Target", (s) => s.target],
+          ["Target", (s) => <TargetName name={s.target} workflows={workflows} />],
           ["Queue", (s) => <a href={href("jobs", { queue: s.queue })}>{s.queue}</a>],
           [
             "Last run",

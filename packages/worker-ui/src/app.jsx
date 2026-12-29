@@ -1,26 +1,29 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { useApi } from "./api.js";
 import { Login, signOut, useSession } from "./login.jsx";
 import { JobDetail, Jobs, Logs, Overview, Queues, Schedules, Targets, Workers } from "./pages.jsx";
 import { useRoute } from "./router.js";
 import { WorkflowDetail, Workflows } from "./workflows.jsx";
+import "@xyflow/react/dist/base.css";
 import "./style.css";
+
+// With its libraries, only for those who edit
+const WorkflowEditor = lazy(() => import("./editor.jsx"));
 
 const PAGES = {
   overview: ["Overview", Overview],
+  workflows: ["Workflows", Workflows],
   queues: ["Queues", Queues],
   jobs: ["Jobs", Jobs],
   schedules: ["Schedules", Schedules],
   targets: ["Targets", Targets],
   workers: ["Workers", Workers],
   logs: ["Logs", Logs],
-  workflows: ["Stepped", Workflows, "Workflows"],
+  edit: ["Edit workflow", WorkflowEditor],
 };
 
-const DETAILS = { jobs: JobDetail, workflows: WorkflowDetail };
-
-const SOON = ["Complex"];
+const DETAILS = { jobs: JobDetail, workflows: WorkflowDetail, edit: WorkflowEditor };
 
 const PageLink = ({ page, current }) => (
   <a href={`#/${page}`} aria-current={page === current ? "page" : undefined}>
@@ -40,17 +43,10 @@ function Sidebar({ current, user }) {
       </a>
       <nav aria-label="Pages">
         {Object.keys(PAGES)
-          .filter((page) => page !== "workflows")
+          .filter((page) => page !== "edit")
           .map((page) => (
-            <PageLink key={page} page={page} current={current} />
+            <PageLink key={page} page={page} current={current === "edit" ? "workflows" : current} />
           ))}
-        <h2>Workflows</h2>
-        <PageLink page="workflows" current={current} />
-        {SOON.map((label) => (
-          <span key={label} className="soon">
-            {label} <span className="badge neutral">Soon</span>
-          </span>
-        ))}
       </nav>
       {user && (
         <div className="user">
@@ -89,7 +85,7 @@ function App() {
 
 function Board({ user }) {
   const { page, id, query } = useRoute();
-  const [label, Content, title = label] = PAGES[page] ?? PAGES.overview;
+  const [title, Content] = PAGES[page] ?? PAGES.overview;
   const Detail = id && DETAILS[page];
   useEffect(() => {
     document.title = `${title} · graphpg worker`;
@@ -97,7 +93,9 @@ function Board({ user }) {
   return (
     <>
       <Sidebar current={PAGES[page] ? page : "overview"} user={user} />
-      {Detail ? <Detail key={id} id={id} query={query} /> : <Content query={query} />}
+      <Suspense fallback={<main />}>
+        {Detail ? <Detail key={id} id={id} query={query} /> : <Content key={query.get("from")} id={id} query={query} />}
+      </Suspense>
     </>
   );
 }

@@ -131,7 +131,7 @@ jobs:
       # The JavaScript build only: the Rust crates are compiled by the steps below, with the cache
       # restored (`graphpg-ui:build` would also compile them here, before the cache exists)
       - name: Build UI assets
-        run: moon run graphiql-ui:build worker-ui:build
+        run: moon run graphiql-ui:build worker-ui:build worker-ui:test
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1

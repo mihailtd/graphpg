@@ -26,6 +26,9 @@ pub struct Program(jaq_core::Filter<Data>);
 
 impl Program {
     pub fn compile(code: &str) -> Result<Self, String> {
+        if code.trim().is_empty() {
+            return Err("it is empty".to_string());
+        }
         let defs = jaq_core::defs()
             .chain(jaq_std::defs())
             .chain(jaq_json::defs())

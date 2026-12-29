@@ -104,6 +104,9 @@ pub struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
     pub result: Option<Value>,
+    /// Only of a single job: the version of its workflow, if that is one of the database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
     /// Only of a single job of a workflow: the steps that started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<StepRun>>,
@@ -357,6 +360,7 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
             .then(|| envelope.get_mut("payload").map(Value::take))
             .flatten(),
         result,
+        version: None,
         steps: None,
     }
 }
@@ -403,9 +407,11 @@ pub async fn jobs(pool: &PgPool, schema: &str, query: &JobsQuery) -> Result<JobP
 pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<Job>, sqlx::Error> {
     let sql = format!(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
-                lock_by, done_at, idempotency_key, last_result, {} AS waiting
+                lock_by, done_at, idempotency_key, last_result, {} AS waiting,
+                (SELECT version FROM {}.workflow_runs r WHERE r.job_id = jobs.id) AS version
          FROM apalis.jobs WHERE id = $1",
-        waiting(schema, "jobs")
+        waiting(schema, "jobs"),
+        quote_ident(schema)
     );
     let row = sqlx::query(AssertSqlSafe(sql))
         .bind(id)
@@ -433,6 +439,7 @@ pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<J
         })
         .collect();
     Ok(Some(Job {
+        version: row.get("version"),
         steps: (!steps.is_empty()).then_some(steps),
         ..job(&row, true)
     }))
