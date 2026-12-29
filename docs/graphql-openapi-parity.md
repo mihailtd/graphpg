@@ -36,6 +36,8 @@ The OpenAPI side is the REST API (`/rest`) and its generated OpenAPI 3.1 documen
 | Exclusive arcs (`num_nonnulls(…) = 1`) | `target` union | `include=target` (`__typename` + the columns of each table), `oneOf` in the document |
 | Temporal keys (`WITHOUT OVERLAPS`, `PERIOD` foreign keys) | `asOf`, `history` | `asOf`, `asOf[rel]`, `include=history` |
 | Window values: `rowNumber`, `rank`, `denseRank`, `percentRank`, `runningSum`, per-row cursors | on connection edges | `window`, `running`, `partition`, `cursors` → `_window`, `_cursor` on rows |
+| [Metrics](metrics.md) | `aggregates { metrics { … } }` | `metrics=…` of `/aggregate` |
+| Counts and groups of a search's matches | `totalCount`, `aggregates`, `groupedAggregates` | `total`, `facets` in the body |
 | Aggregates with their own filter, several groupings in one scan | `aggregates(filter:)` and aliases | `sets` in the body of `/aggregate` |
 | Computed columns and mounted functions with arguments | field arguments | `args[field][argument]` |
 | Access by any unique key | `userByUsername`, `updateUserByUsername`, `deleteUserByUsername` | `?by=username` on `GET` / `PATCH` / `DELETE` of a row |

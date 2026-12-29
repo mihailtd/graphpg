@@ -151,6 +151,11 @@ export const seo = {
     description:
       "How graphpg releases are versioned (semver), what a version covers, how API changes are deprecated, and which PostgreSQL versions are supported.",
   },
+  "docs/metrics.md": {
+    title: "Shared metrics: a semantic layer in PostgreSQL",
+    description:
+      "Define a business metric once, in SQL next to its table, and serve the same number over GraphQL, REST and MCP, with Row-Level Security.",
+  },
   "docs/views.md": {
     title: "PostgreSQL views in GraphQL and REST",
     description:

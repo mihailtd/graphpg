@@ -8,6 +8,7 @@
 //! | :--- | :--- |
 //! | `filter` | which rows, like a list's |
 //! | `min`, `max`, `sum`, `avg`, `distinctCount`, `stddevSample`, `stddevPopulation`, `varianceSample`, `variancePopulation`, `median` | the columns to aggregate |
+//! | `metrics` | the table's [metrics](crate::catalog::metrics) to compute |
 //! | `percentile` and `fraction` | columns and the fraction (0 to 1) of `percentile_cont` |
 //! | `group` | what to group by: `column`, or `column:unit` with a unit of `minute` … `year` or `binned` |
 //! | `having` | conditions on the groups: `{"count": {"greaterThan": 5}, "sum": {"total": {"greaterThan": 100}}}` |
@@ -55,6 +56,7 @@ pub(super) struct AggregateBody {
     median: Option<Vec<String>>,
     percentile: Option<Vec<String>>,
     fraction: Option<f64>,
+    metrics: Option<Vec<String>>,
     having: Option<serde_json::Value>,
     time_zone: Option<String>,
     bin_width: Option<String>,
@@ -80,6 +82,7 @@ impl AggregateBody {
             ("variancePopulation", &self.variance_population),
             ("median", &self.median),
             ("percentile", &self.percentile),
+            ("metrics", &self.metrics),
         ];
         lists
             .into_iter()
@@ -179,7 +182,7 @@ fn body_from_query(
                     };
                     map.insert(root, serde_json::json!(flag));
                 }
-                "group" | "percentile" => {
+                "group" | "percentile" | "metrics" => {
                     map.insert(root, serde_json::json!(query::split_list(&value)));
                 }
                 name if FUNCTIONS.contains(&name) => {
@@ -250,6 +253,29 @@ fn function_selections(
     let mut out = Vec::new();
     for (function, columns) in body.functions() {
         if columns.is_empty() {
+            continue;
+        }
+        if function == "metrics" {
+            let mut children = Vec::new();
+            for name in columns {
+                if table.metric(name).is_none() {
+                    let known: Vec<&str> = table.metrics.iter().map(|m| m.name.as_str()).collect();
+                    return Err(ProblemDetails::invalid(
+                        format!(
+                            "`{}` has no metric `{name}`; it has: {}",
+                            table.name,
+                            if known.is_empty() {
+                                "none".to_string()
+                            } else {
+                                known.join(", ")
+                            }
+                        ),
+                        function,
+                    ));
+                }
+                children.push(RequestField::new(name));
+            }
+            out.push(RequestField::new(function).with_children(children));
             continue;
         }
         let function_type =

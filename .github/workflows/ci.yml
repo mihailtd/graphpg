@@ -89,8 +89,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres -d graphpg_test"
           --health-interval 5s --health-timeout 5s --health-retries 10
-      # pg_duckdb on its own (tests/it/parquet.rs): its threads crash the server next to the pgrx
-      # extensions of the image above
+      # pg_duckdb (tests/it/parquet.rs): its own image, with DuckDB built in
       duckdb:
         image: docker.io/pgduckdb/pgduckdb:18-v1.2.3
         env:
@@ -101,7 +100,7 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
       # ParadeDB (tests/it/paradedb.rs): its own image, pg_search with pgvector
       paradedb:
-        image: docker.io/paradedb/paradedb:0.28.4-pg18
+        image: docker.io/paradedb/paradedb:0.28.5-pg18
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5436:5432"]

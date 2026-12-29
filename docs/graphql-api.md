@@ -72,7 +72,7 @@ ordersConnection(filter: { status: { notEqualTo: CANCELLED } }) {
 - `groupBy` (`<Type>GroupBy`) takes any orderable column, and dates and timestamps truncated to `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER` or `YEAR` (`<COL>_TRUNCATED_TO_<UNIT>`; no hours for dates; truncation follows the session's time zone).
 - `keys` holds the group's values in `groupBy` order, as their GraphQL values (enum values, `BigInt`/`Decimal` as strings, truncated dates and timestamps as ISO strings). Groups are ordered by their keys.
 - `having` (`<Type>HavingInput`) keeps the groups whose `count` (`IntFilter`) and `sum`/`avg`/`min`/`max` of numeric columns (`FloatFilter`) match, all conditions together.
-- Several `groupedAggregates` fields (with aliases), `totalCount` and `aggregates` are computed in one scan: `GROUP BY GROUPING SETS`, one set per grouping plus the empty set for the totals.
+- Several `groupedAggregates` fields (with aliases), `totalCount` and `aggregates` are computed in one scan: `GROUP BY GROUPING SETS`, one set per grouping plus the empty set for the totals. A single grouping without totals is a plain `GROUP BY`, and on a TimescaleDB columnstore each is a query of its own, because that is [faster there](performance.md#aggregates-on-columnar-storage).
 
 ### Limits
 
@@ -289,15 +289,17 @@ Update payloads have `previous<Type>` (`previous<Types>` for many rows, in the o
 
 Every type of a table with a key has `rowVersion`: the row's `xmin`, which every write of it changes, or a column a trigger maintains, named in the config (`entities.<table>.version_column`: the database cannot declare what a column means). Single-row updates and deletes take `expectedVersion`: the row is locked, and unless its version is still that one the write fails with `STALE_VERSION` (the equivalent of HTTP `If-Match`: it prevents lost updates).
 
+A table's own [metrics](metrics.md) (`noShowRate`) stand next to these: `aggregates { metrics { noShowRate } }`.
+
 ## Search fields
 
-Search is built for combo boxes and global search. A user who doesn't see the expected row types a better query rather than paging, so every keystroke must be fast. Each search method a table's indexes support is its own root field. It returns the best matches, best first, and is **not paginated**: the schema has no cursors, `last`, `offset`, `orderBy` or `totalCount` for searches.
+Search is built for combo boxes and global search. A user who doesn't see the expected row types a better query rather than paging, so every keystroke must be fast. Each search method a table's indexes support is its own root field. It returns the best matches, best first, and is **not paginated**: the schema has no cursors, `last`, `offset`, or `orderBy` for searches.
 
 | Index | Root field | Method arguments |
 | :--- | :--- | :--- |
 | `pg_trgm` | `usersFuzzySearch` | `query: String!`, `field: UserFuzzyField`, `minSimilarity: Float` (word similarity) |
 | `pgvector` | `usersSemanticSearch` | `vector: [Float!]!`, `field: UserVectorField`, `minScore: Float` |
-| BM25 (ParadeDB) | `usersBm25Search` | `query: String!`, `field: UserBm25Field` |
+| BM25 (ParadeDB) | `usersBm25Search` | `query: String!`, `field: UserBm25Field`, `typos: Int` |
 | vector + lexical | `usersHybridSearch` | `query: String!`, `vector: [Float!]!`, `lexicalWeight`, `vectorWeight`, `rrfK` |
 
 Every search field also takes `first`, `condition` and `filter` (scoping the matches, e.g. to one forum), and returns:
@@ -306,6 +308,19 @@ Every search field also takes `first`, `condition` and `filter` (scoping the mat
 type UserSearchResults { hits: [UserSearchHit!]!  hasMore: Boolean! }
 type UserSearchHit { score: Float!  node: User! }
 ```
+
+**Filter counts.** Searches that select rows (`Bm25`, `FullText`, `Fuzzy`, and `Nearest` with `maxDistance`) can also count and group **every match**, not only the hits returned, for filters such as *Shoes (142)*:
+
+```graphql
+productsBm25Search(query: "running", first: 20) {
+  hits { node { name } }
+  totalCount
+  byBrand: groupedAggregates(groupBy: [BRAND]) { keys count }
+  aggregates { min { price } max { price } }
+}
+```
+
+They take the same arguments as on connections, and are only computed when selected. Semantic and hybrid searches rank rows without selecting any, so asking them for counts is an error.
 
 - `first` defaults to 10 and may be at most 50. Both are set in `graphpg.yaml` (`search: { default_limit, max_limit }`). A larger `first` is an error.
 - `hasMore` says more rows matched than were returned (the query fetches one extra row). A UI can use it to prompt "refine your search".

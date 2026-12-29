@@ -13,12 +13,12 @@ Beyond types and indexes, graphpg **integrates** with popular extensions: it inf
 
 | Integration | Extension | On when the exposed schemas have | What graphpg does |
 | :--- | :--- | :--- | :--- |
-| `timescaledb` | TimescaleDB | a hypertable | [Fast totals, hypertables and continuous aggregates described, advice](#timescaledb) |
+| `timescaledb` | TimescaleDB | a hypertable | [Fast totals and columnstore aggregates, hypertables and continuous aggregates described, advice](#timescaledb) |
 | `pg_jsonschema` | pg_jsonschema | a `CHECK (jsonb_matches_schema(...))` | [The JSON Schema types the column](#pg_jsonschema) |
 | `pgvectorscale` | pgvectorscale | a `diskann` index | [Semantic search on its indexes](#pgvectorscale-and-vectorchord) |
 | `vectorchord` | VectorChord | a `vchordrq` / `vchordg` index | [Semantic search on its indexes](#pgvectorscale-and-vectorchord) |
 | `pgroonga` | PGroonga | a `pgroonga` index | [Full-text search in any language](#pgroonga) |
-| `paradedb` | ParadeDB (`pg_search`) | a `paradedb` or `bm25` index | [BM25 search](#paradedb) |
+| `paradedb` | ParadeDB (`pg_search`) | a `paradedb` or `bm25` index | [BM25 search, highlights, typos, filter counts from the index](#paradedb) |
 | `pg_stat_statements` | pg_stat_statements | (installed) | [`graphpg advise --statements`](#pg_stat_statements-and-hypopg) |
 | `postgres_fdw` | postgres_fdw | a foreign table on a `postgres_fdw` server | [Keys imported from the remote catalog](foreign-data.md#keys-and-relations) |
 
@@ -47,6 +47,7 @@ Off, the integration does nothing, as if the extension were not installed. An un
 ## TimescaleDB
 
 - **Fast totals.** A hypertable's rows live in its chunks, so its own statistics are empty. Estimated totals (`totalCount(estimate: true)`, REST `Prefer: count=planned` / `estimated`) fell back to an exact `count(*)` over every chunk; they now use TimescaleDB's `approximate_row_count()`. Exact totals stay exact.
+- **Columnstore aggregates.** On a hypertable with its columnstore on, each grouping and the totals are queries of their own, in the form TimescaleDB computes from the columns alone. A grouping over 2 million rows took 4 ms instead of 55 ms. TimescaleDB does not allow Row-Level Security on such a table: serve a `security_barrier` view that filters it.
 - **Described.** A hypertable's type says it is one, its time column and its chunk interval, and that filtering on the time column reads only the chunks a request needs. A continuous aggregate's type says whether it shows only what is materialized or adds recent rows when read.
 - **Advice.** A hypertable's unique indexes must include its time column, so many have no primary key, and then no single-row fields or stable cursors. `graphpg advise` says so and suggests the key to declare (`entities.<name>.primary_key: [device, time]`).
 
@@ -150,6 +151,10 @@ CREATE INDEX ON articles USING bm25 (id, title, body) WITH (key_field = 'id');
 - **Query:** ParadeDB's query syntax (`pdb.parse`): words match any field, `title:shoes` one field, `"quoted phrases"`, `AND`, `OR`, `-excluded`.
 - **Score:** `pdb.score`, the BM25 score, higher is better.
 - **Versions:** graphpg uses `pdb.parse` and `pdb.score` where the installed `pg_search` has them, and the older `paradedb.parse` and `paradedb.score` otherwise.
+- **Highlights:** `hits { highlight(startSel: "<mark>", stopSel: "</mark>") }` is the matching part of the first text column that matches (`pdb.snippet`; `pg_search` with the `pdb` functions). The word and fragment options are for full-text searches only.
+- **Typos:** `typos: 1` (or `2`) also matches words with that many wrong letters (`shoos` finds *shoes*). The query is then plain words, any of which may match, without the operators above. Such matches have no highlight.
+- **Filter counts:** [`totalCount`, `aggregates` and `groupedAggregates`](graphql-api.md#search-fields) of a search are answered by the index itself, under Row-Level Security too: 5 ms instead of 70 ms over 2 million rows. For that, the index must hold the columns you group and filter by, text ones as whole values: `USING paradedb (id, body, clinic_id, (kind::pdb.literal))`. Without them the counts are the same, read from the table.
+- **Standby servers.** The free edition does not replicate its indexes to physical standbys: rebuild them after a failover.
 - **The index's first column** is the key graphpg matches on (`id` above). Each index is one value of `<Type>Bm25Field`.
 
 ## pg_stat_statements and hypopg

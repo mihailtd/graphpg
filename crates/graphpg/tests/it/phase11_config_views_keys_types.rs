@@ -1051,7 +1051,7 @@ async fn test_search_fields() {
         r#"{ writersConnection(fuzzy: { name: "Ada" }) { totalCount } }"#,
         r#"{ writersFuzzySearch(query: "Ada", after: "x") { hasMore } }"#,
         r#"{ writersFuzzySearch(query: "Ada", last: 1) { hasMore } }"#,
-        r#"{ writersFuzzySearch(query: "Ada") { totalCount } }"#,
+        r#"{ writersFuzzySearch(query: "Ada") { pageInfo { hasNextPage } } }"#,
         r#"{ writersFuzzySearch { hasMore } }"#,
     ] {
         let err = env.try_run(query).await.unwrap_err();

@@ -63,6 +63,7 @@ pub const NODE_RESOURCE: &str = "node";
 /// Path prefix of the REST API.
 pub const REST_PREFIX: &str = "/rest";
 pub use aggregates::MAX_GROUP_KEYS;
+pub use search::MAX_FACETS;
 
 /// RFC 3986 unreserved characters (alphanumeric, -, _, ., ~) stay unencoded.
 const URL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC

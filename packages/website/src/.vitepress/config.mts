@@ -240,6 +240,7 @@ export default defineConfig({
             { text: "Configuration", link: "/docs/configuration" },
             { text: "Schema mapping", link: "/docs/schema-mapping" },
             { text: "Views", link: "/docs/views" },
+            { text: "Metrics", link: "/docs/metrics" },
             { text: "Nullability", link: "/docs/nullability" },
           ],
         },

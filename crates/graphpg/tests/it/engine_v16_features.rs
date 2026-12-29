@@ -356,7 +356,7 @@ async fn mcp_auto_bm25_search_and_execute_query_with_rls_and_readonly() {
             path: "/mcp".to_string(),
             server_name: "graphpg-auto-mcp".to_string(),
             mutations: false,
-            instructions: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -862,7 +862,7 @@ async fn mcp_auto_discovers_sql_functions_with_mcp_comment_hint() {
             path: "/mcp".to_string(),
             server_name: "fn-mcp".to_string(),
             mutations: false,
-            instructions: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -968,4 +968,107 @@ async fn mcp_auto_discovers_sql_functions_with_mcp_comment_hint() {
         call_mut["result"]["structuredContent"]["recordNote"]["body"],
         "Follow up in 2 weeks"
     );
+}
+
+/// A match of `search_schema` shows every column a query can select, however wide the table, and
+/// leaves out what a query rarely needs until the search names it (#319).
+#[tokio::test]
+async fn a_schema_match_shows_the_rows_columns_first() {
+    let (client, connection) = tokio_postgres::connect(common::db_url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let columns: Vec<String> = (1..=30).map(|n| format!("measurement_{n:02}")).collect();
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS v18_mcp_wide CASCADE;
+             CREATE SCHEMA v18_mcp_wide;
+             CREATE VIEW v18_mcp_wide.wide_reports AS SELECT {};",
+            columns
+                .iter()
+                .map(|c| format!("1::int AS {c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .await
+        .unwrap();
+    let catalog = CatalogInspector::new(&client)
+        .inspect_schema("v18_mcp_wide")
+        .await
+        .unwrap();
+    let schema = SchemaBuilder::build(&catalog).unwrap();
+    let index = |max_sdl_chars| {
+        let config = McpConfig {
+            enabled: true,
+            max_sdl_chars,
+            ..Default::default()
+        };
+        assert!(config.problems().is_empty());
+        graphpg::server::mcp::McpIndex::build(&schema, &catalog, &config)
+    };
+    let sdl = |query: &str, max: usize| {
+        let matches = index(max).search(query, 1);
+        assert_eq!(
+            matches[0]["path"], "Query.wideReportsConnection",
+            "{matches:?}"
+        );
+        matches[0]["sdl"].as_str().unwrap().to_string()
+    };
+
+    let shown = sdl("wideReportsConnection", 4500);
+    assert!(shown.chars().count() <= 4500, "{shown}");
+    let row = shown.find("\ntype WideReport {").expect(&shown);
+    let filter = shown.find("\ninput WideReportFilter {").expect(&shown);
+    assert!(row < filter, "{shown}");
+    for n in 1..=30 {
+        assert!(
+            shown.contains(&format!("\n  measurement{n:02}: Int")),
+            "{shown}"
+        );
+    }
+    // Sort orders by column, in lines rather than one per value
+    assert!(
+        shown.contains("<COLUMN>_ASC | <COLUMN>_DESC, for: PRIMARY_KEY, MEASUREMENT01, "),
+        "{shown}"
+    );
+    assert!(shown.contains("MEASUREMENT30"), "{shown}");
+    assert!(!shown.contains("MEASUREMENT01_ASC"), "{shown}");
+    // Named, not shown
+    assert!(!shown.contains("input WideReportCondition {"), "{shown}");
+    assert!(!shown.contains("type WideReportEdge {"), "{shown}");
+    let note = shown.lines().last().unwrap();
+    assert!(note.starts_with("# Not shown"), "{shown}");
+    assert!(
+        note.contains("WideReportCondition") && note.contains("WideReportEdge"),
+        "{note}"
+    );
+
+    // Shown when the search asks for them
+    assert!(sdl("wideReportsConnection edges", 4500).contains("type WideReportEdge {"));
+    assert!(sdl("wideReportsConnection WideReportCondition", 9000)
+        .contains("input WideReportCondition {"));
+    let aggregates = sdl("wideReportsConnection grouped aggregates", 9000);
+    assert!(
+        aggregates.contains("GroupedAggregate") || aggregates.contains("AggregateGroup"),
+        "{aggregates}"
+    );
+
+    // The setting is the limit; the columns are the last thing to go
+    let short = sdl("wideReportsConnection", 2000);
+    assert!(short.chars().count() <= 2000, "{short}");
+    assert!(short.contains("measurement30: Int"), "{short}");
+    assert!(!McpConfig {
+        enabled: true,
+        max_sdl_chars: 10,
+        ..Default::default()
+    }
+    .problems()
+    .is_empty());
+
+    client
+        .batch_execute("DROP SCHEMA v18_mcp_wide CASCADE")
+        .await
+        .unwrap();
 }

@@ -277,6 +277,16 @@ struct PreviousRows {
     order: String,
 }
 
+/// The rows aggregates are computed over: their `FROM` item and conditions, for those read in a
+/// query of their own.
+#[derive(Clone, Copy)]
+struct Scan<'a> {
+    from: &'a str,
+    conditions: &'a [String],
+    /// Distinct counts are such queries.
+    distinct: bool,
+}
+
 /// How a search ranks the rows of a table (see `SqlCompiler::ranking`).
 struct Ranking {
     cte: String,
@@ -809,6 +819,7 @@ impl SqlCompiler {
                 id_cast,
                 cursor_columns,
                 hypertable,
+                columnar,
             } => Self::compile_connection(
                 schema,
                 table,
@@ -827,6 +838,7 @@ impl SqlCompiler {
                 id_cast.as_deref(),
                 cursor_columns,
                 hypertable.as_deref(),
+                *columnar,
                 plan,
                 params,
             ),
@@ -3419,6 +3431,7 @@ impl SqlCompiler {
         id_cast: Option<&str>,
         cursor_columns: &[(String, Option<String>)],
         hypertable: Option<&str>,
+        columnar: bool,
         plan: &OperationPlan,
         params: &mut Vec<String>,
     ) -> String {
@@ -3795,13 +3808,15 @@ impl SqlCompiler {
         }
 
         for (i, aggs) in selections.aggregates.iter().enumerate() {
-            // A root connection's rows, for distinct counts
-            let rows = (join_condition.is_none() && source.is_none())
-                .then(|| (from.as_str(), &where_clauses[..base_where]));
-            if rows.is_none() || aggs.parts.iter().any(|p| p.function != "count_distinct") {
-                stats_aggregate = true;
-            }
-            let agg_pairs = Self::aggregate_pairs(aggs, table_alias, rows, params);
+            // A root connection's distinct counts read its rows themselves
+            let rows = (join_condition.is_none() && source.is_none()).then_some(());
+            stats_aggregate |= Self::reads_rows(aggs, rows.is_some());
+            let scan = Scan {
+                from: &from,
+                conditions: &where_clauses[..base_where],
+                distinct: rows.is_some(),
+            };
+            let agg_pairs = Self::aggregate_pairs(aggs, table_alias, Some(scan), params);
             let obj = if agg_pairs.is_empty() {
                 "'{}'::json".to_string()
             } else {
@@ -3874,30 +3889,49 @@ impl SqlCompiler {
         }
 
         let stats_where_sql = Self::where_sql(&where_clauses[..base_where]);
-        let stats_from = if !selections.grouped.is_empty() {
-            Some(Self::grouped_stats(
-                &selections.grouped,
-                &stats_cols,
-                table_alias,
-                &from,
-                &stats_where_sql,
-                params,
-            ))
-        } else if stats_cols.is_empty() {
-            None
-        } else {
+        let totals = (!stats_cols.is_empty()).then(|| {
             let cols: Vec<String> = stats_cols
                 .iter()
                 .map(|(expr, name)| format!("{expr} AS \"{name}\""))
                 .collect();
             if stats_aggregate {
-                Some(format!(
-                    "(SELECT {} FROM {from}{stats_where_sql}) _stats",
-                    cols.join(", ")
-                ))
+                format!("(SELECT {} FROM {from}{stats_where_sql})", cols.join(", "))
             } else {
-                Some(format!("(SELECT {}) _stats", cols.join(", ")))
+                format!("(SELECT {})", cols.join(", "))
             }
+        });
+        let stats_from = if selections.grouped.is_empty() {
+            totals.map(|t| format!("{t} _stats"))
+        } else if columnar && (selections.grouped.len() > 1 || totals.is_some()) {
+            // Grouping sets are read row by row; plain groupings from the columns
+            let mut parts: Vec<String> = totals.map(|t| format!("{t} _t")).into_iter().collect();
+            for (i, g) in selections.grouped.iter().enumerate() {
+                let part = Self::grouped_stats(
+                    std::slice::from_ref(g),
+                    i,
+                    &[],
+                    table_alias,
+                    &from,
+                    &stats_where_sql,
+                    params,
+                );
+                parts.push(format!("{part} _g{i}"));
+            }
+            Some(format!(
+                "(SELECT * FROM {}) _stats",
+                parts.join(" CROSS JOIN ")
+            ))
+        } else {
+            let stats = Self::grouped_stats(
+                &selections.grouped,
+                0,
+                &stats_cols,
+                table_alias,
+                &from,
+                &stats_where_sql,
+                params,
+            );
+            Some(format!("{stats} _stats"))
         };
         if !needs_page {
             let from = stats_from.map(|s| format!(" FROM {s}")).unwrap_or_default();
@@ -3980,20 +4014,25 @@ impl SqlCompiler {
     /// aggregate query). min/max of a range read its bounds; every aggregate takes the
     /// selection's filter (`FILTER (WHERE ...)`).
     ///
-    /// With `rows` (the `FROM` item and conditions of a root connection's rows), distinct
+    /// With `scan.distinct` (a root connection's rows), distinct
     /// counts are counted over the distinct values (`SELECT count(*) FROM (SELECT DISTINCT
     /// ...)`): PostgreSQL computes `count(DISTINCT ...)` by sorting, in one process, while the
     /// distinct values are a hash aggregate parallel workers share (5x faster over 10M rows,
     /// for one more scan). Grouped and nested aggregates keep `count(DISTINCT ...)`, faster
     /// per group.
+    ///
+    /// A metric's expression can hold several aggregates, so a selection's filter is not put
+    /// on it but on the rows of a query of its own.
     fn aggregate_pairs(
         aggs: &AggregatesSelections,
         table_alias: &str,
-        rows: Option<(&str, &[String])>,
+        scan: Option<Scan>,
         params: &mut Vec<String>,
     ) -> Vec<String> {
+        // Bound only when an aggregate takes it: a parameter the SQL leaves out is an error
+        let distinct = scan.is_some_and(|s| s.distinct);
         let filter = match &aggs.filter {
-            Some(f) => {
+            Some(f) if Self::reads_rows(aggs, distinct) => {
                 let f_sql = Self::compile_filter_expr(f, params);
                 if f_sql.is_empty() {
                     String::new()
@@ -4001,7 +4040,7 @@ impl SqlCompiler {
                     format!(" FILTER (WHERE {f_sql})")
                 }
             }
-            None => String::new(),
+            _ => String::new(),
         };
         let mut pairs = Vec::new();
         for part in &aggs.parts {
@@ -4014,6 +4053,25 @@ impl SqlCompiler {
                 .map(|f| {
                     let c = col(table_alias, &f.column_name);
                     let expr = match part.function.as_str() {
+                        "metric" => {
+                            let sql = f.expression.as_deref().unwrap_or("NULL");
+                            let value = match (&aggs.filter, scan) {
+                                (Some(filter), Some(scan)) => {
+                                    let mut conditions = scan.conditions.to_vec();
+                                    let f_sql = Self::compile_filter_expr(filter, params);
+                                    if !f_sql.is_empty() {
+                                        conditions.push(f_sql);
+                                    }
+                                    format!(
+                                        "(SELECT ({sql}) FROM {}{})",
+                                        scan.from,
+                                        Self::where_sql(&conditions)
+                                    )
+                                }
+                                _ => format!("({sql})"),
+                            };
+                            Self::value_output(&value, &f.output, 0)
+                        }
                         "min" | "max" => {
                             use crate::plan::step::Extremes;
                             let min = part.function == "min";
@@ -4036,8 +4094,10 @@ impl SqlCompiler {
                             };
                             Self::value_output(&value, &f.output, 0)
                         }
-                        "count_distinct" => match rows {
-                            Some((from, conditions)) => {
+                        "count_distinct" => match scan.filter(|s| s.distinct) {
+                            Some(Scan {
+                                from, conditions, ..
+                            }) => {
                                 let mut conditions = conditions.to_vec();
                                 conditions.push(format!("{c} IS NOT NULL"));
                                 if let Some(f) = &aggs.filter {
@@ -4073,9 +4133,22 @@ impl SqlCompiler {
         pairs
     }
 
+    /// Whether aggregates are computed over the rows of the query they stand in, not each in a
+    /// query of its own (`distinct`: distinct counts are).
+    fn reads_rows(aggs: &AggregatesSelections, distinct: bool) -> bool {
+        aggs.parts.iter().any(|p| {
+            !p.fields.is_empty()
+                && match p.function.as_str() {
+                    "count_distinct" => !distinct,
+                    "metric" => aggs.filter.is_none(),
+                    _ => true,
+                }
+        })
+    }
+
     /// The object of a group that has no rows (a gap `fillGaps` fills), whose single key is
-    /// `key`: counts are 0, other aggregates null.
-    fn empty_group(g: &GroupedAggregates, key: &str) -> String {
+    /// `key`: counts are 0, metrics what they are without rows (`from`), other aggregates null.
+    fn empty_group(g: &GroupedAggregates, key: &str, from: &str) -> String {
         let mut pairs = Vec::new();
         if g.include_keys {
             pairs.push(Self::json_pair(
@@ -4095,7 +4168,13 @@ impl SqlCompiler {
             let fields: Vec<String> = part
                 .fields
                 .iter()
-                .map(|f| Self::json_pair(&f.field_alias, value))
+                .map(|f| match &f.expression {
+                    Some(sql) => {
+                        let value = format!("(SELECT ({sql}) FROM {from} WHERE false)");
+                        Self::json_pair(&f.field_alias, &Self::value_output(&value, &f.output, 0))
+                    }
+                    None => Self::json_pair(&f.field_alias, value),
+                })
                 .collect();
             let obj = if fields.is_empty() {
                 "'{}'::json".to_string()
@@ -4115,8 +4194,13 @@ impl SqlCompiler {
     /// rows grouped by `GROUPING SETS`, one set per grouping plus the empty set for the
     /// connection-wide `stats_cols` (totalCount, aggregates). `GROUPING(...)` tells the sets'
     /// rows apart; each grouping's groups are then aggregated into one JSON array.
+    ///
+    /// A single grouping alone is a plain `GROUP BY`: the form that columnar storage and
+    /// indexes answer themselves (ParadeDB's index, TimescaleDB's columnstore), over ten times
+    /// faster than reading the rows. `first` numbers the groupings' columns (`__g0`).
     fn grouped_stats(
         grouped: &[GroupedAggregates],
+        first: usize,
         stats_cols: &[(String, String)],
         table_alias: &str,
         from: &str,
@@ -4178,7 +4262,12 @@ impl SqlCompiler {
         };
         let all = mask(&[]);
 
-        let mut inner = vec![format!("GROUPING({}) AS \"__set\"", exprs.join(", "))];
+        let plain = grouped.len() == 1 && stats_cols.is_empty();
+        let mut plain_having = String::new();
+        let mut inner = Vec::new();
+        if !plain {
+            inner.push(format!("GROUPING({}) AS \"__set\"", exprs.join(", ")));
+        }
         inner.extend(
             exprs
                 .iter()
@@ -4200,7 +4289,7 @@ impl SqlCompiler {
             .iter()
             .map(|(_, name)| format!("_s.\"{name}\""))
             .collect();
-        for (i, (g, set)) in grouped.iter().zip(&sets).enumerate() {
+        for (i, (g, set)) in (first..).zip(grouped.iter().zip(&sets)) {
             let mut pairs = Vec::new();
             if g.include_keys {
                 let keys: Vec<String> = g
@@ -4236,17 +4325,24 @@ impl SqlCompiler {
                 .iter()
                 .map(|h| Self::having_sql(h, table_alias, params))
                 .collect();
-            let having = if having.is_empty() {
-                "true".to_string()
-            } else {
-                having.join(" AND ")
-            };
             inner.push(format!("{group} AS \"__g{i}\""));
-            inner.push(format!("{having} AS \"__h{i}\""));
+            if plain {
+                if !having.is_empty() {
+                    plain_having = format!(" HAVING {}", having.join(" AND "));
+                }
+            } else if having.is_empty() {
+                inner.push(format!("true AS \"__h{i}\""));
+            } else {
+                inner.push(format!("{} AS \"__h{i}\"", having.join(" AND ")));
+            }
             let order: Vec<String> = set.iter().map(|j| format!("\"__k{j}\"")).collect();
-            let rows = format!("FILTER (WHERE \"__set\" = {} AND \"__h{i}\")", mask(set));
+            let rows = if plain {
+                String::new()
+            } else {
+                format!(" FILTER (WHERE \"__set\" = {} AND \"__h{i}\")", mask(set))
+            };
             outer.push(format!(
-                "coalesce(JSON_ARRAYAGG(\"__g{i}\" ORDER BY {} RETURNING json) {rows}, '[]'::json) AS \"__g{i}\"",
+                "coalesce(JSON_ARRAYAGG(\"__g{i}\" ORDER BY {} RETURNING json){rows}, '[]'::json) AS \"__g{i}\"",
                 order.join(", ")
             ));
             if !g.fill_gaps {
@@ -4256,7 +4352,9 @@ impl SqlCompiler {
             // Missing groups between the first and last are filled in: the groups' keys come
             // along as a second array, parallel to the groups
             let j = set[0];
-            outer.push(format!("JSON_ARRAYAGG(\"__k{j}\" ORDER BY \"__k{j}\" RETURNING json) {rows} AS \"__gk{i}\""));
+            outer.push(format!(
+                "JSON_ARRAYAGG(\"__k{j}\" ORDER BY \"__k{j}\" RETURNING json){rows} AS \"__gk{i}\""
+            ));
             let key = &g.keys[0];
             let ty = key
                 .sql_type
@@ -4283,7 +4381,7 @@ impl SqlCompiler {
                 }
                 _ => String::new(),
             };
-            let empty = Self::empty_group(g, &format!("_ser.k{back}"));
+            let empty = Self::empty_group(g, &format!("_ser.k{back}"), from);
             finals.push(format!(
                 "(SELECT coalesce(JSON_ARRAYAGG(coalesce(_m.g, {empty}) ORDER BY _ser.k RETURNING json), '[]'::json) \
                  FROM (SELECT min(_m0.k) AS lo, max(_m0.k) AS hi FROM (\
@@ -4313,18 +4411,25 @@ impl SqlCompiler {
                 grouping_sets.push(s);
             }
         }
+        let group_by = if plain {
+            format!("{}{plain_having}", exprs.join(", "))
+        } else {
+            format!("GROUPING SETS ({})", grouping_sets.join(", "))
+        };
         format!(
-            "(SELECT {} FROM (SELECT {} FROM (SELECT {} FROM {from}{where_sql} GROUP BY GROUPING SETS ({})) _gs) _s) _stats",
+            "(SELECT {} FROM (SELECT {} FROM (SELECT {} FROM {from}{where_sql} GROUP BY {group_by}) _gs) _s)",
             finals.join(", "),
             outer.join(", "),
-            inner.join(", "),
-            grouping_sets.join(", ")
+            inner.join(", ")
         )
     }
 
     /// A `having` condition on the aggregates of a group, compared as numbers.
     fn having_sql(h: &HavingCondition, table_alias: &str, params: &mut Vec<String>) -> String {
         let expr = match &h.column {
+            _ if h.expression.is_some() => {
+                format!("({})::numeric", h.expression.as_deref().unwrap_or_default())
+            }
             Some(c) => format!("({}({}))::numeric", h.function, col(table_alias, c)),
             None => "count(*)::numeric".to_string(),
         };
@@ -4371,7 +4476,6 @@ impl SqlCompiler {
             }
         }
         let page_limit = limit + 1;
-        let limit_sql = Self::bind_count(params, limit);
         let Ranking {
             cte,
             from,
@@ -4390,6 +4494,57 @@ impl SqlCompiler {
             params,
         );
         let where_sql = Self::where_sql(&where_clauses);
+
+        // Every matching row, counted and grouped: a query each, in the plain form a search
+        // index can answer by itself
+        let mut counts = Vec::new();
+        for key in &selections.total_counts {
+            counts.push(Self::json_pair(
+                key,
+                &format!("(SELECT count(*) FROM {from}{where_sql})"),
+            ));
+        }
+        for aggs in &selections.aggregates {
+            let scan = Scan {
+                from: &from,
+                conditions: &where_clauses,
+                distinct: true,
+            };
+            let pairs = Self::aggregate_pairs(aggs, a, Some(scan), params);
+            let obj = if pairs.is_empty() {
+                "'{}'::json".to_string()
+            } else {
+                Self::json_object(&pairs)
+            };
+            let rows = if Self::reads_rows(aggs, true) {
+                format!(" FROM {from}{where_sql}")
+            } else {
+                String::new()
+            };
+            counts.push(Self::json_pair(
+                &aggs.field_alias,
+                &format!("(SELECT {obj}{rows})"),
+            ));
+        }
+        for g in &selections.grouped {
+            let groups = Self::grouped_stats(
+                std::slice::from_ref(g),
+                0,
+                &[],
+                a,
+                &from,
+                &where_sql,
+                params,
+            );
+            counts.push(Self::json_pair(
+                &g.field_alias,
+                &format!("(SELECT _g.\"__g0\" FROM {groups} _g)"),
+            ));
+        }
+        if !counts.is_empty() && !selections.include_hits && !selections.include_has_more {
+            return format!("(SELECT {})", Self::json_object(&counts));
+        }
+        let limit_sql = Self::bind_count(params, limit);
 
         let mut scope = JoinScope::default();
         let node_obj = Self::row_object(
@@ -4438,6 +4593,7 @@ impl SqlCompiler {
                 &format!("(count(rn) > {limit_sql})"),
             ));
         }
+        pairs.extend(counts);
         if pairs.is_empty() {
             pairs.push(Self::json_pair("__typename", "'SearchResults'"));
         }
@@ -4639,11 +4795,38 @@ impl SqlCompiler {
                 column,
                 query,
                 functions,
+                text: columns,
+                typos,
             } => {
                 let c = col(a, if column.is_empty() { "id" } else { column });
                 let q = text(params, query);
                 let f = quote_ident(functions);
-                where_clauses.push(format!("{c} @@@ {f}.parse({q})"));
+                match typos {
+                    // Any of the words, in any text column
+                    Some(n) => {
+                        let any: Vec<String> = columns
+                            .iter()
+                            .map(|t| format!("{} ||| {q}::pdb.fuzzy({n})", col(a, t)))
+                            .collect();
+                        where_clauses.push(format!("({})", any.join(" OR ")));
+                    }
+                    None => where_clauses.push(format!("{c} @@@ {f}.parse({q})")),
+                }
+                if let Some(h) = highlight.filter(|_| functions == "pdb" && !columns.is_empty()) {
+                    let start = Self::bind_str(params, h.start_sel.clone());
+                    let stop = Self::bind_str(params, h.stop_sel.clone());
+                    // The first column that matches
+                    let snippets: Vec<String> = columns
+                        .iter()
+                        .map(|t| {
+                            format!("{f}.snippet({}, ${start}::text, ${stop}::text)", col(a, t))
+                        })
+                        .collect();
+                    extra.push(format!(
+                        "coalesce({}) AS \"__headline\"",
+                        snippets.join(", ")
+                    ));
+                }
                 (
                     String::new(),
                     format!("{target} {a}"),

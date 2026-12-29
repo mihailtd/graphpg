@@ -114,10 +114,17 @@ const UPDATABLE_INSERT: i32 = 1 << 3;
 const UPDATABLE_DELETE: i32 = 1 << 4;
 
 pub struct CatalogInspector<'a> {
-    client: &'a Client,
+    pub(super) client: &'a Client,
 }
 
 impl<'a> CatalogInspector<'a> {
+    /// The type `oid` names, if an API can return its values.
+    pub(super) async fn type_of_oid(&self, oid: u32) -> Result<Option<PgType>, CatalogError> {
+        let sql = format!("SELECT {TYPE_COLUMNS} FROM pg_type t {TYPE_JOINS} WHERE t.oid = $1");
+        let ty = type_from_row(&self.client.query_one(&sql, &[&oid]).await?, 0);
+        Ok((!matches!(ty, PgType::Other(_) | PgType::Composite(_))).then_some(ty))
+    }
+
     pub fn new(client: &'a Client) -> Self {
         Self { client }
     }
@@ -289,6 +296,7 @@ impl<'a> CatalogInspector<'a> {
         self.inspect_polymorphism(schema_names, catalog).await?;
         detect_many_to_many(catalog);
         self.inspect_search_indexes(schema_names, catalog).await?;
+        self.inspect_metrics(config, catalog).await?;
         Ok(())
     }
 
@@ -367,7 +375,7 @@ impl<'a> CatalogInspector<'a> {
     /// that failed because a concurrent transaction dropped an object it read
     /// ([`is_concurrent_ddl`]) is run again, up to [`CATALOG_ATTEMPTS`] times: each run takes a
     /// new snapshot, which no longer has the dropped object.
-    async fn guarded_query(
+    pub(super) async fn guarded_query(
         &self,
         sql: &str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
@@ -436,8 +444,10 @@ impl<'a> CatalogInspector<'a> {
         }
         let hypertables = self
             .guarded_query(
-                "SELECT hypertable_schema::text, hypertable_name::text, column_name::text, time_interval::text
+                "SELECT hypertable_schema::text, hypertable_name::text, column_name::text, time_interval::text,
+                        coalesce(h.compression_enabled, false)
                  FROM timescaledb_information.dimensions
+                 JOIN timescaledb_information.hypertables h USING (hypertable_schema, hypertable_name)
                  WHERE dimension_number = 1 AND hypertable_schema = ANY($1)",
                 &[&schema_names],
             )
@@ -469,6 +479,7 @@ impl<'a> CatalogInspector<'a> {
                 Timescale::Hypertable {
                     time_column: row.get(2),
                     chunk_interval: row.get(3),
+                    columnstore: row.get(4),
                 },
             );
         }
@@ -670,6 +681,16 @@ impl<'a> CatalogInspector<'a> {
             };
             let at = format!("foreign table `{schema}.{name}` ({wrapper}, server `{server}`)");
             let exposed = t.operations.read || t.operations.list || t.operations.connection;
+            // pg_duckdb's files: none of the advice below applies (they need no user mapping, and
+            // ANALYZE skips them)
+            if wrapper == "duckdb" {
+                if exposed {
+                    warn(AdviceLevel::Warning, format!(
+                        "{at} cannot be served directly: DuckDB runs every statement that reads it, and cannot parse graphpg's, so each request fails. Load it into a table or a materialized view, serve that, and hide this one (`omit: true`)"
+                    ));
+                }
+                continue;
+            }
             let file = matches!(wrapper.as_str(), "file_fdw" | "parquet_fdw");
 
             if t.primary_key.is_empty() && exposed {
@@ -906,6 +927,7 @@ impl<'a> CatalogInspector<'a> {
                 deprecation: None,
                 federation_key: None,
                 federation_shareable: false,
+                metrics: Vec::new(),
             });
         }
 
@@ -1905,7 +1927,9 @@ impl<'a> CatalogInspector<'a> {
               am.amname AS access_method,
               op.opcname AS operator_class,
               pg_get_indexdef(x.indexrelid, 1, true) AS key_expression,
-              n.nspname::text AS table_schema
+              n.nspname::text AS table_schema,
+              ARRAY(SELECT pg_get_indexdef(x.indexrelid, k, true)
+                    FROM generate_series(1, x.indnkeyatts) k ORDER BY k) AS key_expressions
             FROM pg_index x
             JOIN pg_class c ON c.oid = x.indrelid
             JOIN pg_class i ON i.oid = x.indexrelid
@@ -2018,6 +2042,7 @@ impl<'a> CatalogInspector<'a> {
             } else if access_method == "bm25" || access_method == "paradedb" {
                 super::models::SearchIndexKind::Bm25 {
                     functions: bm25_functions.to_string(),
+                    text: indexed_text(&r.get::<_, Vec<String>>(7), table),
                 }
             } else if access_method == "hnsw"
                 || access_method == "ivfflat"
@@ -2487,6 +2512,23 @@ fn sql_identifiers(sql: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The text columns among the keys of a ParadeDB index: columns, or a column with a tokenizer
+/// (`(title::pdb.simple('stemmer=english'))`). `pdb.literal` keys hold whole values to filter
+/// and group by, not words.
+fn indexed_text(keys: &[String], table: &super::models::TableMetadata) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    for key in keys {
+        let name = sql_identifiers(key).into_iter().next().unwrap_or_default();
+        let is_text = table
+            .get_column(&name)
+            .is_some_and(|c| matches!(c.pg_type, PgType::Text | PgType::Varchar));
+        if is_text && !key.contains("pdb.literal") && !columns.contains(&name) {
+            columns.push(name);
+        }
+    }
+    columns
 }
 
 /// Whether two keys have the same columns, in any order (both enforce the same uniqueness).

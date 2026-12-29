@@ -31,6 +31,20 @@ After five executions of a statement, PostgreSQL may switch to a *generic plan*,
 
 The exception is a root connection's `distinctCount`. PostgreSQL computes `count(DISTINCT x)` by sorting the values, in one process. graphpg instead counts the distinct values (`SELECT count(*) FROM (SELECT DISTINCT x ...)`), a hash aggregate that parallel workers share. It costs one more scan, but over 10M rows with `totalCount` it runs in 0.4 s instead of 1.6 s (PostgreSQL 18, 24 cores). Grouped and nested distinct counts keep `count(DISTINCT x)`, which is faster per group. Percentiles (`median`, `percentile`) sort their group's values in one process; on large tables, filter them down, or precompute them in a materialized view.
 
+### Aggregates on columnar storage
+
+A single `groupedAggregates` is a plain `GROUP BY`, which columnar storage and indexes can answer without reading rows. Nothing needs configuring; graphpg uses what the database has:
+
+| Table | 2 million rows, grouped with a count and an average |
+| :--- | :--- |
+| Ordinary table, parallel workers | 62 ms |
+| TimescaleDB columnstore | 4 ms (55 ms in the earlier form) |
+| Search results from a ParadeDB index | 5 ms (70 ms in the earlier form) |
+
+Measured with made-up data on PostgreSQL 18 with 3 to 4 cores. On ordinary tables, several groupings and the totals of one connection still share one scan. On a columnstore they are separate queries, which is faster there.
+
+**pg_duckdb** helps with heavy questions: several distinct counts and a median over 2 million rows took 185 ms instead of 950 ms. graphpg does not switch to it by itself, because DuckDB computes averages in floating point where PostgreSQL is exact, and the same request must not change its answer. It also cannot run graphpg's own statements. Let it fill a table that graphpg serves: see [heavy calculations with pg_duckdb](foreign-data.md#heavy-calculations-over-your-own-tables).
+
 ### Fuzzy search (`pg_trgm`)
 
 | To get | Do this at the database level |

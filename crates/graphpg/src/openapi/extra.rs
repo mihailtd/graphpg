@@ -10,8 +10,8 @@ use crate::catalog::{
 use crate::config::models::Operation;
 use crate::config::Config;
 use crate::server::rest::{
-    check_table_permissions, method_segment, rpc_functions, GLOBAL_SEARCH_RESOURCE, MAX_GROUP_KEYS,
-    REST_PREFIX, RPC_RESOURCE,
+    check_table_permissions, method_segment, rpc_functions, GLOBAL_SEARCH_RESOURCE, MAX_FACETS,
+    MAX_GROUP_KEYS, REST_PREFIX, RPC_RESOURCE,
 };
 use apollo_compiler::ast::Type;
 use apollo_compiler::schema::ExtendedType;
@@ -64,6 +64,28 @@ fn column_list(columns: &[String], description: &str) -> Value {
         "description": description,
         "items": { "type": "string", "enum": columns }
     })
+}
+
+/// The object of a table's metrics, with what each means.
+fn metric_values(table: &TableMetadata) -> Value {
+    let properties: Map<String, Value> = table
+        .metrics
+        .iter()
+        .map(|m| {
+            let mut schema = if m.pg_type.is_numeric() {
+                json!({ "type": ["number", "null"] })
+            } else if m.pg_type == PgType::Bool {
+                json!({ "type": ["boolean", "null"] })
+            } else {
+                json!({})
+            };
+            if let Some(description) = &m.description {
+                schema["description"] = json!(description);
+            }
+            (m.name.clone(), schema)
+        })
+        .collect();
+    json!({ "type": "object", "properties": properties, "additionalProperties": false, "description": "Metrics asked for" })
 }
 
 fn json_content(schema: Value) -> Value {
@@ -192,6 +214,11 @@ impl OpenApiGenerator {
             totals["properties"][function] = schema.clone();
             group["properties"][function] = schema;
         }
+        if !table.metrics.is_empty() {
+            let schema = metric_values(table);
+            totals["properties"]["metrics"] = schema.clone();
+            group["properties"]["metrics"] = schema;
+        }
         schemas.insert(format!("{name}Aggregates"), totals);
         schemas.insert(format!("{name}AggregateGroup"), group);
 
@@ -289,7 +316,20 @@ impl OpenApiGenerator {
                 json!({ "type": "number", "minimum": 0, "maximum": 1 }),
             );
         }
-        properties.insert("having".into(), Self::having_schema(&numeric));
+        if !table.metrics.is_empty() {
+            let names: Vec<String> = table.metrics.iter().map(|m| m.name.clone()).collect();
+            properties.insert(
+                "metrics".into(),
+                column_list(&names, "Metrics of the table to compute"),
+            );
+        }
+        let compared: Vec<String> = table
+            .metrics
+            .iter()
+            .filter(|m| m.pg_type.is_numeric())
+            .map(|m| m.name.clone())
+            .collect();
+        properties.insert("having".into(), Self::having_schema(&numeric, &compared));
         properties.insert("timeZone".into(), json!({ "type": "string", "description": "Time zone dates are truncated in, such as `Europe/Paris`" }));
         properties.insert("binWidth".into(), json!({ "type": "string", "description": "Width of `:binned` groups, an ISO 8601 duration such as `PT15M`" }));
         properties.insert("binOrigin".into(), json!({ "type": "string", "format": "date-time", "description": "Where `:binned` groups start" }));
@@ -297,7 +337,7 @@ impl OpenApiGenerator {
         Value::Object(properties)
     }
 
-    fn having_schema(numeric: &[String]) -> Value {
+    fn having_schema(numeric: &[String], metrics: &[String]) -> Value {
         let comparison = |ty: &str| {
             json!({
                 "type": "object",
@@ -317,6 +357,14 @@ impl OpenApiGenerator {
         properties.insert("count".into(), comparison("integer"));
         for function in ["sum", "avg", "min", "max"] {
             properties.insert(function.into(), by_column.clone());
+        }
+        if !metrics.is_empty() {
+            let compared: BTreeMap<&String, Value> =
+                metrics.iter().map(|m| (m, comparison("number"))).collect();
+            properties.insert(
+                "metrics".into(),
+                json!({ "type": "object", "properties": compared, "additionalProperties": false }),
+            );
         }
         json!({
             "type": "object",
@@ -419,11 +467,26 @@ impl OpenApiGenerator {
                     json!({ "type": "array", "items": { "type": "string", "enum": relations } }),
                 );
             }
-            if method == crate::catalog::SearchMethod::FullText {
+            let highlights = method == crate::catalog::SearchMethod::FullText
+                || (method == crate::catalog::SearchMethod::Bm25 && catalog.bm25_typos(table));
+            // What every match, not only the hits, can be counted by
+            let counted = table.operations.connection && method.matches_rows();
+            if counted {
+                properties.insert("total".into(), json!({ "type": "boolean", "description": "Count every matching row: `total` of the response" }));
+                properties.insert(
+                    "facets".into(),
+                    json!({
+                        "type": "array", "maxItems": MAX_FACETS,
+                        "description": "Count the matching rows by each of these values (for filters such as `Shoes (12)`): a column, or `column:unit` for dates",
+                        "items": { "type": "string", "enum": group_values(table).into_iter().filter(|g| !g.ends_with(":binned")).collect::<Vec<_>>() }
+                    }),
+                );
+            }
+            if highlights {
                 properties.insert(
                     "highlight".into(),
                     json!({
-                        "description": "Mark the words that matched in the text of the document (`ts_headline`): the hits then have a `highlight`. `true` for the defaults",
+                        "description": "Mark the words that matched in the text of the document: the hits then have a `highlight`. `true` for the defaults",
                         "oneOf": [
                             { "type": "boolean" },
                             {
@@ -443,13 +506,29 @@ impl OpenApiGenerator {
             }
             let mut hit_properties =
                 json!({ "score": { "type": "number" }, "row": schema_ref(name) });
-            if method == crate::catalog::SearchMethod::FullText {
+            if highlights {
                 hit_properties["highlight"] = json!({ "type": ["string", "null"], "description": "The matching fragments, the words marked (with `highlight`)" });
             }
             if method == crate::catalog::SearchMethod::Nearest {
                 hit_properties["distance"] =
                     json!({ "type": "number", "description": "Distance from `near`" });
             }
+            let (total, facets) = if counted {
+                (
+                    json!({ "type": "integer", "description": "Number of matching rows (with `total`)" }),
+                    json!({
+                        "type": "object",
+                        "description": "With `facets`: the matching rows of each value, by facet",
+                        "additionalProperties": { "type": "array", "items": {
+                            "type": "object",
+                            "properties": { "value": {}, "count": { "type": "integer" } },
+                            "required": ["value", "count"]
+                        } }
+                    }),
+                )
+            } else {
+                (json!(false), json!(false))
+            };
             let mut body = json!({
                 "type": "object",
                 "description": format!("A `{segment}` search of `{name}`: the arguments of the GraphQL field `{root}`, `first`, `filter` to scope the matches and `fields`"),
@@ -476,7 +555,9 @@ impl OpenApiGenerator {
                                     "properties": hit_properties,
                                     "required": ["score", "row"]
                                 } },
-                                "hasMore": { "type": "boolean" }
+                                "hasMore": { "type": "boolean" },
+                                "total": total,
+                                "facets": facets
                             },
                             "required": ["hits", "hasMore"]
                         }))

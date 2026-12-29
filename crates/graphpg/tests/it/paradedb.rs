@@ -20,7 +20,7 @@ use tower::ServiceExt;
 
 async fn setup(schema: &str, yaml: &str) -> Option<(axum::Router, DatabaseCatalog)> {
     let Ok(url) = std::env::var("PARADEDB_DATABASE_URL") else {
-        eprintln!("SKIPPED: set PARADEDB_DATABASE_URL to a PostgreSQL with pg_search (docker.io/paradedb/paradedb:0.28.4-pg18)");
+        eprintln!("SKIPPED: set PARADEDB_DATABASE_URL to a PostgreSQL with pg_search (docker.io/paradedb/paradedb:0.28.5-pg18)");
         return None;
     };
     let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
@@ -128,14 +128,15 @@ async fn paradedb_and_bm25_indexes_are_searched_with_bm25() {
         .filter(|i| matches!(i.kind, SearchIndexKind::Bm25 { .. }))
         .map(|i| (i.index_name.as_str(), i.access_method.as_str(), &i.kind))
         .collect();
-    let pdb = SearchIndexKind::Bm25 {
+    let pdb = |text: &[&str]| SearchIndexKind::Bm25 {
         functions: "pdb".to_string(),
+        text: text.iter().map(|t| t.to_string()).collect(),
     };
     assert_eq!(
         kinds,
         [
-            ("articles_search", "paradedb", &pdb),
-            ("notes_search", "bm25", &pdb)
+            ("articles_search", "paradedb", &pdb(&["title", "body"])),
+            ("notes_search", "bm25", &pdb(&["text"]))
         ],
         "{kinds:?}"
     );
@@ -241,4 +242,128 @@ async fn the_paradedb_integration_can_be_switched_off() {
         .any(|i| matches!(i.kind, SearchIndexKind::Bm25 { .. })));
     let reply = graphql(&app, "{ articlesBm25Search(query: \"shoes\") { hasMore } }").await;
     assert!(reply.get("errors").is_some(), "{reply}");
+}
+
+/// Counts and groups of a search are answered by ParadeDB's index (`ParadeDB Aggregate Scan`),
+/// under row-level security too, and equal what plain SQL counts.
+#[tokio::test]
+async fn matches_are_counted_highlighted_and_found_with_typos() {
+    let Some((app, catalog)) = setup("paradedb_facets", "").await else {
+        return;
+    };
+    let url = std::env::var("PARADEDB_DATABASE_URL").unwrap();
+    let (db, connection) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    db.batch_execute(
+        "DROP INDEX paradedb_facets.articles_search;
+         INSERT INTO paradedb_facets.articles SELECT g, 1 + g % 2, 'Item ' || g, (ARRAY['old shoes','new boots','red hats'])[1 + g % 3], '[1,1,1]' FROM generate_series(10, 3009) g;
+         CREATE INDEX articles_search ON paradedb_facets.articles USING paradedb (id, (title::pdb.simple('stemmer=english')), body, forum_id);
+         ANALYZE paradedb_facets.articles;
+         DO $$ BEGIN CREATE ROLE facets_reader; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
+         GRANT USAGE ON SCHEMA paradedb_facets TO facets_reader;
+         GRANT SELECT ON paradedb_facets.articles TO facets_reader;
+         ALTER TABLE paradedb_facets.articles ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY one_forum ON paradedb_facets.articles TO facets_reader USING (forum_id = 1);",
+    )
+    .await
+    .unwrap();
+
+    let reply = graphql(
+        &app,
+        r#"{ articlesBm25Search(query: "shoes", first: 2) {
+              hits { highlight(startSel: "[", stopSel: "]") node { body } } totalCount
+              aggregates { max { id } }
+              groupedAggregates(groupBy: [FORUM_ID]) { keys count } }
+            wrong: articlesBm25Search(query: "shoos") { totalCount }
+            typos: articlesBm25Search(query: "shoos", typos: 1) { totalCount hits { score } } }"#,
+    )
+    .await;
+    assert!(reply.get("errors").is_none(), "{reply}");
+    let found = &reply["data"]["articlesBm25Search"];
+    let counted = db
+        .query(
+            "SELECT forum_id, count(*), max(id) FROM paradedb_facets.articles WHERE title ~* 'shoe' OR body ~* 'shoes' GROUP BY 1 ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let (mut total, mut max, mut groups) = (0, 0, Vec::new());
+    for row in counted {
+        let (forum, n, id): (i32, i64, i32) = (row.get(0), row.get(1), row.get(2));
+        total += n;
+        max = max.max(id);
+        groups.push(json!({ "keys": [forum], "count": n }));
+    }
+    assert_eq!(found["totalCount"], json!(total));
+    assert_eq!(found["aggregates"]["max"]["id"], json!(max));
+    assert_eq!(found["groupedAggregates"], json!(groups));
+    assert_eq!(found["hits"].as_array().unwrap().len(), 2);
+    let marked = found["hits"][0]["highlight"].as_str().unwrap();
+    assert!(marked.to_lowercase().contains("[shoe"), "{found}");
+    assert_eq!(reply["data"]["wrong"]["totalCount"], json!(0));
+    assert_eq!(reply["data"]["typos"]["totalCount"], json!(total));
+
+    let refused = graphql(
+        &app,
+        "{ articlesBm25Search(query: \"x\", typos: 9) { hasMore } }",
+    )
+    .await;
+    assert!(refused.to_string().contains("must be 1 or 2"), "{refused}");
+    let ranked = graphql(
+        &app,
+        "{ articlesSemanticSearch(vector: [1,0,0]) { totalCount } }",
+    )
+    .await;
+    assert!(ranked.to_string().contains("ranks rows"), "{ranked}");
+
+    let rest = call(
+        &app,
+        "/rest/articles/search/bm25",
+        json!({ "query": "shoos", "typos": 1, "first": 1, "total": true, "facets": ["forumId"], "highlight": true }),
+    )
+    .await;
+    assert_eq!(rest["total"], json!(total), "{rest}");
+    assert_eq!(
+        rest["facets"]["forumId"].as_array().unwrap().len(),
+        2,
+        "{rest}"
+    );
+
+    // The index answers the grouping by itself, and the policy holds in it
+    let field = graphpg::planner::RequestField::new("articlesBm25Search")
+        .with_argument("query", json!("shoes"))
+        .with_children(vec![
+            graphpg::planner::RequestField::new("totalCount"),
+            graphpg::planner::RequestField::new("groupedAggregates")
+                .with_argument("groupBy", json!(["FORUM_ID"]))
+                .with_children(vec![
+                    graphpg::planner::RequestField::new("keys"),
+                    graphpg::planner::RequestField::new("count"),
+                ]),
+        ]);
+    let plan = graphpg::planner::QueryPlanner::new(&catalog, "paradedb_facets")
+        .plan_request(&graphpg::planner::RequestOperation::query(vec![field]))
+        .unwrap();
+    let query = graphpg::compiler::SqlCompiler::compile(&plan);
+    db.batch_execute("SET ROLE facets_reader").await.unwrap();
+    let explained: Vec<String> = db
+        .query(&format!("EXPLAIN (COSTS OFF) {}", query.sql), &[&"shoes"])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let scans = explained
+        .iter()
+        .filter(|l| l.contains("ParadeDB Aggregate Scan"))
+        .count();
+    assert_eq!(scans, 2, "{}\n{}", query.sql, explained.join("\n"));
+    let seen: Value = db.query_one(&query.sql, &[&"shoes"]).await.unwrap().get(0);
+    assert_eq!(
+        seen["articlesBm25Search"]["groupedAggregates"],
+        json!([groups[0]]),
+        "{seen}"
+    );
 }

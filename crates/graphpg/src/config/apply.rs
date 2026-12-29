@@ -91,6 +91,11 @@ fn table_index(
     )
 }
 
+/// Position of the relation an `entities` key names.
+pub fn entity_table(catalog: &DatabaseCatalog, config: &Config, name: &str) -> Option<usize> {
+    table_index(catalog, config, name, RELATION).ok()
+}
+
 /// The relation an `entities` key names.
 fn find_table<'c>(
     catalog: &'c DatabaseCatalog,

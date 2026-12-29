@@ -24,7 +24,7 @@ Run the published container image against your own database:
 ```bash
 docker run --rm -p 4000:4000 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
-  ghcr.io/mihailtd/graphpg:1.8.0 --mode dev
+  ghcr.io/mihailtd/graphpg:1.9.0 --mode dev
 ```
 
 The image is a static binary on `distroless/static` (about 27 MB with the embedded GraphiQL and Scalar UIs, no shell, non-root, signed with Sigstore). See [running in a container](docs/configuration.md#running-in-a-container).
@@ -79,6 +79,7 @@ Read the [PostgreSQL 19 guide](docs/postgresql-19.md) and check extension readin
 ## What it generates
 
 - **Types, relations and lookups** from tables, views, foreign keys (composite ones too), unique keys and many-to-many junction tables; Relay connections with keyset pagination, `node(id:)` and global IDs.
+- **Shared metrics**: define *revenue* or *no-show rate* [once, in SQL](docs/metrics.md), and GraphQL, REST and AI agents serve the same number. Search results come with filter counts.
 - **Filtering, ordering and aggregates**, including filters across relations (`some` / `every` / `none`), grouped aggregates, and ordering by related columns.
 - **Mutations**: create, update, delete, upsert, bulk, and nested writes across relations, in one transaction. Constraint violations come back as typed error codes derived from the constraint (`EMAIL_TAKEN`, `AUTHOR_NOT_FOUND`).
 - **A REST API** at `/rest`: lists with typed filters, ordering, keyset pagination and embedding; single-row reads and writes with `ETag` / `If-Match`; nested writes and bulk creates; aggregates and grouped aggregates; functions at `/rest/rpc/…`; search endpoints; RFC 9457 `problem+json` errors with the same typed codes. It is described by an **OpenAPI 3.1** document (typed parameters, nested-write bodies) and a bundled Scalar reference. See the [REST API guide](docs/rest-api.md) and the [comparison with PostgREST](docs/comparison.md#compared-with-postgrest).

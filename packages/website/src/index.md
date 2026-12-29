@@ -507,7 +507,7 @@ board:
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.8.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.9.0 --mode dev
 ```
 
 :::

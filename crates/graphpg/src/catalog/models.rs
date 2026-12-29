@@ -902,6 +902,9 @@ pub enum Timescale {
     Hypertable {
         time_column: String,
         chunk_interval: Option<String>,
+        /// Its columnstore (compression) is on.
+        #[serde(default)]
+        columnstore: bool,
     },
     /// A continuous aggregate: a view over a materialization kept by refresh policies; with
     /// `materialized_only` it shows only what is materialized, else recent rows too.
@@ -958,6 +961,21 @@ pub struct TableMetadata {
     /// Mark entity as @shareable in Apollo Federation.
     #[serde(default)]
     pub federation_shareable: bool,
+    /// Metrics defined over the table's rows (`@metric`, or `metrics` in the config).
+    #[serde(default)]
+    pub metrics: Vec<MetricMetadata>,
+}
+
+/// A shared metric: an aggregate expression over a table's rows, served next to the built-in
+/// aggregates (see [`super::metrics`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricMetadata {
+    /// Its field name in every API.
+    pub name: String,
+    /// The aggregate expression, over the table's columns (unqualified).
+    pub sql: String,
+    pub description: Option<String>,
+    pub pg_type: PgType,
 }
 
 /// The key of a table with a PostgreSQL 18 temporal key (`PRIMARY KEY (id, valid_at
@@ -971,6 +989,10 @@ pub struct PeriodKey {
 }
 
 impl TableMetadata {
+    pub fn metric(&self, name: &str) -> Option<&MetricMetadata> {
+        self.metrics.iter().find(|m| m.name == name)
+    }
+
     pub fn get_column(&self, name: &str) -> Option<&ColumnMetadata> {
         self.columns.iter().find(|c| c.name == name)
     }
@@ -1469,6 +1491,9 @@ pub enum SearchIndexKind {
         /// Schema of the search functions used (`parse`, `score`): `pdb` where the installed
         /// pg_search has them there (its current API), else `paradedb` (older versions).
         functions: String,
+        /// The text columns it indexes, in its order: highlighted, and searched with typos.
+        #[serde(default)]
+        text: Vec<String>,
     },
     /// A `tsvector` document: a column, or the expression of an expression index
     /// (`to_tsvector('english', title || ' ' || body)`).
@@ -1517,6 +1542,11 @@ pub enum SearchMethod {
 }
 
 impl SearchMethod {
+    /// Whether a search selects rows (which can be counted), rather than only ranking them.
+    pub fn matches_rows(self) -> bool {
+        !matches!(self, Self::Semantic | Self::Hybrid)
+    }
+
     pub const ALL: [SearchMethod; 6] = [
         Self::Fuzzy,
         Self::Semantic,
@@ -2906,6 +2936,7 @@ impl DatabaseCatalog {
             Some(Timescale::Hypertable {
                 time_column,
                 chunk_interval,
+                ..
             }) => {
                 let field = table
                     .get_column(time_column)
@@ -3426,6 +3457,8 @@ impl DatabaseCatalog {
             "AggregateGroup",
             "HavingInput",
             "HavingNumbersInput",
+            "HavingMetricsInput",
+            "MetricsAggregate",
             "ToOneUpdateInput",
             "ToManyUpdateInput",
             "ErrorCode",
@@ -3474,6 +3507,17 @@ impl DatabaseCatalog {
             names.insert(a.union_name.clone());
         }
         names
+    }
+
+    /// Whether a table's BM25 searches highlight and tolerate typos: ParadeDB's current
+    /// functions (`pdb`), and an index over an exposed text column.
+    pub fn bm25_typos(&self, table: &TableMetadata) -> bool {
+        self.bm25_indexes_for_table(&table.schema, &table.name)
+            .iter()
+            .any(|i| {
+                matches!(&i.kind, SearchIndexKind::Bm25 { functions, text } if functions == "pdb"
+                    && text.iter().any(|c| table.get_column(c).is_some_and(|c| !c.omit)))
+            })
     }
 
     /// Column a search index searches, if it is exposed (hidden columns are not searchable).
@@ -4070,6 +4114,11 @@ pub struct CommentHints {
     pub not_null: bool,
     /// `@mcp` or `@mcp <description>`: expose an annotated SQL function as a typed MCP tool.
     pub mcp: Option<String>,
+    /// `@metric <name>: <aggregate expression> [-- <description>]`, one line each. Their
+    /// types are found when the schema is read.
+    pub metrics: Vec<MetricMetadata>,
+    /// `@metric` lines that are not `<name>: <expression>`.
+    pub bad_metrics: Vec<String>,
 }
 
 impl CommentHints {
@@ -4104,6 +4153,11 @@ impl CommentHints {
                 .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
             {
                 hints.mcp = Some(rest.trim().to_string());
+            } else if let Some(metric) = trimmed.strip_prefix("@metric ") {
+                match super::metrics::parse_hint(metric) {
+                    Some(metric) => hints.metrics.push(metric),
+                    None => hints.bad_metrics.push(metric.trim().to_string()),
+                }
             } else if let Some(columns) = trimmed.strip_prefix("@primaryKey ") {
                 hints.primary_key = columns
                     .split(|c: char| c == ',' || c.is_whitespace())
