@@ -306,7 +306,7 @@ curl -X POST http://localhost:4000/mcp \
 
 :::
 
-<p>Read the <a href="./docs/ai-agents#built-in-mcp-server-mcp">Built-in MCP guide →</a> (or <a href="./docs/ai-agents#mcp-tools-through-apollo-mcp-server">Apollo MCP Server</a> for federated routers)</p>
+<p>Read the <a href="./docs/ai-agents#built-in-mcp-server-mcp">Built-in MCP guide →</a> (or <a href="./docs/ai-agents#mcp-tools-through-apollo-mcp-server-federated-gateways">Apollo MCP Server</a> for federated routers)</p>
 
 </section>
 
@@ -449,7 +449,7 @@ curl 'localhost:4000/rest/rpc/popular_tags'
   </div>
   <div class="capability">
     <h3>Background worker</h3>
-    <p>Companion <code>graphpg-worker</code> binary on <code>apalis-postgres</code>: SQL and webhook targets, debouncing, bulk enqueue, dynamic pausing and embedded <code>apalis-board</code> with OIDC SSO.</p>
+    <p>Durable jobs, schedules and workflows from PostgreSQL alone, with a web UI: a visual editor, approvals, replay, single sign-on and the logs of all containers.</p>
   </div>
 </div>
 
@@ -459,9 +459,14 @@ curl 'localhost:4000/rest/rpc/popular_tags'
 
 <p class="eyebrow">Background jobs</p>
 
-## Durable job queues from PostgreSQL alone
+## Jobs and workflows from PostgreSQL alone
 
-Run `graphpg-worker` alongside graphpg when you need named queues, delayed workflows, debounced job keys, direct SQL targets, dynamic tenant/target pausing and an operational UI without adding Redis or RabbitMQ. Enqueue, cancel and reschedule atomically inside the database transaction.
+Run `graphpg-worker` next to graphpg for background jobs, schedules and workflows, without Redis or RabbitMQ. Add a job in SQL, in the transaction of your change. Build workflows in the browser or as YAML: call graphpg and other APIs, branch, wait for an approval, send emails, store files. The UI shows every run with the result of each step, and people sign in with a password or your single sign-on.
+
+<figure class="home-figure home-figure-wide">
+  <a href="./docs/worker-workflows"><img src="/worker/editor.webp" alt="The workflow editor of graphpg-worker: an order is loaded, large ones wait for an approval by email, then it is confirmed or cancelled; a panel shows the GraphQL mutation of the selected step" loading="lazy" width="2040" height="1230"></a>
+  <figcaption>The workflow of the <a href="./docs/worker-workflows#try-it-orders-that-need-an-approval">orders example</a>, which starts with one <code>docker compose up</code>.</figcaption>
+</figure>
 
 ::: code-group
 
@@ -490,23 +495,28 @@ worker:
       secret: ${WORKER_WEBHOOK_SECRET}
 
 board:
-  listen: 127.0.0.1:8081
+  enabled: true
+  public_url: https://jobs.example.com
   auth:
-    oidc:
+    oauth:                      # single sign-on; or a username and password
       issuer: https://auth.example.com
-      audience: graphpg-worker-board
+      client_id: "123456"
 ```
 
 ```bash [Docker]
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.6.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.8.0 --mode dev
 ```
 
 :::
 
-<p>Read the <a href="./docs/worker">Background worker guide →</a> or compare with <a href="./docs/comparison#background-workers-graphpg-worker-graphile-worker-and-hasura">graphile-worker and Hasura →</a></p>
+### A patient cancels, the practice gets an email
+
+Row-Level Security decides what a person may change, and a change can start a workflow. So a patient who may only delete their own appointments can only cancel those, and each time the practice is told. That takes a policy in SQL and a workflow made in the browser, and no code of your own. [See the example →](./docs/worker-workflows#example-a-patient-cancels-an-appointment)
+
+<p>Read the <a href="./docs/worker">worker guides →</a>, try a <a href="./docs/worker-workflows">workflow →</a>, or compare with <a href="./docs/comparison#background-workers-graphpg-worker-graphile-worker-and-hasura">graphile-worker and Hasura →</a></p>
 
 </section>
 
@@ -540,6 +550,37 @@ graphpg covers the ground of PostGraphile and Hasura on the GraphQL side and Pos
 | REST | Yes, described by OpenAPI 3.1 | No | From saved queries | Yes, described by OpenAPI 2.0 |
 | Schema from | Catalogs, optional YAML | Catalogs, smart comments, plugins | Metadata | Catalogs |
 | Authorization | RLS with token claims; schema pruned by `GRANT` | RLS through `pgSettings` | Role permissions in metadata | RLS with JWT claims |
+
+</section>
+
+<section class="home-section">
+
+<p class="eyebrow">In production</p>
+
+## Innovi Care runs on the whole stack
+
+[Innovi Care](https://innovi.care) is a platform for medical practices and their patients, in eight languages: scheduling, client dossiers, intake forms, and a portal where patients see their own history. It is a complex application, with sensitive data and many kinds of users, and it is built on graphpg throughout:
+
+<div class="capabilities">
+  <div class="capability">
+    <h3>One API from the schema</h3>
+    <p>Practices and patients work on the same database, through the API that graphpg generates from it.</p>
+  </div>
+  <div class="capability">
+    <h3>Permissions in the database</h3>
+    <p>Row-Level Security decides who sees and changes which record, whether they use a screen or ask the assistant.</p>
+  </div>
+  <div class="capability">
+    <h3>An assistant with your rights</h3>
+    <p>It searches the schema and queries with the token of the person who asks. <a href="./docs/ai-agents#worked-example-an-assistant-inside-an-application">How it works →</a></p>
+  </div>
+  <div class="capability">
+    <h3>Live and in the background</h3>
+    <p>Subscriptions keep screens up to date, and <code>graphpg-worker</code> runs the jobs and schedules.</p>
+  </div>
+</div>
+
+<p><a href="https://innovi.care">Visit Innovi Care →</a></p>
 
 </section>
 

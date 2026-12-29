@@ -1,0 +1,61 @@
+# Large orders wait for a person, small ones go through. Send it to the worker with:
+#   curl -X PUT http://localhost:8081/api/v1/graphpg/workflows/order_approval \
+#     -H 'content-type: application/yaml' --data-binary @order_approval.yaml
+queue: orders
+description: Orders over 1,000 need an approval within 3 days
+inputs:
+  - { name: reference, required: true, description: "Of the order, such as P-1001" }
+steps:
+  - name: order
+    kind: graphql
+    query: |
+      query Order($reference: String!) {
+        orderByReference(reference: $reference) {
+          reference
+          total
+          customer { name email }
+        }
+      }
+    variables: "{ reference: .payload.reference }"
+
+  - name: large
+    kind: if
+    condition: .steps.order.orderByReference.total > 1000
+
+  - name: ask
+    kind: email
+    needs: [large.yes]
+    to: '"manager@example.com"'
+    subject: "Please approve order {{ payload.reference }}"
+    text: "{{ steps.order.orderByReference.customer.name }} ordered for {{ steps.order.orderByReference.total }}."
+
+  - name: approval
+    kind: wait
+    needs: [ask]
+    signal: '"approved:" + .payload.reference'
+    timeout: 3d
+
+  - name: confirm
+    kind: graphql
+    needs: [large.no, approval.received]
+    query: |
+      mutation Confirm($reference: String!) {
+        updateOrderByReference(reference: $reference, input: { status: CONFIRMED }) { order { status } }
+      }
+    variables: "{ reference: .payload.reference }"
+
+  - name: thanks
+    kind: email
+    needs: [confirm]
+    to: .steps.order.orderByReference.customer.email
+    subject: "Your order {{ payload.reference }} is confirmed"
+    text: "Hello {{ steps.order.orderByReference.customer.name }}, thank you for your order."
+
+  - name: cancel
+    kind: graphql
+    needs: [approval.timeout]
+    query: |
+      mutation Cancel($reference: String!) {
+        updateOrderByReference(reference: $reference, input: { status: CANCELLED }) { order { status } }
+      }
+    variables: "{ reference: .payload.reference }"

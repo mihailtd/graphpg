@@ -745,6 +745,27 @@ dialog label.switch {
   border: 0;
 }
 
+.checks {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.column {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.column code {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .row,
 .input-row,
 .query-start {

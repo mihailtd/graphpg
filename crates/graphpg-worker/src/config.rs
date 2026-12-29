@@ -464,6 +464,8 @@ pub struct WorkflowDefinition {
     pub inputs: Vec<InputConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<WorkflowSchedule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_change: Option<ChangeTrigger>,
     pub steps: Vec<StepConfig>,
     /// Whether the results of the steps stay in the database once the run succeeds.
     #[serde(default = "default_true")]
@@ -504,6 +506,33 @@ pub struct InputConfig {
     pub default: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// Has a workflow run for each row of a table that changes, with the change as its payload.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeTrigger {
+    /// `schema.table`, or `table`.
+    pub table: String,
+    #[serde(default = "Operation::all")]
+    pub operations: Vec<Operation>,
+    /// Updates count only when one of these columns changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Operation {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl Operation {
+    fn all() -> Vec<Self> {
+        vec![Self::Insert, Self::Update, Self::Delete]
+    }
 }
 
 /// When a workflow runs by itself.
@@ -1384,6 +1413,23 @@ impl WorkerConfig {
             }
             if let Err(err) = workflow.payload(schedule.payload.clone()) {
                 fail(None, "schedule.payload", err);
+            }
+        }
+        if let Some(change) = &workflow.on_change {
+            if self.worker.install == InstallMode::Manual {
+                let message = "needs `worker.install: auto`, which makes the triggers";
+                fail(None, "on_change", message.into());
+            }
+            if change.operations.is_empty() {
+                fail(None, "on_change.operations", "name at least one".into());
+            }
+            if !change.columns.is_empty() && !change.operations.contains(&Operation::Update) {
+                let message = "are for updates, which do not start this workflow";
+                fail(None, "on_change.columns", message.into());
+            }
+            if !workflow.inputs.is_empty() {
+                let message = "a workflow that changes start gets the change, not inputs";
+                fail(None, "inputs", message.into());
             }
         }
         let mut names = std::collections::HashSet::new();

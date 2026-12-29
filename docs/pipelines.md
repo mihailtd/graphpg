@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 1. **verify-tag** (tags only) refuses a tag that is not on `main` or whose version differs from `Cargo.toml`.
-2. **plan** chooses the platforms: `linux/amd64` always, and `linux/arm64` when the repository is public (arm64 runners are free for public repositories only). `main` builds the same platforms as a release, so a tag can promote its images.
+2. **plan** chooses the platforms: `linux/amd64`, and `linux/arm64` when the repository variable `ARM_RUNS_ON` names a runner for it (`gh variable set ARM_RUNS_ON --body '"ubuntu-24.04-arm"'`; GitHub's are free for public repositories). It is not set: releases up to 1.7.0 have an arm64 image, later ones do not. `main` builds the same platforms as a release, so a tag can promote its images.
 3. **promote** (tags only) skips the test and build when `main`'s Publish run already did them for the tagged commit. It waits for that run (up to 40 minutes) and takes its per-platform images only if the run succeeded, the images are signed by this workflow on `main`, labelled with the commit, exactly the planned platforms, and still pass a Trivy scan. Otherwise the tag is tested and built itself, as below; nothing fails.
 4. **CI** must pass (on `main`, and on a tag that was not promoted). Nothing below runs if it fails.
 5. **build** builds one image per platform on a native runner and pushes it by digest, without a tag. The image is scanned with Trivy for fixable HIGH and CRITICAL vulnerabilities before any tag exists; a finding fails the run and nothing is tagged.
@@ -60,7 +60,9 @@ Tags: `main` gets `:edge` and `:sha-<short hash>`. A release tag `vX.Y.Z` gets `
 
 ### Container build caching
 
-The Dockerfile compiles dependencies in their own layer, against stand-in sources, before copying the real source. That layer changes only when `Cargo.toml` or `Cargo.lock` does, and the GitHub Actions layer cache (`cache-from`/`cache-to type=gha`) keeps it between runs, so a source-only change recompiles just the `graphpg` crate instead of every dependency.
+The Dockerfile compiles dependencies in their own layer, against stand-in sources, before copying the real source. That layer gets the manifests without the project's version, so it changes only when a dependency does: a source change or a release recompiles just this project's crates.
+
+Self-hosted runners keep the layers on their own disk: the builder has a fixed name and `keep-state`, and drops what it used longest ago above 15 GB. GitHub-hosted runners start empty and use the GitHub Actions layer cache instead (`cache-from`/`cache-to type=gha`).
 
 ## Website (`pages.yml` and Cloudflare Workers)
 

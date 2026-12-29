@@ -68,7 +68,7 @@ curl -X PUT 'localhost:4000/rest/tags?conflict=slug&resolution=select' \
   -d '[{"slug": "existing", "label": "Ignored"}, {"slug": "new", "label": "New"}]'
 ```
 
-See [GraphQL mutations](graphql-api.md#upsert-and-bulk-writes) and [REST writes](rest-api.md#creating-updating-and-deleting).
+See [GraphQL mutations](graphql-api.md#mutations) and [REST writes](rest-api.md#writes-to-a-collection).
 
 On PostgreSQL 18, the same `connectOrCreate` keeps the two-CTE form (`WITH _found AS (SELECT ...), _new AS (INSERT ... WHERE NOT EXISTS (SELECT 1 FROM _found) ...)`), but it now names the same unique key in `ON CONFLICT ("slug") DO NOTHING`. See [what PostgreSQL 18 deployments get too](#what-postgresql-18-deployments-get-too).
 

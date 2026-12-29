@@ -1876,6 +1876,11 @@ impl EventTriggersConfig {
         self.enabled && !(self.triggers.is_empty() && self.schedules.is_empty())
     }
 
+    /// The job trigger `name` adds, if it does not call a webhook.
+    pub fn worker_job(&self, name: &str) -> Option<&WorkerJobConfig> {
+        self.triggers.get(name)?.worker.as_ref()
+    }
+
     /// The webhook of trigger or schedule `name`.
     pub fn webhook(&self, name: &str) -> Option<WebhookConfig> {
         self.triggers
@@ -1919,7 +1924,13 @@ impl EventTriggersConfig {
                     "{path}.columns: only updates are filtered by columns, and `update` is not among its operations"
                 ));
             }
-            problems.extend(t.webhook().problems(&path));
+            match &t.worker {
+                None if t.url.is_empty() => {
+                    problems.push(format!("{path}: set `url`, or `worker` to add a job"));
+                }
+                None => problems.extend(t.webhook().problems(&path)),
+                Some(job) => problems.extend(t.job_problems(job, &path)),
+            }
         }
         for (name, s) in &self.schedules {
             let path = format!("events.schedules.{name}");
@@ -2036,7 +2047,13 @@ pub struct EventTriggerConfig {
     /// Updates raise an event only when one of these columns changes (default: any change).
     #[serde(default)]
     pub columns: Vec<String>,
+    /// The endpoint events are `POST`ed to; or `worker`.
+    #[serde(default)]
     pub url: String,
+    /// Adds a job of `graphpg-worker` for each event, such as a run of a workflow, instead of
+    /// calling `url`.
+    #[serde(default)]
+    pub worker: Option<WorkerJobConfig>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
@@ -2045,6 +2062,24 @@ pub struct EventTriggerConfig {
     pub timeout: Timeout,
     #[serde(default)]
     pub retry: RetryConfig,
+}
+
+/// The job an event adds, with the event as its payload. The worker's functions are in the
+/// database graphpg serves.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerJobConfig {
+    /// The queue of the target.
+    pub queue: String,
+    /// A workflow, or another target of the worker.
+    pub target: String,
+    /// The worker's schema (`worker.schema` of its configuration).
+    #[serde(default = "default_worker_schema")]
+    pub schema: String,
+}
+
+fn default_worker_schema() -> String {
+    "graphpg_worker".to_string()
 }
 
 /// A webhook on a schedule, or for one-off events scheduled from SQL.
@@ -2073,6 +2108,28 @@ pub struct ScheduleConfig {
 }
 
 impl EventTriggerConfig {
+    fn job_problems(&self, job: &WorkerJobConfig, path: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !self.url.is_empty() || !self.headers.is_empty() || self.secret.is_some() {
+            problems.push(format!(
+                "{path}: `url`, `headers` and `secret` are for webhooks, not together with `worker`"
+            ));
+        }
+        for (key, value) in [
+            ("queue", &job.queue),
+            ("target", &job.target),
+            ("schema", &job.schema),
+        ] {
+            if value.trim().is_empty() {
+                problems.push(format!("{path}.worker.{key}: must not be empty"));
+            }
+        }
+        if self.retry.max_attempts == 0 {
+            problems.push(format!("{path}.retry.max_attempts: must be at least 1"));
+        }
+        problems
+    }
+
     pub fn webhook(&self) -> WebhookConfig {
         WebhookConfig {
             url: self.url.clone(),

@@ -3,6 +3,7 @@
 //! A workflow belongs either to the configuration or to the database. Those of the configuration
 //! can be looked at, without the addresses and headers that can hold its secrets.
 
+use crate::changes;
 use crate::config::{
     is_http_url, Problem, StepAction, StepConfig, WorkerConfig, WorkflowDefinition,
 };
@@ -176,6 +177,10 @@ pub async fn check(
     let targets = target_names(pool, config).await?;
     let is_target = |target: &str| target == name || targets.contains(target);
     problems = config.check_workflow(&workflow, is_target);
+    if workflow.on_change.is_some() {
+        let tables = changes::tables(pool, &config.worker.schema, Some(&[&workflow])).await?;
+        problems.extend(changes::problems(&workflow, &tables));
+    }
     if definition.to_string().contains(HIDDEN) {
         problems.push(Problem {
             step: None,
@@ -359,7 +364,9 @@ pub async fn save(
         Some(version) => Base::Version(version),
         None => Base::New,
     };
-    match store::save(pool, &config.worker.schema, name, base, &definition, user).await? {
+    let triggers = changes::of(pool, config, name, &workflow).await?;
+    let schema = &config.worker.schema;
+    match store::save(pool, schema, name, base, &definition, &triggers, user).await? {
         Saved::Version(version) => Ok(version),
         Saved::Conflict(Some(_)) if base == Base::New => Err(Error::Invalid(format!(
             "there is a workflow called `{name}` already"
@@ -383,7 +390,7 @@ pub async fn delete(
     }
 }
 
-/// What the forms offer: names only.
+/// What the forms offer: names, and the tables of the database.
 pub async fn options(pool: &PgPool, config: &WorkerConfig) -> Result<Value, Error> {
     let worker = &config.worker;
     Ok(json!({
@@ -393,6 +400,7 @@ pub async fn options(pool: &PgPool, config: &WorkerConfig) -> Result<Value, Erro
         "graphql": worker.graphql.keys().collect::<Vec<_>>(),
         "http": worker.http.keys().collect::<Vec<_>>(),
         "smtp": worker.smtp.keys().collect::<Vec<_>>(),
+        "tables": changes::tables(pool, &worker.schema, None).await?,
         "s3": worker.s3.keys().collect::<Vec<_>>(),
     }))
 }

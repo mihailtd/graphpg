@@ -1,0 +1,65 @@
+# The queues, what jobs do, and what workflows connect to. The workflow `order_approval` is not here:
+# it is in order_approval.yaml, to be made or changed in the UI.
+worker:
+  queues:
+    orders: { concurrency: 4, timeout: 60s }
+    maintenance: { concurrency: 1 }
+
+  graphql:
+    shop: { url: "${GRAPHQL_URL:-http://graphpg:4000/graphql}" }
+  smtp:
+    mail: { url: "${SMTP_URL:-smtp://mailpit:1025}", from: "Shop <orders@example.com>" }
+
+  targets:
+    # Reads a message of the ordering system and saves it with one nested upsert: sending it again changes nothing.
+    import_order:
+      kind: workflow
+      queue: orders
+      description: Saves an order message with its customer and products
+      inputs:
+        - { name: text, required: true, description: "The message, one record per line" }
+      steps:
+        - name: message
+          kind: parse
+          from: .payload.text
+          format: { type: delimited, separators: ["|"], key_by_first: true }
+        - name: order
+          kind: map
+          expression: |
+            .steps.message as $m | {
+              reference: $m.ORD[0][1],
+              total: ([$m.LIN[] | (.[4] | tonumber) * (.[5] | tonumber)] | add),
+              customer: {
+                create: { code: $m.CUS[0][1], name: $m.CUS[0][2], email: $m.CUS[0][3] },
+                onConflict: { key: "CODE" }
+              },
+              orderLines: {
+                create: [$m.LIN[] | {
+                  position: (.[1] | tonumber), quantity: (.[4] | tonumber), price: (.[5] | tonumber),
+                  product: { create: { sku: .[2], name: .[3] }, onConflict: { key: "SKU" } }
+                }],
+                onConflict: { key: "PRIMARY_KEY" },
+                deleteOthers: true
+              }
+            }
+        - name: save
+          kind: graphql
+          query: |
+            mutation SaveOrder($input: CreateOrderInput!) {
+              createOrder(input: $input, onConflict: { key: REFERENCE }) { order { reference total } }
+            }
+          variables: "{ input: .steps.order }"
+
+    remove_cancelled:
+      kind: sql
+      queue: maintenance
+      statement: "DELETE FROM orders WHERE status = 'cancelled'"
+
+  schedules:
+    nightly_cleanup:
+      cron: "0 3 * * *"
+      timezone: Europe/Vienna
+      target: remove_cancelled
+
+board:
+  listen: 0.0.0.0:8081          # reachable from outside the container; needs a login in production

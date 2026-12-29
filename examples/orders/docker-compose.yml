@@ -1,0 +1,42 @@
+# PostgreSQL 18 with a small shop, graphpg in front of it, graphpg-worker, and a mailbox that catches every email.
+#   docker compose up
+# Worker UI: http://localhost:8081   GraphiQL: http://localhost:4000/graphiql   Mailbox: http://localhost:8025
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: shop
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d shop"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  graphpg:
+    image: ghcr.io/mihailtd/graphpg:1.8.0
+    command: ["--mode", "dev"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/shop
+    volumes:
+      - ./graphpg.yaml:/app/graphpg.yaml:ro
+    ports: ["4000:4000"]
+
+  worker:
+    image: ghcr.io/mihailtd/graphpg-worker:1.8.0
+    command: ["--mode", "dev"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/shop
+    volumes:
+      - ./graphpg-worker.yaml:/app/graphpg-worker.yaml:ro
+    ports: ["8081:8081"]
+
+  mailpit:
+    image: axllent/mailpit:v1.27
+    ports: ["8025:8025"]

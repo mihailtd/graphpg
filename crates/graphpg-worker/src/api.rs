@@ -132,6 +132,8 @@ pub struct WorkflowOverview {
     pub source: &'static str,
     pub version: Option<i32>,
     pub schedule: Option<String>,
+    /// The table whose changes start it.
+    pub on_change: Option<String>,
     pub queue: String,
     pub paused: bool,
     pub steps: Vec<StepOverview>,
@@ -252,9 +254,10 @@ pub async fn overview(
         queues.entry(name).or_default().paused = Some(pause);
     }
 
-    let counts = sqlx::query(
-        "SELECT job_type, status, count(*) AS total FROM apalis.jobs GROUP BY job_type, status",
-    )
+    let counts = sqlx::query(AssertSqlSafe(format!(
+        "SELECT job_type, {} AS status, count(*) AS total FROM apalis.jobs GROUP BY 1, 2",
+        shown_status(schema, "jobs")
+    )))
     .fetch_all(pool)
     .await?;
     for row in counts {
@@ -375,20 +378,29 @@ fn waiting(schema: &str, jobs: &str) -> String {
     )
 }
 
+/// The status of the job, or `Waiting` for a run that waits: apalis stores that as `Failed`.
+pub(crate) fn shown_status(schema: &str, jobs: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN 'Waiting' ELSE {jobs}.status END",
+        waiting(schema, jobs)
+    )
+}
+
 /// Jobs, newest first: ids are ULIDs, so their order is the order in which jobs were added.
 pub async fn jobs(pool: &PgPool, schema: &str, query: &JobsQuery) -> Result<JobPage, sqlx::Error> {
     let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let set = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
     let sql = format!(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
-                lock_by, done_at, idempotency_key, last_result, {} AS waiting
+                lock_by, done_at, idempotency_key, last_result, {waiting} AS waiting
          FROM apalis.jobs
          WHERE ($1::text IS NULL OR job_type = $1)
-           AND ($2::text IS NULL OR status = $2)
+           AND ($2::text IS NULL OR {status} = $2)
            AND ($3::text IS NULL OR id < $3)
          ORDER BY id DESC
          LIMIT $4",
-        waiting(schema, "jobs")
+        waiting = waiting(schema, "jobs"),
+        status = shown_status(schema, "jobs"),
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(set(&query.queue))
@@ -575,6 +587,7 @@ pub async fn workflows(
                 },
                 version,
                 schedule: workflow.schedule.map(|schedule| schedule.cron),
+                on_change: workflow.on_change.map(|change| change.table),
                 queue: workflow.queue,
                 steps: workflow
                     .steps

@@ -4,7 +4,7 @@
 
 A GraphQL, **REST** and **MCP** server for PostgreSQL. Point it at a database and it serves a GraphQL API, a REST API (described by an OpenAPI 3.1 document) and a Streamable HTTP MCP server generated from the schema: tables, relations, constraints, types, functions and privileges. There is no resolver code to write and no schema to maintain in two places.
 
-For AI work it covers two jobs. **Agents that use your data** get an automatic **built-in Streamable HTTP [MCP server](docs/ai-agents.md#built-in-mcp-server-mcp)** at `/mcp` (`search_schema` BM25 discovery over the SDL, read-only `execute_query`, built-in generic instructions and `graphpg_usage` prompt, plus `@mcp` SQL functions as tools) — or [Apollo MCP Server](docs/ai-agents.md#mcp-tools-through-apollo-mcp-server) for federated routers — alongside vector, BM25 and hybrid search from your indexes, limited to what Row-Level Security lets the agent's token see. **Agents that build applications** get a typed contract to code against: the GraphQL SDL and the OpenAPI document are generated from the database, pinned in CI, and errors carry typed codes. See [AI agents](docs/ai-agents.md) and [end-to-end type safety](docs/type-safety.md).
+For AI work it covers two jobs. **Agents that use your data** get an automatic **built-in Streamable HTTP [MCP server](docs/ai-agents.md#built-in-mcp-server-mcp)** at `/mcp` (`search_schema` BM25 discovery over the SDL, read-only `execute_query`, built-in generic instructions and `graphpg_usage` prompt, plus `@mcp` SQL functions as tools) — or [Apollo MCP Server](docs/ai-agents.md#mcp-tools-through-apollo-mcp-server-federated-gateways) for federated routers — alongside vector, BM25 and hybrid search from your indexes, limited to what Row-Level Security lets the agent's token see. **Agents that build applications** get a typed contract to code against: the GraphQL SDL and the OpenAPI document are generated from the database, pinned in CI, and errors carry typed codes. See [AI agents](docs/ai-agents.md) and [end-to-end type safety](docs/type-safety.md).
 
 graphpg is a single Rust binary. It reads PostgreSQL's catalogs at startup, builds the APIs, and compiles each request into one SQL statement (lateral joins and JSON aggregation, so nested selections don't cause N+1 queries). Both APIs are planned onto the same engine, so they share filters, pagination, nested writes, typed errors, authorization and safety limits.
 
@@ -24,7 +24,7 @@ Run the published container image against your own database:
 ```bash
 docker run --rm -p 4000:4000 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
-  ghcr.io/mihailtd/graphpg:1.7.0 --mode dev
+  ghcr.io/mihailtd/graphpg:1.8.0 --mode dev
 ```
 
 The image is a static binary on `distroless/static` (about 27 MB with the embedded GraphiQL and Scalar UIs, no shell, non-root, signed with Sigstore). See [running in a container](docs/configuration.md#running-in-a-container).
@@ -92,11 +92,15 @@ Read the [PostgreSQL 19 guide](docs/postgresql-19.md) and check extension readin
 - **Built-in MCP server (`/mcp`)**: zero-config automatic Streamable HTTP MCP server with BM25 schema search (`search_schema`), read-only-by-default GraphQL execution (`execute_query`), built-in generic instructions and `graphpg_usage` prompt, `@mcp` SQL functions auto-discovered as typed tools, OAuth 2.0 Bearer auth and PostgreSQL Row-Level Security ([AI agents](docs/ai-agents.md#built-in-mcp-server-mcp)).
 - **Transactional `database.pre_request` hook**: execute a SQL function inside every request transaction after role and JWT settings for dynamic RLS setup or token revocation across GraphQL, REST, `/mcp` and subscriptions.
 - **Event triggers**: signed webhooks on row changes, captured in the change's own transaction, and on cron schedules; at-least-once delivery shared by every instance, with retries and a dead letter ([events](docs/events.md)).
-- **Background worker (`graphpg-worker`)**: companion static binary (`apalis-postgres`, `apalis-cron` and embedded `apalis-board`) for durable named queues, SQL & signed HTTP targets, workflows with a visual editor (GraphQL, HTTP, S3, email, SQL, branches, waiting for signals), `job_key_mode` debouncing/coalescing, bulk `enqueue_many`, dynamic target/queue/flag pausing, cron backfill, Prometheus metrics and OIDC SSO ([worker](docs/worker.md)).
+- **Background worker (`graphpg-worker`)**: a companion binary for durable jobs and schedules in PostgreSQL alone, with a [web UI](docs/worker-ui.md) (password or single sign-on, logs of all containers) and [workflows](docs/worker-workflows.md) made in a visual editor or as YAML: GraphQL, HTTP, SQL, S3 and email steps, branches and approvals. Workflows can start when rows change: with Row-Level Security, a patient who may only cancel their own appointments can only start the email for those, [without code](docs/worker-workflows.md#example-a-patient-cancels-an-appointment). Jobs are added in SQL, in your own transaction, and call SQL functions or signed webhooks ([worker](docs/worker.md)).
 - **Subscriptions (live queries)**, opt-in: any query field as a `subscription`, its result sent again when it changes, under Row-Level Security; over WebSocket (`graphql-transport-ws`), SSE and multipart HTTP; batched re-runs on read replicas, nothing installed in the database ([subscriptions](docs/subscriptions.md)).
 - **Apollo Federation v2** subgraph mode, `@defer` / `@stream`, streaming NDJSON/CSV export and `COPY` import, read replicas, OpenTelemetry spans.
 
 Schema design stays in SQL. An optional [`graphpg.yaml`](docs/configuration.md) renames and hides things and declares the keys of views it cannot detect; it is not required.
+
+## Built with graphpg
+
+**[Innovi Care](https://innovi.care)** is a platform for medical practices and their patients, in eight languages, and a complex application on the whole graphpg stack: the generated API, Row-Level Security for every user, live subscriptions, an [AI assistant](docs/ai-agents.md#worked-example-an-assistant-inside-an-application) that acts with the rights of the person who asks, and `graphpg-worker` for jobs and schedules.
 
 ## Documentation
 
@@ -115,8 +119,8 @@ The guides are also published as a website at <https://graphpg.com>.
 | [Federation and RBAC](docs/federation-and-rbac.md) | Apollo Federation subgraphs and schema pruning by role |
 | [Performance](docs/performance.md) | Indexes and settings, replicas |
 | [Observability](docs/observability.md) | Prometheus metrics, OpenTelemetry traces, metrics and logs (OTLP), JSON logs; Grafana LGTM |
-| [Event triggers](docs/events.md) | Webhooks on row changes (captured in the change's transaction) and on schedules: delivery, retries, signatures |
-| [Background worker](docs/worker.md) | Durable PostgreSQL job queues (`graphpg-worker`): SQL `enqueue` / `enqueue_many`, HTTP and SQL targets, cron backfill, dynamic pause, `apalis-board` SSO |
+| [Event triggers](docs/events.md) | Webhooks and workflows on row changes (captured in the change's transaction), and webhooks on schedules: delivery, retries, signatures |
+| [Background worker](docs/worker.md) | `graphpg-worker`: [jobs and schedules](docs/worker-jobs.md), [workflows](docs/worker-workflows.md), the [UI and sign-in](docs/worker-ui.md), [production](docs/worker-deployment.md), [configuration](docs/worker-configuration.md) |
 | [Subscriptions](docs/subscriptions.md) | Live queries: transports, authentication and RLS, what they cost, scaling on replicas, Apollo Router |
 | [Other databases and files](docs/foreign-data.md) | Foreign data wrappers (`postgres_fdw`, `file_fdw`, Parquet, S3): keys, relations, authorization, performance and caveats |
 | [Extending graphpg](docs/extending.md) | Where computed fields, custom operations, side effects, jobs and external logic go, and why there are no plugins |

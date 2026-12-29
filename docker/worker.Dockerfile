@@ -12,11 +12,21 @@ RUN pnpm install --frozen-lockfile --filter @graphpg/worker-ui
 COPY packages/worker-ui packages/worker-ui
 RUN pnpm --filter @graphpg/worker-ui run build
 
+# --- Build: the manifests without the project's version -----------------------------------
+# A release changes the version in Cargo.toml and Cargo.lock and nothing else. The layer that
+# compiles the dependencies gets these copies, so it is reused then too.
+FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS manifests
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+RUN sed -i '/^\[workspace\.package\]/,/^\[/ s/^version = .*/version = "0.0.0"/' Cargo.toml \
+    && sed -i '/^name = "graphpg\(-ui\|-worker\)\?"$/ { n; s/^version = .*/version = "0.0.0"/ }' Cargo.lock
+
 # --- Build: a fully static musl binary for graphpg-worker -------------------------------
 FROM rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev build-base cmake perl
 WORKDIR /src
-COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
+COPY rust-toolchain.toml ./
+COPY --from=manifests /src/Cargo.toml /src/Cargo.lock ./
 COPY crates/graphpg/Cargo.toml crates/graphpg/Cargo.toml
 COPY crates/graphpg-ui/Cargo.toml crates/graphpg-ui/Cargo.toml
 COPY crates/graphpg-worker/Cargo.toml crates/graphpg-worker/Cargo.toml
@@ -30,6 +40,7 @@ RUN mkdir -p crates/graphpg/src crates/graphpg-ui/src crates/graphpg-worker/src 
     && cargo build --release --locked -p graphpg-worker --bin graphpg-worker \
     && rm -rf crates/graphpg/src crates/graphpg-ui/src crates/graphpg-worker/src
 
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY --from=ui /src/crates/graphpg-ui/assets crates/graphpg-ui/assets
 ENV GRAPHPG_REQUIRE_UI=1

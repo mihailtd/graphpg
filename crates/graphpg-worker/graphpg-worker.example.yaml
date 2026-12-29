@@ -2,7 +2,7 @@
 # Generate the matching JSON Schema with: `graphpg-worker schema > graphpg-worker.schema.json`
 # Set `DATABASE_URL` in the environment (never in YAML).
 # Dynamic pauses (`pause_target`, `pause_queue`, `pause_flag`) and SQL enqueue options
-# (`job_key_mode`, `flags`, `enqueue_many`) are documented in `docs/worker.md`.
+# (`job_key_mode`, `flags`, `enqueue_many`) are documented in `docs/worker-jobs.md`.
 database:
   pool_size: 20
 
@@ -93,7 +93,7 @@ worker:
       statement: "SELECT portal.extend_schedule_slots()"
       statement_timeout: 120s
 
-    # A workflow: steps that pass their results on (docs/worker.md, "Workflows").
+    # A workflow: steps that pass their results on (docs/worker-workflows.md).
     # import_contacts:
     #   kind: workflow
     #   queue: imports

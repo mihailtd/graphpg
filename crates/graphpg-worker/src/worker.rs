@@ -1,7 +1,10 @@
 //! Apalis worker monitor, queue workers, cron catch-up, retention cleanup, and HTTP lifecycle.
 
 use crate::api::schedule_job_key;
-use crate::config::{normalize_cron, CatchUp, Mode, QueueConfig, RetryConfig, WorkerConfig};
+use crate::changes;
+use crate::config::{
+    normalize_cron, CatchUp, InstallMode, Mode, QueueConfig, RetryConfig, WorkerConfig,
+};
 use crate::db;
 use crate::executor::{
     compute_backoff_delay, ExecutionError, JobEnvelope, JobExecutor, PauseCache,
@@ -10,7 +13,7 @@ use crate::logs::{self, LogReceiver};
 use crate::metrics::WorkerMetrics;
 use crate::schedules;
 use crate::server::{build_router, WorkerHealth};
-use apalis::layers::tracing::{DefaultMakeSpan, TraceLayer};
+use apalis::layers::tracing::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
 use apalis::prelude::*;
 use apalis_board::axum::sse::TracingBroadcaster;
 use apalis_cron::{CronScheduler, Tick};
@@ -27,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
+use tracing::Span;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -132,9 +136,29 @@ pub fn make_storage(
     PostgresStorage::new(pool).with_config(pg_cfg)
 }
 
+type JobTracing = TraceLayer<
+    DefaultMakeSpan,
+    DefaultOnRequest,
+    DefaultOnResponse,
+    fn(&BoxDynError, Duration, &Span),
+>;
+
 /// Traces of jobs whose events carry the job's id at the default log level too.
-fn job_tracing() -> TraceLayer {
-    TraceLayer::new().make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+fn job_tracing() -> JobTracing {
+    TraceLayer::new()
+        .make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
+        .on_failure(log_failure)
+}
+
+/// A job that was put off, such as a workflow that waits, is an error to apalis but not to people.
+fn log_failure(error: &BoxDynError, latency: Duration, _: &Span) {
+    let done_in = format_args!("{}ms", latency.as_millis());
+    match error.downcast_ref() {
+        Some(ExecutionError::Snooze { reason, .. }) => {
+            tracing::info!(%done_in, %reason, "job put off");
+        }
+        _ => tracing::error!(%done_in, result = %error, "task.failed"),
+    }
 }
 
 fn with_pubsub_and_poll(
@@ -191,7 +215,7 @@ async fn handle_job(
                 tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule snooze delay");
             }
             tracing::debug!(queue = %queue.name, task_id = %id_str, delay_ms = delay.as_millis(), reason = %reason, "job snoozed");
-            Err(ExecutionError::Retryable(reason).into())
+            Err(ExecutionError::Snooze { delay, reason }.into())
         }
         Err(ExecutionError::Retryable(msg)) => {
             if (attempt_num as i32) >= retry_cfg.retry.max_attempts {
@@ -499,6 +523,9 @@ where
 
     if runs_jobs {
         tokio::spawn(schedules::run(pool.clone(), config.clone(), rx.clone()));
+        if config.worker.install == InstallMode::Auto {
+            tokio::spawn(changes::run(pool.clone(), config.clone(), rx.clone()));
+        }
     }
 
     let router = build_router(

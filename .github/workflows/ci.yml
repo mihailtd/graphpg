@@ -243,9 +243,9 @@ jobs:
   #
   # It runs only when a file the build depends on changed (the `docker` output of `check`): a
   # change to Rust or TypeScript sources cannot break the Docker build in a new way, and the
-  # Publish workflow builds the image on every push to main anyway. It reads main's layer cache
-  # (the amd64 scope of Publish), so the dependencies, the slow part, are not compiled again
-  # unless the lockfile changed, and it writes no cache of its own.
+  # Publish workflow builds the image on every push to main anyway. It uses the layers
+  # that the self-hosted runner keeps on its disk; on a GitHub-hosted one it reads main's cache, if
+  # main's images were built there, and writes none of its own.
   image:
     needs: check
     if: github.event_name == 'pull_request' && needs.check.outputs.docker == 'true'
@@ -269,19 +269,28 @@ jobs:
       - if: runner.environment == 'self-hosted'
         run: ln -sfn "$CI_TARGET_CACHE" target
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Self-hosted runners keep the builder's cache on their own disk (a named volume),
+          # below what their clean-up hook allows Docker in total
+          name: ${{ runner.environment == 'self-hosted' && 'graphpg' || '' }}
+          keep-state: ${{ runner.environment == 'self-hosted' }}
+          buildkitd-config-inline: |
+            [worker.oci]
+              gc = true
+              maxUsedSpace = "15GB"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true
           tags: graphpg:ci
-          cache-from: type=gha,scope=amd64
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=amd64' || '' }}
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: docker/worker.Dockerfile
           load: true
           tags: graphpg-worker:ci
-          cache-from: type=gha,scope=worker-amd64
+          cache-from: ${{ runner.environment == 'github-hosted' && 'type=gha,scope=worker-amd64' || '' }}
       - name: Load the blog example
         run: psql postgres://postgres:postgres@localhost:5432/blog -v ON_ERROR_STOP=1 -f examples/blog/schema.sql
       - name: Run the container

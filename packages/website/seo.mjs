@@ -159,7 +159,7 @@ export const seo = {
   "docs/worker.md": {
     title: "Background worker: durable PostgreSQL job queues",
     description:
-      "graphpg-worker: PostgreSQL-backed queues on apalis with SQL and HTTP webhook targets, job keys, bulk enqueue, dynamic pausing and apalis-board SSO.",
+      "graphpg-worker runs background jobs, schedules and workflows from PostgreSQL alone, with a web UI, sign-in and a visual workflow editor.",
     faq: [
       {
         q: "Do I need Redis or RabbitMQ to run graphpg-worker?",
@@ -167,12 +167,37 @@ export const seo = {
       },
       {
         q: "When should I use events: triggers vs graphpg-worker?",
-        a: "Use events: for lightweight row-change webhooks dispatched inline by graphpg. Use graphpg-worker for process isolation, per-queue concurrency and rate limits, SQL function targets, job_key_mode debouncing, dynamic target/queue/flag pause and apalis-board.",
+        a: "Use events: for lightweight row-change webhooks dispatched inline by graphpg. Use graphpg-worker for process isolation, per-queue concurrency and rate limits, SQL function targets, workflows of several steps, debouncing, pausing and the worker UI.",
       },
       {
-        q: "Is apalis-board safe to expose in production?",
-        a: "In --mode prod, board.enabled defaults to false and refuses to start unless board.auth configures bearer_token, trusted_header or asymmetric OIDC JWT validation.",
+        q: "Is the worker UI safe to expose in production?",
+        a: "In --mode prod the UI is off by default, and the worker refuses to start with it on until a login is configured: a username and password, single sign-on with OAuth / OpenID Connect, or a token or proxy header. Serve it over HTTPS.",
       },
     ],
+  },
+  "docs/worker-jobs.md": {
+    title: "Jobs and schedules in PostgreSQL",
+    description:
+      "Add background jobs from SQL in your own transaction: HTTP and SQL targets, retries, debouncing, bulk enqueue, cron schedules, pausing and replay.",
+  },
+  "docs/worker-workflows.md": {
+    title: "Workflows on PostgreSQL with a visual editor",
+    description:
+      "Build workflows in the browser or as YAML: GraphQL, HTTP, SQL, email and S3 steps, branches, delays and approvals, with every run and its results stored.",
+  },
+  "docs/worker-ui.md": {
+    title: "Worker UI: jobs, workflows, logs and single sign-on",
+    description:
+      "The web UI of graphpg-worker: turn it on, sign in with a password or OpenID Connect, replay failed jobs, pause queues, and read the logs of all containers.",
+  },
+  "docs/worker-deployment.md": {
+    title: "Run graphpg-worker in production",
+    description:
+      "Split the UI and the workers into containers, add health checks and Prometheus metrics, install with a restricted database role, and upgrade.",
+  },
+  "docs/worker-configuration.md": {
+    title: "graphpg-worker.yaml configuration reference",
+    description:
+      "Every setting of graphpg-worker.yaml: queues, retries, targets, workflows, connections, schedules, the UI and its sign-in, logs and metrics.",
   },
 };
