@@ -507,10 +507,14 @@ board:
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.7.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.8.0 --mode dev
 ```
 
 :::
+
+### A patient cancels, the practice gets an email
+
+Row-Level Security decides what a person may change, and a change can start a workflow. So a patient who may only delete their own appointments can only cancel those, and each time the practice is told. That takes a policy in SQL and a workflow made in the browser, and no code of your own. [See the example →](./docs/worker-workflows#example-a-patient-cancels-an-appointment)
 
 <p>Read the <a href="./docs/worker">worker guides →</a>, try a <a href="./docs/worker-workflows">workflow →</a>, or compare with <a href="./docs/comparison#background-workers-graphpg-worker-graphile-worker-and-hasura">graphile-worker and Hasura →</a></p>
 
@@ -546,6 +550,37 @@ graphpg covers the ground of PostGraphile and Hasura on the GraphQL side and Pos
 | REST | Yes, described by OpenAPI 3.1 | No | From saved queries | Yes, described by OpenAPI 2.0 |
 | Schema from | Catalogs, optional YAML | Catalogs, smart comments, plugins | Metadata | Catalogs |
 | Authorization | RLS with token claims; schema pruned by `GRANT` | RLS through `pgSettings` | Role permissions in metadata | RLS with JWT claims |
+
+</section>
+
+<section class="home-section">
+
+<p class="eyebrow">In production</p>
+
+## Innovi Care runs on the whole stack
+
+[Innovi Care](https://innovi.care) is a platform for medical practices and their patients, in eight languages: scheduling, client dossiers, intake forms, and a portal where patients see their own history. It is a complex application, with sensitive data and many kinds of users, and it is built on graphpg throughout:
+
+<div class="capabilities">
+  <div class="capability">
+    <h3>One API from the schema</h3>
+    <p>Practices and patients work on the same database, through the API that graphpg generates from it.</p>
+  </div>
+  <div class="capability">
+    <h3>Permissions in the database</h3>
+    <p>Row-Level Security decides who sees and changes which record, whether they use a screen or ask the assistant.</p>
+  </div>
+  <div class="capability">
+    <h3>An assistant with your rights</h3>
+    <p>It searches the schema and queries with the token of the person who asks. <a href="./docs/ai-agents#worked-example-an-assistant-inside-an-application">How it works →</a></p>
+  </div>
+  <div class="capability">
+    <h3>Live and in the background</h3>
+    <p>Subscriptions keep screens up to date, and <code>graphpg-worker</code> runs the jobs and schedules.</p>
+  </div>
+</div>
+
+<p><a href="https://innovi.care">Visit Innovi Care →</a></p>
 
 </section>
 

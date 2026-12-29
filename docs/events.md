@@ -99,11 +99,11 @@ Nor does the event say who made the change. When the receiver needs that, keep i
 
 The role that API requests run as (`auth.roles`) needs no rights on `graphpg_events`, and should have none: with `INSERT` there, its users could make events up.
 
-> Up to 1.7.0 that role did need `USAGE` on the schema and `INSERT` on `graphpg_events.event`: without them, its writes to a table with an event trigger failed. After the next release, take them back with `REVOKE`. With `install: manual`, run the output of `graphpg events sql` first.
+> Before 1.8.0 that role did need `USAGE` on the schema and `INSERT` on `graphpg_events.event`: without them, its writes to a table with an event trigger failed. After upgrading, take them back with `REVOKE`. With `install: manual`, run the output of `graphpg events sql` first.
 
 ## Start a workflow
 
-> New after 1.7.0: in the next release.
+> Since 1.8.0.
 
 With `worker` instead of `url`, each event adds a job of [`graphpg-worker`](worker.md), such as a run of a [workflow](worker-workflows.md). That happens inside PostgreSQL: there is no request, no secret and no address.
 

@@ -16,7 +16,7 @@ services:
       retries: 20
 
   graphpg:
-    image: ghcr.io/mihailtd/graphpg:1.7.0
+    image: ghcr.io/mihailtd/graphpg:1.8.0
     command: ["--mode", "dev"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -27,7 +27,7 @@ services:
     ports: ["4000:4000"]
 
   worker:
-    image: ghcr.io/mihailtd/graphpg-worker:1.7.0
+    image: ghcr.io/mihailtd/graphpg-worker:1.8.0
     command: ["--mode", "dev"]
     depends_on:
       postgres: { condition: service_healthy }

@@ -10,6 +10,7 @@ A workflow is a target made of steps, each of which gets the results of those be
 - [In the UI or as code](#in-the-ui-or-as-code)
 - [Inputs and schedule](#inputs-and-schedule)
 - [Start when rows change](#start-when-rows-change)
+  - [Example: a patient cancels an appointment](#example-a-patient-cancels-an-appointment)
 - [Order, branches and waiting](#order-branches-and-waiting)
 - [Steps](#steps)
 - [Connections](#connections)
@@ -193,7 +194,7 @@ Steps get them as `.payload.email`, to pass on as GraphQL variables for example.
 
 ## Start when rows change
 
-> New after 1.7.0: in the next release.
+> Since 1.8.0.
 
 A workflow can run for each row of a table that is added, changed or deleted. As in graphpg, the database is the source of truth: the worker reads its tables, columns and types, and there is nothing to declare twice.
 
@@ -226,6 +227,55 @@ Steps get the change as their payload. `old` is `null` for an insert, `new` for 
 - **Which containers look at the tables.** The editor reads them all when it is opened. Workers only check, when they start and every 30 seconds, that the triggers of the workflows are there, so a table that a migration made again gets them back. Runs need no such look.
 - **Rights.** The role of the worker has to own the tables, or be a member of the role that does, and `worker.install` has to be `auto`. Without that, use an [event trigger of graphpg](events.md#start-a-workflow) or [`enqueue`](worker-jobs.md) in a trigger of your own.
 - **Same workflows everywhere.** Workers that share a `worker.schema` need the same workflows in their configuration files: a worker that starts removes triggers of workflows it does not know.
+
+### Example: a patient cancels an appointment
+
+A patient may delete their own appointments, and nobody else's. When they do, the practice gets an email. That takes a policy and a workflow, and no code of your own: no endpoint, no permission check, no queue.
+
+**The rule, in the database.** graphpg runs each request as the role `patient`, with the claims of the person's token ([authentication](authentication.md)):
+
+```sql
+CREATE TABLE appointments (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  patient_id text NOT NULL,
+  starts_at timestamptz NOT NULL,
+  practice_email text NOT NULL
+);
+
+ALTER TABLE appointments ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own ON appointments TO patient
+  USING (patient_id = current_setting('request.jwt.claims', true)::jsonb ->> 'sub');
+GRANT SELECT, DELETE ON appointments TO patient;
+```
+
+**What follows from it, in the worker.** Made in the editor, or as YAML:
+
+```yaml
+worker:
+  smtp: { mail: { url: "${SMTP_URL}", from: "clinic@example.com" } }
+  targets:
+    appointment_cancelled:
+      kind: workflow
+      queue: default
+      on_change: { table: public.appointments, operations: [delete] }
+      steps:
+        - name: tell_practice
+          kind: email
+          to: .payload.old.practice_email
+          subject: Appointment {{ payload.old.id }} was cancelled
+          text: "The appointment on {{ payload.old.starts_at }} was cancelled."
+```
+
+**What happens** when patient A, signed in, uses the API that graphpg generated:
+
+| Request of patient A | Answer | Workflow |
+| :--- | :--- | :--- |
+| `DELETE /rest/appointments/1`, their own | `200` | One run, one email to the practice |
+| `DELETE /rest/appointments/2`, of patient B | `404`: for patient A it does not exist | Nothing |
+
+The same holds for GraphQL, for an AI agent with patient A's token, and for any client you add later: the rule is in the database, and what it lets through starts the workflow. Add steps to go on from there: offer the time to the waiting list, wait for an answer, tell a calendar over HTTP.
+
+The example is an illustration. For an application of this kind in full, see [Innovi Care](https://innovi.care), a platform for medical practices and their patients that is built on graphpg.
 
 ### Row-Level Security
 

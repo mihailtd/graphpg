@@ -22,7 +22,7 @@ Run the published distroless image (`ghcr.io/mihailtd/graphpg-worker`):
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.7.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.8.0 --mode dev
 ```
 
 Or build from source:
@@ -88,7 +88,7 @@ If the enclosing transaction rolls back, the job is never visible to any worker.
 
 graphpg includes built-in [event triggers](events.md) (`events:` in `graphpg.yaml`) alongside `graphpg-worker`. They solve adjacent problems, and work together: a change of a row can start a workflow, set [in the workflow](worker-workflows.md#start-when-rows-change) or [in `graphpg.yaml`](events.md#start-a-workflow).
 
-With Row-Level Security, policies decide which changes a user can make, and so what they can start. The workflow then gets the whole row: [what that means](worker-workflows.md#row-level-security).
+**Row-Level Security decides who can start what.** A patient who can only delete their own appointments can only start the workflow for their own: the practice gets its email, and nobody wrote a permission check, an endpoint or a queue. See [the example](worker-workflows.md#example-a-patient-cancels-an-appointment), and [what the workflow gets to see](worker-workflows.md#row-level-security).
 
 | | Built-in `events:` | `graphpg-worker` |
 | :--- | :--- | :--- |
