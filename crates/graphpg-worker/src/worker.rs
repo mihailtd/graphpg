@@ -6,8 +6,10 @@ use crate::db;
 use crate::executor::{
     compute_backoff_delay, ExecutionError, JobEnvelope, JobExecutor, PauseCache,
 };
+use crate::logs::{self, LogReceiver};
 use crate::metrics::WorkerMetrics;
 use crate::server::{build_router, WorkerHealth};
+use apalis::layers::tracing::{DefaultMakeSpan, TraceLayer};
 use apalis::prelude::*;
 use apalis_board::axum::sse::TracingBroadcaster;
 use apalis_cron::{CronScheduler, Tick};
@@ -37,6 +39,8 @@ struct QueueRetry {
 }
 
 /// Delay before a failed worker starts again, doubled on each failure up to the maximum.
+/// How long the end of the process waits for the last logs to be stored.
+const LOG_STORE_GRACE: Duration = Duration::from_secs(5);
 const RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -72,7 +76,7 @@ impl QueueWorker {
                 })
                 .concurrency(this.config.concurrency)
                 .timeout(this.config.timeout.0)
-                .enable_tracing()
+                .layer(job_tracing())
                 .catch_panic()
         };
         match self.config.rate_limit.clone() {
@@ -125,6 +129,11 @@ pub fn make_storage(
         .heartbeat_interval(worker_cfg.worker.heartbeat_interval.0)
         .missed_heartbeats(worker_cfg.worker.missed_heartbeats);
     PostgresStorage::new(pool).with_config(pg_cfg)
+}
+
+/// Traces of jobs whose events carry the job's id at the default log level too.
+fn job_tracing() -> TraceLayer {
+    TraceLayer::new().make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
 }
 
 fn with_pubsub_and_poll(
@@ -334,6 +343,21 @@ pub async fn run_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    run_with_logs(pool, config, mode, broadcaster, None, shutdown).await
+}
+
+/// [`run_with_shutdown`], storing the `logs` of this process in PostgreSQL.
+pub async fn run_with_logs<F>(
+    pool: PgPool,
+    config: WorkerConfig,
+    mode: Mode,
+    broadcaster: Option<Arc<Mutex<TracingBroadcaster>>>,
+    logs: Option<LogReceiver>,
+    shutdown: F,
+) -> Result<(), RuntimeError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     config.validate_start(mode).map_err(RuntimeError::Config)?;
     let runs_jobs = config.worker.role.runs_jobs();
     db::setup_database(&pool, &config.worker.schema, config.worker.install).await?;
@@ -352,6 +376,17 @@ where
     let grace = config.worker.shutdown_grace.0;
     let (tx, rx) = watch::channel(false);
     let mut workers = JoinSet::new();
+    // Ends after the workers, whose last events it stores
+    let (logs_tx, logs_rx) = watch::channel(false);
+    let log_store = logs.map(|logs| {
+        tokio::spawn(logs::run(
+            pool.clone(),
+            config.worker.schema.clone(),
+            config.telemetry.logs.store.clone(),
+            logs,
+            logs_rx,
+        ))
+    });
 
     for (queue_name, qcfg) in &queues {
         let storage = make_storage(&pool, queue_name, qcfg, &config);
@@ -530,6 +565,10 @@ where
     };
 
     let (server_res, workers_res) = tokio::join!(server_fut, workers_fut);
+    let _ = logs_tx.send(true);
+    if let Some(log_store) = log_store {
+        let _ = tokio::time::timeout(LOG_STORE_GRACE, log_store).await;
+    }
     server_res?;
     workers_res.map_err(RuntimeError::Monitor)?;
     Ok(())

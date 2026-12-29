@@ -3,15 +3,17 @@
 //! Everything comes from PostgreSQL and the configuration, not from this process, so a board that
 //! runs no jobs shows the same as a worker does.
 
-use crate::config::{normalize_cron, CatchUp, TargetConfig, WorkerConfig};
-use crate::db;
+use crate::config::{
+    normalize_cron, CatchUp, QueueConfig, StepAction, StepConfig, TargetConfig, WorkerConfig,
+};
+use crate::db::{self, quote_ident};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{AssertSqlSafe, PgPool, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
@@ -31,6 +33,8 @@ pub struct Overview {
     pub role: &'static str,
     /// Whether this process runs jobs (its live log is empty of them otherwise).
     pub runs_jobs: bool,
+    /// Whether this process stores its logs, for all to see in the UI.
+    pub stores_logs: bool,
     pub queues: Vec<QueueOverview>,
     pub targets: Vec<TargetOverview>,
     pub paused_flags: Vec<db::PausedFlag>,
@@ -95,6 +99,66 @@ pub struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
     pub result: Option<Value>,
+    /// Only of a single job of a workflow: the steps that started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<StepRun>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepRun {
+    pub name: String,
+    /// `running`, `done`, `skipped` or `failed`.
+    pub status: String,
+    pub attempts: i32,
+    pub output: Option<Value>,
+    pub error: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkflowOverview {
+    pub name: String,
+    pub description: Option<String>,
+    pub queue: String,
+    pub paused: bool,
+    pub steps: Vec<StepOverview>,
+    /// Runs that are still in the database.
+    pub runs: i64,
+    pub failed: i64,
+    pub last_run: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepOverview {
+    pub name: String,
+    pub kind: &'static str,
+    pub when: Option<String>,
+    /// What the step works on: a target, a host, a format. Never URLs or headers, which can hold
+    /// secrets.
+    pub detail: Option<String>,
+    /// Its expressions and its query or statement, by field.
+    pub code: BTreeMap<&'static str, String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkflowRun {
+    pub id: String,
+    pub status: String,
+    pub cancelled: bool,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub run_at: DateTime<Utc>,
+    pub started_at: DateTime<Utc>,
+    pub done_at: Option<DateTime<Utc>>,
+    /// The step it is at, or failed at.
+    pub step: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkflowRunPage {
+    pub runs: Vec<WorkflowRun>,
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,6 +270,7 @@ pub async fn overview(
             kind: Some(match target {
                 TargetConfig::Http { .. } => "http",
                 TargetConfig::Sql { .. } => "sql",
+                TargetConfig::Workflow { .. } => "workflow",
             }),
             queue: Some(target.queue().to_string()),
             paused: paused_targets.remove(name),
@@ -228,6 +293,7 @@ pub async fn overview(
         version: env!("CARGO_PKG_VERSION"),
         role: config.worker.role.as_str(),
         runs_jobs: config.worker.role.runs_jobs(),
+        stores_logs: config.telemetry.logs.store.enabled,
         queues: queues
             .into_iter()
             .map(|(name, queue)| QueueOverview { name, ..queue })
@@ -267,6 +333,7 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
             .then(|| envelope.get_mut("payload").map(Value::take))
             .flatten(),
         result,
+        steps: None,
     }
 }
 
@@ -297,7 +364,7 @@ pub async fn jobs(pool: &PgPool, query: &JobsQuery) -> Result<JobPage, sqlx::Err
     Ok(JobPage { jobs, next })
 }
 
-pub async fn job_by_id(pool: &PgPool, id: &str) -> Result<Option<Job>, sqlx::Error> {
+pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<Job>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
                 lock_by, done_at, idempotency_key, last_result
@@ -306,7 +373,202 @@ pub async fn job_by_id(pool: &PgPool, id: &str) -> Result<Option<Job>, sqlx::Err
     .bind(id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|row| job(&row, true)))
+    let Some(row) = row else { return Ok(None) };
+    let sql = format!(
+        "SELECT step, status, attempts, output, error, started_at, finished_at
+         FROM {}.workflow_steps WHERE job_id = $1 ORDER BY position, step",
+        quote_ident(schema)
+    );
+    let steps: Vec<StepRun> = sqlx::query(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|row| StepRun {
+            name: row.get("step"),
+            status: row.get("status"),
+            attempts: row.get("attempts"),
+            output: row.get("output"),
+            error: row.get("error"),
+            started_at: row.get("started_at"),
+            finished_at: row.get("finished_at"),
+        })
+        .collect();
+    Ok(Some(Job {
+        steps: (!steps.is_empty()).then_some(steps),
+        ..job(&row, true)
+    }))
+}
+
+fn step_overview(step: &StepConfig, config: &WorkerConfig) -> StepOverview {
+    let mut code: BTreeMap<&'static str, String> = step
+        .action
+        .expressions()
+        .into_iter()
+        .map(|(field, code)| (field, code.to_string()))
+        .collect();
+    let detail = match &step.action {
+        StepAction::Parse { format, .. } => serde_json::to_value(format)
+            .ok()
+            .and_then(|format| format["type"].as_str().map(str::to_string)),
+        StepAction::Map { .. } => None,
+        StepAction::Graphql {
+            endpoint, query, ..
+        } => {
+            code.insert("query", query.clone());
+            endpoint
+                .clone()
+                .or_else(|| config.worker.graphql.keys().next().cloned())
+        }
+        StepAction::Http { method, url, .. } => reqwest::Url::parse(url)
+            .ok()
+            .and_then(|url| Some(format!("{} {}", method.as_str(), url.host_str()?))),
+        StepAction::Sql {
+            statement, role, ..
+        } => {
+            code.insert("statement", statement.clone());
+            role.as_ref().map(|role| format!("as {role}"))
+        }
+        StepAction::Enqueue { target, .. } => Some(target.clone()),
+    };
+    StepOverview {
+        name: step.name.clone(),
+        kind: step.action.kind(),
+        when: step.when.clone(),
+        detail,
+        code,
+    }
+}
+
+/// The workflows of the configuration, with a summary of their runs.
+pub async fn workflows(
+    pool: &PgPool,
+    config: &WorkerConfig,
+) -> Result<Vec<WorkflowOverview>, sqlx::Error> {
+    let schema = &config.worker.schema;
+    let (paused_queues, paused_targets) = pauses(pool, schema).await?;
+    let sql = format!(
+        "SELECT r.workflow, count(*) AS runs, max(r.started_at) AS last_run,
+                count(*) FILTER (WHERE j.status = 'Killed'
+                    AND j.last_result IS DISTINCT FROM jsonb_build_object('Err', 'cancelled')) AS failed
+         FROM {}.workflow_runs r JOIN apalis.jobs j ON j.id = r.job_id
+         GROUP BY r.workflow",
+        quote_ident(schema)
+    );
+    let mut runs: HashMap<String, PgRow> = sqlx::query(AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|row| (row.get("workflow"), row))
+        .collect();
+    let targets = config.worker.targets.iter();
+    Ok(targets
+        .filter_map(|(name, target)| {
+            let TargetConfig::Workflow {
+                queue,
+                description,
+                steps,
+                ..
+            } = target
+            else {
+                return None;
+            };
+            let row = runs.remove(name);
+            Some(WorkflowOverview {
+                name: name.clone(),
+                description: description.clone(),
+                paused: paused_targets.contains_key(name) || paused_queues.contains_key(queue),
+                queue: queue.clone(),
+                steps: steps.iter().map(|s| step_overview(s, config)).collect(),
+                runs: row.as_ref().map_or(0, |row| row.get("runs")),
+                failed: row.as_ref().map_or(0, |row| row.get("failed")),
+                last_run: row.and_then(|row| row.get("last_run")),
+            })
+        })
+        .collect())
+}
+
+/// Runs of a workflow that started, newest first.
+pub async fn workflow_runs(
+    pool: &PgPool,
+    schema: &str,
+    workflow: &str,
+    before: Option<&str>,
+) -> Result<WorkflowRunPage, sqlx::Error> {
+    let sql = format!(
+        "SELECT r.job_id, r.started_at, j.status, j.attempts, j.max_attempts, j.run_at, j.done_at,
+                j.last_result IS NOT DISTINCT FROM jsonb_build_object('Err', 'cancelled') AS cancelled,
+                (SELECT s.step FROM {schema}.workflow_steps s
+                 WHERE s.job_id = r.job_id AND s.status IN ('running', 'failed')
+                 ORDER BY s.position DESC LIMIT 1) AS step
+         FROM {schema}.workflow_runs r JOIN apalis.jobs j ON j.id = r.job_id
+         WHERE r.workflow = $1 AND ($2::text IS NULL OR r.job_id < $2)
+         ORDER BY r.job_id DESC
+         LIMIT $3",
+        schema = quote_ident(schema)
+    );
+    let mut runs: Vec<WorkflowRun> = sqlx::query(AssertSqlSafe(sql))
+        .bind(workflow)
+        .bind(before.filter(|before| !before.is_empty()))
+        .bind(DEFAULT_PAGE + 1)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|row| WorkflowRun {
+            id: row.get("job_id"),
+            status: row.get("status"),
+            cancelled: row.get("cancelled"),
+            attempts: row.get("attempts"),
+            max_attempts: row.get("max_attempts"),
+            run_at: row.get("run_at"),
+            started_at: row.get("started_at"),
+            done_at: row.get("done_at"),
+            step: row.get("step"),
+        })
+        .collect();
+    let page = usize::try_from(DEFAULT_PAGE).unwrap_or(usize::MAX);
+    let more = runs.len() > page;
+    runs.truncate(page);
+    let next = runs.last().filter(|_| more).map(|run| run.id.clone());
+    Ok(WorkflowRunPage { runs, next })
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RunWorkflow {
+    #[serde(default)]
+    pub payload: Value,
+    /// Runs with the same key are one run.
+    pub key: Option<String>,
+}
+
+/// Adds a run and returns its job id, or `None` if there is no such workflow.
+pub async fn run_workflow(
+    pool: &PgPool,
+    config: &WorkerConfig,
+    name: &str,
+    run: &RunWorkflow,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some(TargetConfig::Workflow { queue, .. }) = config.worker.targets.get(name) else {
+        return Ok(None);
+    };
+    let max_attempts = config
+        .effective_queues()
+        .get(queue)
+        .map_or(10, QueueConfig::effective_max_attempts);
+    let key = run.key.as_deref().filter(|key| !key.is_empty());
+    db::enqueue_job(
+        pool,
+        &config.worker.schema,
+        queue,
+        name,
+        &run.payload,
+        Utc::now(),
+        key,
+        0,
+        max_attempts,
+    )
+    .await
+    .map(Some)
 }
 
 /// The idempotency key of the job a schedule adds for `slot`: one job however many workers run.

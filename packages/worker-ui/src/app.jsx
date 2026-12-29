@@ -4,6 +4,7 @@ import { useApi } from "./api.js";
 import { Login, signOut, useSession } from "./login.jsx";
 import { JobDetail, Jobs, Logs, Overview, Queues, Schedules, Targets, Workers } from "./pages.jsx";
 import { useRoute } from "./router.js";
+import { WorkflowDetail, Workflows } from "./workflows.jsx";
 import "./style.css";
 
 const PAGES = {
@@ -13,10 +14,19 @@ const PAGES = {
   schedules: ["Schedules", Schedules],
   targets: ["Targets", Targets],
   workers: ["Workers", Workers],
-  logs: ["Live log", Logs],
+  logs: ["Logs", Logs],
+  workflows: ["Stepped", Workflows, "Workflows"],
 };
 
-const SOON = ["Stepped", "Complex"];
+const DETAILS = { jobs: JobDetail, workflows: WorkflowDetail };
+
+const SOON = ["Complex"];
+
+const PageLink = ({ page, current }) => (
+  <a href={`#/${page}`} aria-current={page === current ? "page" : undefined}>
+    {PAGES[page][0]}
+  </a>
+);
 
 function Sidebar({ current, user }) {
   const { data } = useApi("overview");
@@ -29,12 +39,13 @@ function Sidebar({ current, user }) {
         </span>
       </a>
       <nav aria-label="Pages">
-        {Object.entries(PAGES).map(([page, [label]]) => (
-          <a key={page} href={`#/${page}`} aria-current={page === current ? "page" : undefined}>
-            {label}
-          </a>
-        ))}
+        {Object.keys(PAGES)
+          .filter((page) => page !== "workflows")
+          .map((page) => (
+            <PageLink key={page} page={page} current={current} />
+          ))}
         <h2>Workflows</h2>
+        <PageLink page="workflows" current={current} />
         {SOON.map((label) => (
           <span key={label} className="soon">
             {label} <span className="badge neutral">Soon</span>
@@ -78,14 +89,15 @@ function App() {
 
 function Board({ user }) {
   const { page, id, query } = useRoute();
-  const [label, Content] = PAGES[page] ?? PAGES.overview;
+  const [label, Content, title = label] = PAGES[page] ?? PAGES.overview;
+  const Detail = id && DETAILS[page];
   useEffect(() => {
-    document.title = `${label} · graphpg worker`;
-  }, [label]);
+    document.title = `${title} · graphpg worker`;
+  }, [title]);
   return (
     <>
       <Sidebar current={PAGES[page] ? page : "overview"} user={user} />
-      {page === "jobs" && id ? <JobDetail key={id} id={id} /> : <Content query={query} />}
+      {Detail ? <Detail key={id} id={id} query={query} /> : <Content query={query} />}
     </>
   );
 }

@@ -76,9 +76,114 @@ fn target_schema() -> Value {
                     "statement_timeout": dur,
                     "pass_payload": { "type": "boolean", "default": false }
                 }
+            },
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "queue", "steps"],
+                "properties": {
+                    "kind": { "const": "workflow" },
+                    "queue": { "type": "string" },
+                    "description": { "type": "string" },
+                    "steps": { "type": "array", "minItems": 1, "items": step_schema() },
+                    "keep_outputs": { "type": "boolean", "default": true }
+                }
             }
         ]
     })
+}
+
+/// A step: `name`, `when` and the properties of its kind.
+fn step_schema() -> Value {
+    let dur = duration_schema();
+    let jq = json!({ "type": "string", "description": "jq expression on {payload, steps, job}" });
+    let step = |kind: &str, required: &[&str], properties: Value| {
+        let mut all = json!({
+            "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$" },
+            "kind": { "const": kind },
+            "when": jq
+        });
+        if let (Value::Object(all), Value::Object(properties)) = (&mut all, properties) {
+            all.extend(properties);
+        }
+        let required: Vec<&str> = ["name", "kind"].iter().chain(required).copied().collect();
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": all
+        })
+    };
+    json!({ "oneOf": [
+        step("parse", &["from", "format"], json!({ "from": jq, "format": format_schema() })),
+        step("map", &["expression"], json!({ "expression": jq })),
+        step("graphql", &["query"], json!({
+            "endpoint": { "type": "string" },
+            "query": { "type": "string" },
+            "variables": jq
+        })),
+        step("http", &["url"], json!({
+            "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "default": "POST" },
+            "url": { "type": "string", "pattern": "^https?://" },
+            "params": jq,
+            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+            "body": jq,
+            "timeout": dur
+        })),
+        step("sql", &["statement"], json!({
+            "statement": { "type": "string", "minLength": 1 },
+            "params": jq,
+            "role": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$" },
+            "statement_timeout": dur,
+            "rows": { "type": "boolean", "default": false }
+        })),
+        step("enqueue", &["target", "payloads"], json!({
+            "target": { "type": "string" },
+            "payloads": jq
+        }))
+    ] })
+}
+
+fn format_schema() -> Value {
+    let text = json!({ "type": "string", "minLength": 1 });
+    let format = |name: &str, required: &[&str], properties: Value| {
+        let mut all = json!({ "type": { "const": name } });
+        if let (Value::Object(all), Value::Object(properties)) = (&mut all, properties) {
+            all.extend(properties);
+        }
+        let required: Vec<&str> = ["type"].iter().chain(required).copied().collect();
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": all
+        })
+    };
+    json!({ "oneOf": [
+        format("json", &[], json!({})),
+        format("csv", &[], json!({
+            "delimiter": { "type": "string", "minLength": 1, "maxLength": 1, "default": "," },
+            "header": { "type": "boolean", "default": true }
+        })),
+        format("delimited", &["separators"], json!({
+            "row_separator": text,
+            "separators": { "type": "array", "minItems": 1, "items": text },
+            "key_by_first": { "type": "boolean", "default": false }
+        })),
+        format("fixed_width", &["columns"], json!({
+            "columns": { "type": "array", "minItems": 1, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "start", "length"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "start": { "type": "integer", "minimum": 1 },
+                    "length": { "type": "integer", "minimum": 1 }
+                }
+            } }
+        })),
+        format("xml", &[], json!({ "lists": { "type": "array", "items": text } }))
+    ] })
 }
 
 fn worker_schema() -> Value {
@@ -115,6 +220,20 @@ fn worker_schema() -> Value {
             "targets": {
                 "type": "object",
                 "additionalProperties": target_schema()
+            },
+            "graphql": {
+                "type": "object",
+                "description": "GraphQL APIs that `graphql` steps of workflows call.",
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string", "pattern": "^https?://" },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "timeout": dur
+                    }
+                }
             },
             "schedules": {
                 "type": "object",
@@ -222,7 +341,17 @@ fn telemetry_schema() -> Value {
                 "additionalProperties": false,
                 "properties": {
                     "level": { "type": "string", "default": "info" },
-                    "format": { "type": "string", "enum": ["text", "json"], "default": "text" }
+                    "format": { "type": "string", "enum": ["text", "json"], "default": "text" },
+                    "store": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "description": "The copy of the logs in PostgreSQL that the board shows for all processes.",
+                        "properties": {
+                            "enabled": { "type": "boolean", "default": true },
+                            "retention": duration_schema(),
+                            "max_size_mb": { "type": "integer", "minimum": 10, "default": 500 }
+                        }
+                    }
                 }
             },
             "metrics": {

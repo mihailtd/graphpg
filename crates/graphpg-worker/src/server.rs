@@ -6,6 +6,7 @@ use crate::config::{BoardAuthConfig, WorkerConfig};
 use crate::db;
 use crate::executor::{JobEnvelope, PauseCache};
 use crate::login::{CallbackQuery, Login, PasswordError};
+use crate::logs;
 use crate::metrics::WorkerMetrics;
 use apalis_board::axum::framework::{ApiBuilder, RegisterRoute};
 use apalis_board::axum::sse::TracingBroadcaster;
@@ -142,6 +143,10 @@ pub fn build_router(
             .route("/jobs/{id}", get(job_handler))
             .route("/schedules", get(schedules_handler))
             .route("/workers", get(workers_handler))
+            .route("/logs", get(logs_handler))
+            .route("/workflows", get(workflows_handler))
+            .route("/workflows/{workflow}/runs", get(workflow_runs_handler))
+            .route("/workflows/{workflow}/run", post(run_workflow_handler))
             .route("/jobs/{id}/replay", post(replay_job_handler))
             .route("/queues/{queue}/replay", post(replay_queue_handler))
             .route("/targets/paused", get(list_paused_targets_handler))
@@ -255,7 +260,7 @@ async fn jobs_handler(
 }
 
 async fn job_handler(Path(id): Path<String>, State(deps): State<ServerDeps>) -> Response {
-    match api::job_by_id(&deps.pool, &id).await {
+    match api::job_by_id(&deps.pool, &deps.schema, &id).await {
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "job not found" })),
@@ -271,6 +276,46 @@ async fn schedules_handler(State(deps): State<ServerDeps>) -> Response {
 
 async fn workers_handler(State(deps): State<ServerDeps>) -> Response {
     json_or_error(api::workers(&deps.pool, deps.dead_after).await)
+}
+
+async fn logs_handler(
+    Query(query): Query<logs::LogsQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    json_or_error(logs::list(&deps.pool, &deps.schema, &query).await)
+}
+
+async fn workflows_handler(State(deps): State<ServerDeps>) -> Response {
+    json_or_error(api::workflows(&deps.pool, &deps.config).await)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BeforeQuery {
+    before: Option<String>,
+}
+
+async fn workflow_runs_handler(
+    Path(workflow): Path<String>,
+    Query(query): Query<BeforeQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    let before = query.before.as_deref();
+    json_or_error(api::workflow_runs(&deps.pool, &deps.schema, &workflow, before).await)
+}
+
+async fn run_workflow_handler(
+    Path(workflow): Path<String>,
+    State(deps): State<ServerDeps>,
+    Json(run): Json<api::RunWorkflow>,
+) -> Response {
+    match api::run_workflow(&deps.pool, &deps.config, &workflow, &run).await {
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workflow not found" })),
+        )
+            .into_response(),
+        id => json_or_error(id.map(|id| json!({ "id": id }))),
+    }
 }
 
 async fn replay_job_handler(

@@ -4,8 +4,9 @@ use apalis_board::axum::sse::{TracingBroadcaster, TracingSubscriber};
 use clap::{Parser, Subcommand};
 use graphpg_worker::config::{load_from_path, LogFormat, Mode, Role, WorkerConfig};
 use graphpg_worker::db;
+use graphpg_worker::logs::{self, LogLayer};
 use graphpg_worker::schema;
-use graphpg_worker::worker::run_with_shutdown;
+use graphpg_worker::worker::run_with_logs;
 use sqlx::postgres::PgPoolOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -96,7 +97,14 @@ async fn main() -> ExitCode {
         None
     };
 
-    init_tracing(&config, broadcaster.as_ref());
+    let (log_layer, log_receiver) = if config.telemetry.logs.store.enabled {
+        let (layer, receiver) = logs::channel();
+        (Some(layer), Some(receiver))
+    } else {
+        (None, None)
+    };
+
+    init_tracing(&config, broadcaster.as_ref(), log_layer);
 
     let Ok(database_url) = std::env::var("DATABASE_URL") else {
         tracing::error!("DATABASE_URL environment variable is required");
@@ -115,8 +123,15 @@ async fn main() -> ExitCode {
         }
     };
 
-    if let Err(err) =
-        run_with_shutdown(pool, config, cli.mode, broadcaster, shutdown_signal()).await
+    if let Err(err) = run_with_logs(
+        pool,
+        config,
+        cli.mode,
+        broadcaster,
+        log_receiver,
+        shutdown_signal(),
+    )
+    .await
     {
         tracing::error!(error = %err, "worker exited with error");
         return ExitCode::FAILURE;
@@ -125,34 +140,21 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn init_tracing(config: &WorkerConfig, broadcaster: Option<&Arc<Mutex<TracingBroadcaster>>>) {
+fn init_tracing(
+    config: &WorkerConfig,
+    broadcaster: Option<&Arc<Mutex<TracingBroadcaster>>>,
+    log_layer: Option<LogLayer>,
+) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(config.telemetry.logs.level.clone()));
-
-    let registry = tracing_subscriber::registry().with(filter);
-
-    match (config.telemetry.logs.format, broadcaster) {
-        (LogFormat::Json, Some(b)) => {
-            registry
-                .with(tracing_subscriber::fmt::layer().json())
-                .with(TracingSubscriber::new(b).layer())
-                .init();
-        }
-        (LogFormat::Json, None) => {
-            registry
-                .with(tracing_subscriber::fmt::layer().json())
-                .init();
-        }
-        (LogFormat::Text, Some(b)) => {
-            registry
-                .with(tracing_subscriber::fmt::layer())
-                .with(TracingSubscriber::new(b).layer())
-                .init();
-        }
-        (LogFormat::Text, None) => {
-            registry.with(tracing_subscriber::fmt::layer()).init();
-        }
-    }
+    let json = config.telemetry.logs.format == LogFormat::Json;
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(log_layer)
+        .with(json.then(|| tracing_subscriber::fmt::layer().json()))
+        .with((!json).then(tracing_subscriber::fmt::layer))
+        .with(broadcaster.map(|b| TracingSubscriber::new(b).layer()))
+        .init();
 }
 
 async fn shutdown_signal() {

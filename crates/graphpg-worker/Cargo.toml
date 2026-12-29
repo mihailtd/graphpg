@@ -35,6 +35,11 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures = "0.3"
+jaq-core = "3"
+jaq-std = "3"
+csv = "1"
+quick-xml = "0.43"
+jaq-json = { version = "2", features = ["sync"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

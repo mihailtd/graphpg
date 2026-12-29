@@ -49,6 +49,13 @@ export function Badge({ tone = "neutral", title, children }) {
   );
 }
 
+export function JobBadge({ job }) {
+  const [label, tone] = jobState(job);
+  return <Badge tone={tone}>{label}</Badge>;
+}
+
+export const Json = ({ value }) => <pre>{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</pre>;
+
 export function PausedBadge({ pause }) {
   if (!pause) return null;
   const since = `Paused ${absolute.format(new Date(pause.paused_at))}`;

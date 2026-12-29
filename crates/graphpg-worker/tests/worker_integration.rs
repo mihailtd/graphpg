@@ -5,19 +5,21 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use graphpg_worker::config::{
-    BoardAuthConfig, BoardConfig, CatchUp, DatabaseConfig, HumanDuration, InstallMode, Mode,
-    OidcBoardAuth, QueueConfig, RequiredClaim, RetryConfig, Role, ScheduleConfig, TargetConfig,
-    TrustedHeaderAuth, UnknownTargetPolicy, WorkerConfig, WorkerSection,
+    BoardAuthConfig, BoardConfig, CatchUp, DatabaseConfig, HumanDuration, InstallMode,
+    LogStoreConfig, Mode, OidcBoardAuth, QueueConfig, RequiredClaim, RetryConfig, Role,
+    ScheduleConfig, TargetConfig, TrustedHeaderAuth, UnknownTargetPolicy, WorkerConfig,
+    WorkerSection,
 };
 use graphpg_worker::db::{
     cancel_job, cleanup_jobs, cleanup_workers, enqueue_job, enqueue_job_with_flags,
     enqueue_job_with_mode, enqueue_many_jobs, record_schedule_slot, replay_job, replay_queue,
     reschedule_job, setup_database, JobKeyMode, NewJob,
 };
+use graphpg_worker::logs;
 use graphpg_worker::metrics::WorkerMetrics;
 use graphpg_worker::server::{build_router, WorkerHealth};
 use graphpg_worker::signing::verify_webhook;
-use graphpg_worker::worker::{make_storage, run_with_shutdown};
+use graphpg_worker::worker::{make_storage, run_with_logs, run_with_shutdown};
 use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
@@ -31,6 +33,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt;
 use uuid::Uuid;
 
 const DEFAULT_URL: &str = "postgres://postgres:postgres@localhost:5432/graphpg_test";
@@ -2829,4 +2832,434 @@ async fn board_oauth_login() {
     let flow_as_session = flow.replace("_oauth=", "_session=");
     let status = get(api, flow_as_session).await.unwrap().status();
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Tests that change all partitions of the logs cannot run at the same time.
+static LOGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn log_partitions(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+         WHERE i.inhparent = 'graphpg_worker.logs'::regclass ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("partitions")
+}
+
+/// A process stores its logs, the board of another one shows them, and they do not leak payloads.
+#[tokio::test]
+async fn logs_of_a_worker_are_shared() {
+    let _guard = LOGS.lock().await;
+    let pool = connect_and_setup().await;
+    let (layer, receiver) = logs::channel();
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+
+    let queue = format!("q_logs_{}", Uuid::now_v7().simple());
+    let mut config = noop_config(&queue);
+    config.worker.targets.insert(
+        "broken".into(),
+        TargetConfig::Sql {
+            queue: queue.clone(),
+            role: None,
+            statement: "SELECT 1/0".into(),
+            statement_timeout: None,
+            pass_payload: false,
+        },
+    );
+    let id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "broken",
+        &json!({"secret": "do-not-log"}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .expect("enqueue");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = run_with_logs(
+        pool.clone(),
+        config,
+        Mode::Dev,
+        None,
+        Some(receiver),
+        async move {
+            let _ = stopped.await;
+        },
+    );
+    let check = async {
+        let query = logs::LogsQuery {
+            job: Some(id.clone()),
+            level: Some("warn".into()),
+            ..Default::default()
+        };
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = logs::list(&pool, "graphpg_worker", &query)
+                .await
+                .expect("logs")
+                .logs;
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = stop.send(());
+        found
+    };
+    let (outcome, found) = tokio::join!(worker, check);
+    outcome.expect("worker stops cleanly");
+    // apalis logs the failure as well
+    assert!(
+        found
+            .iter()
+            .any(|log| log.level == "ERROR" && log.message == "job aborted"),
+        "{found:?}"
+    );
+    assert!(!found[0].instance.is_empty());
+    assert!(!format!("{found:?}").contains("do-not-log"));
+
+    // Pages and searches, over HTTP
+    let marker = format!("marker-{}", Uuid::now_v7().simple());
+    for n in 0..5 {
+        sqlx::query(
+            "INSERT INTO graphpg_worker.logs (at, level, target, message, instance)
+             VALUES (now(), 'INFO', 'test', $1, 'other')",
+        )
+        .bind(format!("{marker} {n}"))
+        .execute(&pool)
+        .await
+        .expect("insert");
+    }
+    let app = board_app(pool.clone(), BoardConfig::default());
+    let mut messages = Vec::new();
+    let mut before = String::new();
+    loop {
+        let uri = format!("/api/v1/graphpg/logs?search={marker}&limit=2&before={before}");
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let page = json_body(app.clone().oneshot(request).await.unwrap()).await;
+        for log in page["logs"].as_array().unwrap() {
+            messages.push(log["message"].as_str().unwrap().to_string());
+        }
+        match page["next"].as_str() {
+            Some(next) => before = next.to_string(),
+            None => break,
+        }
+    }
+    let expected: Vec<String> = (0..5).rev().map(|n| format!("{marker} {n}")).collect();
+    assert_eq!(messages, expected);
+}
+
+#[tokio::test]
+async fn expired_and_too_many_logs_are_dropped() {
+    let _guard = LOGS.lock().await;
+    let pool = connect_and_setup().await;
+    let config = LogStoreConfig::default();
+    let maintain = |config: LogStoreConfig| {
+        let pool = pool.clone();
+        async move { logs::maintain_logs(&pool, "graphpg_worker", &config).await }
+    };
+    maintain(config.clone()).await.expect("maintain");
+    assert!(log_partitions(&pool).await.len() >= 3);
+
+    let name = |hours: i64| {
+        let at = Utc::now() - ChronoDuration::hours(hours);
+        (at, format!("logs_{}", at.format("%Y%m%d%H")))
+    };
+    let add = |hours: i64| {
+        let pool = pool.clone();
+        let (at, name) = name(hours);
+        async move {
+            let from = at.format("%Y-%m-%d %H:00:00+00");
+            let sql = format!(
+                "DROP TABLE IF EXISTS graphpg_worker.{name};
+                 CREATE TABLE graphpg_worker.{name} PARTITION OF graphpg_worker.logs
+                 FOR VALUES FROM ('{from}') TO ('{from}'::timestamptz + interval '1 hour');
+                 INSERT INTO graphpg_worker.logs (at, level, target, message, instance)
+                 SELECT '{from}'::timestamptz, 'INFO', 't', repeat(md5(n::text), 30), 'i'
+                 FROM generate_series(1, 5000) n"
+            );
+            sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .expect("old partition");
+        }
+    };
+    for hours in [200, 100, 50] {
+        add(hours).await;
+    }
+    // Several processes at once: nothing fails
+    for result in futures::future::join_all((0..4).map(|_| maintain(config.clone()))).await {
+        result.expect("maintain");
+    }
+    let left = log_partitions(&pool).await;
+    assert!(!left.contains(&name(200).1), "older than 7 days");
+    assert!(left.contains(&name(100).1) && left.contains(&name(50).1));
+
+    // Each has about 6 MB: only the newer one fits
+    let small = LogStoreConfig {
+        max_size_mb: 10,
+        ..config
+    };
+    maintain(small).await.expect("maintain");
+    let left = log_partitions(&pool).await;
+    assert!(left.contains(&name(50).1));
+    assert!(!left.contains(&name(100).1), "over the size limit");
+}
+
+#[derive(Clone, Default)]
+struct Graphql {
+    calls: Arc<Mutex<Vec<Value>>>,
+}
+
+/// Is unavailable for the first mutation, then answers.
+async fn graphql_handler(
+    State(state): State<Graphql>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    assert_eq!(headers["x-role"], "importer");
+    let mut calls = state.calls.lock().unwrap();
+    calls.push(body.clone());
+    if body["query"].as_str().unwrap().starts_with("query") {
+        return (
+            StatusCode::OK,
+            Json(json!({"data": {"customer": {"id": 42}}})),
+        );
+    }
+    if calls.len() == 2 {
+        let error = json!({"errors": [{"message": "Ann is unavailable", "extensions": {"code": "DATABASE_UNAVAILABLE"}}]});
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(error));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({"data": {"upsertOrder": {"id": 7}}})),
+    )
+}
+
+#[tokio::test]
+async fn workflow_continues_where_it_failed() {
+    let pool = connect_and_setup().await;
+    sqlx::raw_sql(AssertSqlSafe(
+        "CREATE SCHEMA IF NOT EXISTS worker_test_sink;
+         CREATE TABLE IF NOT EXISTS worker_test_sink.lines (run text NOT NULL, line jsonb NOT NULL);
+         DELETE FROM graphpg_worker.workflow_runs WHERE workflow IN ('import', 'broken');",
+    ))
+    .execute(&pool)
+    .await
+    .expect("sink");
+    let state = Graphql::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/graphql", post(graphql_handler))
+        .with_state(state.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let queue = format!("q_flow_{}", Uuid::now_v7().simple());
+    let yaml = format!(
+        r#"
+worker:
+  poll_interval: 100ms
+  shutdown_grace: 5s
+  queues:
+    {queue}: {{ retry: {{ max_attempts: 3, backoff: 100ms, max_backoff: 200ms }} }}
+  graphql:
+    api: {{ url: 'http://{api}/graphql', headers: {{ x-role: importer }} }}
+  targets:
+    line:
+      kind: sql
+      queue: {queue}
+      statement: INSERT INTO worker_test_sink.lines SELECT $1->>'run', $1->'line'
+      pass_payload: true
+    import:
+      kind: workflow
+      queue: {queue}
+      description: Imports orders
+      steps:
+        - name: message
+          kind: parse
+          from: .payload.text
+          format: {{ type: delimited, separators: ['|'], key_by_first: true }}
+        - name: customer
+          kind: graphql
+          query: 'query ($name: String!) {{ customer(name: $name) {{ id }} }}'
+          variables: '{{name: .steps.message.CUS[0][1]}}'
+        - name: order
+          kind: map
+          expression: |
+            .steps as $s | {{
+              customerId: $s.customer.customer.id,
+              lines: [$s.message.LIN[] | {{sku: .[1], quantity: (.[2] | tonumber)}}]
+            }}
+        - name: save
+          kind: graphql
+          query: 'mutation ($order: OrderInput!) {{ upsertOrder(input: $order) {{ id }} }}'
+          variables: '{{order: .steps.order}}'
+        - name: never
+          kind: sql
+          when: .steps.order.lines | length > 100
+          statement: SELECT 1/0
+        - name: count
+          kind: sql
+          statement: SELECT ($1->>'n')::int * 2 AS double
+          params: '{{n: (.steps.order.lines | length)}}'
+          rows: true
+        - name: lines
+          kind: enqueue
+          target: line
+          payloads: '.job.id as $run | [.steps.order.lines[] | {{run: $run, line: .}}]'
+    broken:
+      kind: workflow
+      queue: {queue}
+      keep_outputs: false
+      steps:
+        - {{ name: ok, kind: map, expression: .payload }}
+        - {{ name: bad, kind: map, expression: '.payload.name.first', when: .payload.fail }}
+telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}
+"#
+    );
+    let mut config = graphpg_worker::config::load_from_str(&yaml).expect("config");
+    config.board = BoardConfig {
+        enabled: Some(true),
+        listen: free_addr(),
+        ..Default::default()
+    };
+    let base = format!("http://{}/api/v1/graphpg", config.board.listen);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = tokio::spawn(run_with_shutdown(
+        pool.clone(),
+        config,
+        Mode::Dev,
+        None,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let http = reqwest::Client::new();
+    let run = |workflow: &'static str, body: Value| {
+        let request = http
+            .post(format!("{base}/workflows/{workflow}/run"))
+            .json(&body);
+        async move {
+            for _ in 0..50 {
+                if let Ok(response) = request.try_clone().unwrap().send().await {
+                    return response.json::<Value>().await.expect("json");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("the worker did not start");
+        }
+    };
+    let finished = |id: String| {
+        let url = format!("{base}/jobs/{id}");
+        async move {
+            let mut job = Value::Null;
+            for _ in 0..150 {
+                job = get_json(url.clone()).await;
+                if ["Done", "Killed"].contains(&job["status"].as_str().unwrap()) {
+                    return job;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("not finished: {job}");
+        }
+    };
+
+    let text = "CUS|Ann\rLIN|a-1|2\rLIN|b-2|5\r";
+    let body = json!({"payload": {"text": text}, "key": "order-1"});
+    let id = run("import", body.clone()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(run("import", body).await["id"], json!(id), "same key");
+    let job = finished(id.clone()).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let steps: Vec<(&str, &str, i64)> = job["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["name"].as_str().unwrap(),
+                s["status"].as_str().unwrap(),
+                s["attempts"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("message", "done", 2),
+            ("customer", "done", 1),
+            ("order", "done", 2),
+            ("save", "done", 2),
+            ("never", "skipped", 1),
+            ("count", "done", 1),
+            ("lines", "done", 1),
+        ]
+    );
+    assert_eq!(job["steps"][5]["output"], json!([{"double": 4}]));
+    assert_eq!(job["steps"][6]["output"], json!({"jobs": 2}));
+    // The query ran once, though the run was tried twice
+    let calls = state.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["variables"], json!({"name": "Ann"}));
+    assert_eq!(
+        calls[2]["variables"]["order"],
+        json!({"customerId": 42, "lines": [{"sku": "a-1", "quantity": 2}, {"sku": "b-2", "quantity": 5}]})
+    );
+    let mut lines = 0i64;
+    for _ in 0..100 {
+        lines = sqlx::query_scalar("SELECT count(*) FROM worker_test_sink.lines WHERE run = $1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if lines == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lines, 2);
+
+    // The details of an error can hold data: they are with the step, not in the job or the logs
+    let failed = run("broken", json!({"payload": {"name": "Zoe", "fail": true}})).await;
+    let failed = finished(failed["id"].as_str().unwrap().to_string()).await;
+    assert_eq!(failed["status"], "Killed");
+    assert!(failed["steps"][1]["error"]
+        .as_str()
+        .unwrap()
+        .contains("Zoe"));
+    let result = failed["result"].to_string();
+    assert!(
+        result.contains("step `bad`") && !result.contains("Zoe"),
+        "{result}"
+    );
+    // Without `keep_outputs`, a run that succeeds leaves no results
+    let ok = run("broken", json!({"payload": {"name": "Zoe"}})).await;
+    let ok = finished(ok["id"].as_str().unwrap().to_string()).await;
+    assert_eq!(ok["steps"][0]["output"], Value::Null);
+
+    let workflows = get_json(format!("{base}/workflows")).await;
+    assert_eq!(workflows[0]["name"], "broken");
+    assert_eq!(
+        (&workflows[0]["runs"], &workflows[0]["failed"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(workflows[1]["steps"][1]["detail"], "api");
+    assert!(!workflows.to_string().contains("importer"), "no headers");
+    let runs = get_json(format!("{base}/workflows/broken/runs")).await;
+    assert_eq!(runs["runs"][1]["step"], "bad");
+    let unknown = http
+        .post(format!("{base}/workflows/line/run"))
+        .json(&json!({}));
+    assert_eq!(unknown.send().await.unwrap().status(), 404);
+
+    let _ = stop.send(());
+    worker.await.expect("join").expect("worker stops cleanly");
 }

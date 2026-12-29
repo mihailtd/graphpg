@@ -1,5 +1,6 @@
 //! Configuration loading and validation for `graphpg-worker`.
 
+use crate::jq::Program;
 use chrono_tz::Tz;
 use clap::ValueEnum;
 use cron::Schedule;
@@ -231,6 +232,9 @@ pub struct WorkerSection {
     pub queues: BTreeMap<String, QueueConfig>,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
+    /// The GraphQL APIs that `graphql` steps of workflows call, by name.
+    #[serde(default)]
+    pub graphql: BTreeMap<String, GraphqlEndpoint>,
     #[serde(default)]
     pub schedules: BTreeMap<String, ScheduleConfig>,
 }
@@ -252,7 +256,23 @@ impl Default for WorkerSection {
             pause_recheck_interval: default_pause_recheck_interval(),
             queues: BTreeMap::new(),
             targets: BTreeMap::new(),
+            graphql: BTreeMap::new(),
             schedules: BTreeMap::new(),
+        }
+    }
+}
+
+impl WorkerSection {
+    /// The endpoint called `name`, or the only one there is.
+    pub fn graphql_endpoint(&self, name: Option<&str>) -> Result<&GraphqlEndpoint, String> {
+        let mut endpoints = self.graphql.values();
+        match (name, endpoints.next(), endpoints.next()) {
+            (Some(name), ..) => self
+                .graphql
+                .get(name)
+                .ok_or_else(|| format!("`{name}` is not defined in worker.graphql")),
+            (None, Some(only), None) => Ok(only),
+            _ => Err("name one of worker.graphql".into()),
         }
     }
 }
@@ -399,12 +419,198 @@ pub enum TargetConfig {
         #[serde(default)]
         pass_payload: bool,
     },
+    /// Steps that run one after the other, each with the results of those before.
+    Workflow {
+        queue: String,
+        #[serde(default)]
+        description: Option<String>,
+        steps: Vec<StepConfig>,
+        /// Whether the results of the steps stay in the database once the run succeeds.
+        #[serde(default = "default_true")]
+        keep_outputs: bool,
+    },
+}
+
+/// A step of a workflow. Its expressions are jq, on `{payload, steps, job}`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StepConfig {
+    pub name: String,
+    /// Skips the step (its result is `null`) unless this is neither `false` nor `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(flatten)]
+    pub action: StepAction,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepAction {
+    /// Makes JSON of a text.
+    Parse { from: String, format: ParseFormat },
+    /// Makes a value of the earlier results.
+    Map { expression: String },
+    /// Runs a query or mutation at a GraphQL endpoint, such as graphpg.
+    Graphql {
+        /// Name in `worker.graphql`; not needed when there is only one.
+        #[serde(default)]
+        endpoint: Option<String>,
+        query: String,
+        #[serde(default)]
+        variables: Option<String>,
+    },
+    Http {
+        #[serde(default)]
+        method: HttpMethod,
+        /// `{name}` in the path is replaced by that of `params`.
+        url: String,
+        /// An object; what the path does not use goes to the query string.
+        #[serde(default)]
+        params: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        timeout: Option<HumanDuration>,
+    },
+    Sql {
+        statement: String,
+        /// Bound as `$1` (jsonb).
+        #[serde(default)]
+        params: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        statement_timeout: Option<HumanDuration>,
+        /// Whether the result is the list of rows the statement returns, instead of their number.
+        #[serde(default)]
+        rows: bool,
+    },
+    /// Adds a job for each payload.
+    Enqueue { target: String, payloads: String },
+}
+
+impl StepAction {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Parse { .. } => "parse",
+            Self::Map { .. } => "map",
+            Self::Graphql { .. } => "graphql",
+            Self::Http { .. } => "http",
+            Self::Sql { .. } => "sql",
+            Self::Enqueue { .. } => "enqueue",
+        }
+    }
+
+    /// Whether the step does more than compute a value.
+    pub fn has_effects(&self) -> bool {
+        !matches!(self, Self::Parse { .. } | Self::Map { .. })
+    }
+
+    /// The jq expressions, with the names of their fields.
+    pub fn expressions(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Parse { from, .. } => vec![("from", from)],
+            Self::Map { expression } => vec![("expression", expression)],
+            Self::Graphql { variables, .. } => variables
+                .iter()
+                .map(|v| ("variables", v.as_str()))
+                .collect(),
+            Self::Http { params, body, .. } => params
+                .iter()
+                .map(|v| ("params", v.as_str()))
+                .chain(body.iter().map(|v| ("body", v.as_str())))
+                .collect(),
+            Self::Sql { params, .. } => params.iter().map(|v| ("params", v.as_str())).collect(),
+            Self::Enqueue { payloads, .. } => vec![("payloads", payloads)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    #[default]
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ParseFormat {
+    Json {},
+    Csv {
+        #[serde(default = "default_csv_delimiter")]
+        delimiter: char,
+        /// Whether the first line has the names: rows are objects, otherwise lists.
+        #[serde(default = "default_true")]
+        header: bool,
+    },
+    /// Rows split at separators, one inside the other: lists of lists.
+    Delimited {
+        /// Any line ending when missing.
+        #[serde(default)]
+        row_separator: Option<String>,
+        separators: Vec<String>,
+        /// An object of the rows by their first field, instead of a list.
+        #[serde(default)]
+        key_by_first: bool,
+    },
+    FixedWidth {
+        columns: Vec<FixedWidthColumn>,
+    },
+    Xml {
+        /// Elements that are always a list, also when there is one.
+        #[serde(default)]
+        lists: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedWidthColumn {
+    pub name: String,
+    /// Position of the first character, from 1.
+    pub start: usize,
+    pub length: usize,
+}
+
+fn default_csv_delimiter() -> char {
+    ','
+}
+
+/// A GraphQL API that workflows call.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphqlEndpoint {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_queue_timeout")]
+    pub timeout: HumanDuration,
 }
 
 impl TargetConfig {
     pub fn queue(&self) -> &str {
         match self {
-            Self::Http { queue, .. } | Self::Sql { queue, .. } => queue,
+            Self::Http { queue, .. } | Self::Sql { queue, .. } | Self::Workflow { queue, .. } => {
+                queue
+            }
         }
     }
 }
@@ -618,6 +824,38 @@ pub struct LogsConfig {
     pub level: String,
     #[serde(default)]
     pub format: LogFormat,
+    #[serde(default)]
+    pub store: LogStoreConfig,
+}
+
+/// The copy of the logs in PostgreSQL, which the board shows for all processes. Short-term only.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogStoreConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_log_retention")]
+    pub retention: HumanDuration,
+    /// Size of the table on disk over which the oldest hours are dropped.
+    #[serde(default = "default_log_max_size_mb")]
+    pub max_size_mb: u32,
+}
+
+impl Default for LogStoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention: default_log_retention(),
+            max_size_mb: default_log_max_size_mb(),
+        }
+    }
+}
+
+fn default_log_retention() -> HumanDuration {
+    HumanDuration(Duration::from_secs(7 * 86_400))
+}
+fn default_log_max_size_mb() -> u32 {
+    500
 }
 
 impl Default for LogsConfig {
@@ -625,6 +863,7 @@ impl Default for LogsConfig {
         Self {
             level: default_log_level(),
             format: LogFormat::Text,
+            store: LogStoreConfig::default(),
         }
     }
 }
@@ -696,6 +935,89 @@ impl WorkerConfig {
             map
         } else {
             self.worker.queues.clone()
+        }
+    }
+
+    fn validate_steps(&self, workflow: &str, steps: &[StepConfig], errors: &mut Vec<String>) {
+        if steps.is_empty() {
+            errors.push(format!("worker.targets.{workflow}.steps cannot be empty"));
+        }
+        let mut names = std::collections::HashSet::new();
+        for step in steps {
+            let mut fail = |message: String| {
+                errors.push(format!(
+                    "worker.targets.{workflow}.steps.{}{message}",
+                    step.name
+                ));
+            };
+            if !is_valid_pg_ident(&step.name) {
+                fail(" must have a name of letters, digits and `_`".into());
+            }
+            if !names.insert(&step.name) {
+                fail(" is there twice".into());
+            }
+            let when = step.when.iter().map(|code| ("when", code.as_str()));
+            for (field, code) in when.chain(step.action.expressions()) {
+                if let Err(err) = Program::compile(code) {
+                    fail(format!(".{field}: {err}"));
+                }
+            }
+            match &step.action {
+                StepAction::Parse { format, .. } => match format {
+                    ParseFormat::Csv { delimiter, .. } if !delimiter.is_ascii() => {
+                        fail(".format.delimiter must be an ASCII character".into());
+                    }
+                    ParseFormat::Delimited {
+                        separators,
+                        row_separator,
+                        ..
+                    } if separators.is_empty()
+                        || separators.iter().chain(row_separator).any(String::is_empty) =>
+                    {
+                        fail(".format.separators must have values, none of them empty".into());
+                    }
+                    ParseFormat::FixedWidth { columns }
+                        if columns.is_empty()
+                            || columns.iter().any(|c| c.start == 0 || c.length == 0) =>
+                    {
+                        fail(
+                            ".format.columns must have columns with start and length from 1".into(),
+                        );
+                    }
+                    _ => {}
+                },
+                StepAction::Graphql { endpoint, .. } => {
+                    if let Err(err) = self.worker.graphql_endpoint(endpoint.as_deref()) {
+                        fail(format!(".endpoint: {err}"));
+                    }
+                }
+                StepAction::Http { url, .. } => {
+                    let host = url
+                        .split_once("://")
+                        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest));
+                    if !is_http_url(url) || host.is_none_or(|host| host.contains(['{', '}'])) {
+                        fail(".url must start with http:// or https:// and a fixed host".into());
+                    }
+                }
+                StepAction::Sql {
+                    statement, role, ..
+                } => {
+                    if statement.trim().is_empty() {
+                        fail(".statement cannot be empty".into());
+                    }
+                    if role.as_deref().is_some_and(|r| !is_valid_pg_ident(r)) {
+                        fail(".role is not a valid PostgreSQL identifier".into());
+                    }
+                }
+                StepAction::Enqueue { target, .. } => {
+                    if !self.worker.targets.contains_key(target) {
+                        fail(format!(
+                            ".target `{target}` is not defined in worker.targets"
+                        ));
+                    }
+                }
+                StepAction::Map { .. } => {}
+            }
         }
     }
 
@@ -795,6 +1117,18 @@ impl WorkerConfig {
                         errors.push(format!("worker.targets.{name}.statement cannot be empty"));
                     }
                 }
+                TargetConfig::Workflow { steps, .. } => {
+                    self.validate_steps(name, steps, &mut errors);
+                }
+            }
+        }
+
+        for (name, endpoint) in &self.worker.graphql {
+            if !is_http_url(&endpoint.url) {
+                errors.push(format!(
+                    "worker.graphql.{name}.url `{}` must start with http:// or https://",
+                    endpoint.url
+                ));
             }
         }
 
@@ -909,6 +1243,15 @@ impl WorkerConfig {
             }
         }
 
+        let store = &self.telemetry.logs.store;
+        let hours = store.retention.0.as_secs() / 3600;
+        if !(1..=30 * 24).contains(&hours) {
+            errors.push("telemetry.logs.store.retention must be between 1h and 30d".into());
+        }
+        if store.max_size_mb < 10 {
+            errors.push("telemetry.logs.store.max_size_mb must be at least 10".into());
+        }
+
         if !self.telemetry.metrics.path.starts_with('/') {
             errors.push("telemetry.metrics.path must start with '/'".into());
         }
@@ -939,6 +1282,10 @@ pub fn normalize_cron(expr: &str) -> String {
             }
         }
     }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 pub fn is_https_or_localhost(url: &str) -> bool {
@@ -1100,6 +1447,65 @@ database:
 "#;
         let err = load_from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("DATABASE_URL"), "{err}");
+    }
+
+    #[test]
+    fn workflows_are_checked() {
+        let load = |step: &str| {
+            let yaml = format!(
+                "worker:\n  graphql: {{ api: {{ url: 'http://graphpg:8080/graphql' }} }}\n  targets:\n    w:\n      kind: workflow\n      queue: default\n      steps:\n        - {step}\n"
+            );
+            load_from_str(&yaml).map_err(|err| err.to_string())
+        };
+        for good in [
+            "{ name: a, kind: map, expression: '.payload', when: '.payload.x' }",
+            "{ name: a, kind: parse, from: '.payload', format: { type: csv, delimiter: ';' } }",
+            "{ name: a, kind: parse, from: '.payload', format: { type: json } }",
+            "{ name: a, kind: graphql, query: '{ a }' }",
+            "{ name: a, kind: http, method: GET, url: 'https://api.test/{id}', params: '{id: 1}' }",
+            "{ name: a, kind: sql, statement: 'SELECT 1', rows: true }",
+            "{ name: a, kind: enqueue, target: w, payloads: '[]' }",
+        ] {
+            let config = load(good).unwrap_or_else(|err| panic!("{good}: {err}"));
+            assert_eq!(config.worker.targets["w"].queue(), "default");
+        }
+        for (bad, message) in [
+            ("{ name: a, kind: map, expression: '.payload |' }", "jq"),
+            ("{ name: a, kind: map, expression: 'nope' }", "nope"),
+            ("{ name: a, kind: map, expression: '.', when: 'nope' }", "when"),
+            ("{ name: a, kind: map, expression: '.', extra: 1 }", "extra"),
+            ("{ name: a-b, kind: map, expression: '.' }", "name"),
+            ("{ name: a, kind: graphql, endpoint: other, query: '{ a }' }", "other"),
+            ("{ name: a, kind: http, url: 'https://{host}/' }", "host"),
+            ("{ name: a, kind: enqueue, target: x, payloads: '[]' }", "`x`"),
+            (
+                "{ name: a, kind: parse, from: '.', format: { type: delimited, separators: [''] } }",
+                "separators",
+            ),
+            (
+                "{ name: a, kind: map, expression: '.' }\n        - { name: a, kind: map, expression: '.' }",
+                "twice",
+            ),
+        ] {
+            let err = load(bad).unwrap_err();
+            assert!(err.contains(message), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn log_store_has_limits() {
+        let load =
+            |store: &str| load_from_str(&format!("telemetry: {{ logs: {{ store: {store} }} }}"));
+        let store = load("{ retention: 12h }").unwrap().telemetry.logs.store;
+        assert!(store.enabled);
+        assert_eq!(store.max_size_mb, 500);
+        for bad in [
+            "{ retention: 5m }",
+            "{ retention: 90d }",
+            "{ max_size_mb: 1 }",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

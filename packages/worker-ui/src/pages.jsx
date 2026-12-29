@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { post, useApi } from "./api.js";
 import {
   Badge,
   ConfirmButton,
   formatNumber,
-  jobState,
+  JobBadge,
+  Json,
   Page,
   PauseButton,
   PausedBadge,
@@ -12,6 +13,7 @@ import {
   Time,
 } from "./components.jsx";
 import { href } from "./router.js";
+import { StepRuns } from "./workflows.jsx";
 
 const waiting = (jobs) => (jobs.Pending ?? 0) + (jobs.Queued ?? 0);
 const failed = (jobs) => (jobs.Failed ?? 0) + (jobs.Killed ?? 0);
@@ -132,7 +134,7 @@ export function Queues() {
 
 export function Targets() {
   const { data, error, reload } = useApi("overview");
-  const kinds = { http: "HTTP webhook", sql: "SQL statement" };
+  const kinds = { http: "HTTP webhook", sql: "SQL statement", workflow: "Workflow" };
   return (
     <Page title="Targets" hint="What jobs call when they run." error={error} loading={!data}>
       <Table
@@ -145,7 +147,12 @@ export function Targets() {
             "Target",
             (t) => (
               <>
-                {t.name} <PausedBadge pause={t.paused} />
+                {t.kind === "workflow" ? (
+                  <a href={href(`workflows/${encodeURIComponent(t.name)}`)}>{t.name}</a>
+                ) : (
+                  t.name
+                )}{" "}
+                <PausedBadge pause={t.paused} />
               </>
             ),
           ],
@@ -265,13 +272,6 @@ export function Jobs({ query }) {
   );
 }
 
-function JobBadge({ job }) {
-  const [label, tone] = jobState(job);
-  return <Badge tone={tone}>{label}</Badge>;
-}
-
-const Json = ({ value }) => <pre>{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</pre>;
-
 const Field = ({ name, children }) => (
   <div>
     <dt>{name}</dt>
@@ -297,7 +297,11 @@ export function JobDetail({ id }) {
           <ConfirmButton
             label="Replay"
             title="Replay this job?"
-            text="It runs again now, with all its attempts."
+            text={
+              job.steps
+                ? "It continues now, with all its attempts. Requests and statements that succeeded are not repeated."
+                : "It runs again now, with all its attempts."
+            }
             className="primary"
             onConfirm={async () => {
               await post("jobs", id, "replay");
@@ -329,7 +333,11 @@ export function JobDetail({ id }) {
             <Field name="Worker">{job.worker && <code>{job.worker}</code>}</Field>
             <Field name="Key">{job.idempotency_key && <code>{job.idempotency_key}</code>}</Field>
             <Field name="Flags">{job.flags.join(", ")}</Field>
+            <Field name="Logs">
+              <a href={href("logs", { job: job.id })}>Logs of this job</a>
+            </Field>
           </dl>
+          {job.steps && <StepRuns steps={job.steps} />}
           <h2>Payload</h2>
           <Json value={job.payload ?? null} />
           {job.result !== null && (
@@ -426,55 +434,121 @@ export function Workers() {
   );
 }
 
-const KEEP = 500;
+const LEVELS = [
+  ["", "All levels"],
+  ["INFO", "Info and above"],
+  ["WARN", "Warnings and errors"],
+  ["ERROR", "Errors"],
+];
+const TONES = { ERROR: "bad", WARN: "warn", INFO: "info" };
+const clock = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
 
-export function Logs() {
-  const { data } = useApi("overview");
-  const [entries, setEntries] = useState([]);
-  const [connected, setConnected] = useState(true);
-  const count = useRef(0);
+function Search({ value, onChange }) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        onChange(text.trim());
+      }}
+    >
+      <input
+        type="search"
+        aria-label="Search"
+        placeholder="Search, then Enter"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
+    </form>
+  );
+}
 
-  useEffect(() => {
-    const source = new EventSource("api/v1/events");
-    source.onopen = () => setConnected(true);
-    source.onerror = () => setConnected(false);
-    source.onmessage = (event) => {
-      const entry = { ...JSON.parse(event.data), key: count.current++ };
-      setEntries((last) => [entry, ...last].slice(0, KEEP));
-    };
-    return () => source.close();
-  }, []);
+const LogFields = ({ fields }) =>
+  Object.entries(fields)
+    .filter(([name]) => name !== "task_id" && name !== "job_id")
+    .map(([name, value]) => (
+      <span key={name} className="field">
+        <span className="muted">{name}</span> {typeof value === "string" ? value : JSON.stringify(value)}
+      </span>
+    ));
 
-  const tones = { ERROR: "bad", WARN: "warn", INFO: "info" };
+export function Logs({ query }) {
+  const filter = {
+    level: query.get("level") ?? "",
+    search: query.get("search") ?? "",
+    job: query.get("job") ?? "",
+  };
+  const before = query.get("before") ?? "";
+  const { data: overview } = useApi("overview");
+  const { data, error } = useApi(`logs?${new URLSearchParams({ ...filter, before })}`);
+  const go = (changes) => {
+    window.location.hash = href("logs", { ...filter, ...changes });
+  };
   return (
     <Page
-      title="Live log"
-      hint="What this process logs about its jobs from now on. Other containers have logs of their own."
-      error={connected ? null : "The log is disconnected. Reconnecting…"}
+      title="Logs"
+      hint={
+        overview && !overview.stores_logs
+          ? "This process does not store its logs (telemetry.logs.store.enabled)."
+          : "Of all containers, newest first. Kept for a short time only."
+      }
+      error={error}
+      loading={!data}
+      actions={
+        <>
+          <Search value={filter.search} onChange={(search) => go({ search })} />
+          <select aria-label="Level" value={filter.level} onChange={(event) => go({ level: event.target.value })}>
+            {LEVELS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </>
+      }
     >
-      {data && !data.runs_jobs ? (
-        <p className="empty">This process only serves the board and runs no jobs, so its log stays empty.</p>
-      ) : (
-        <Table
-          label="Log"
-          rows={entries}
-          rowKey={(entry) => entry.key}
-          empty="Nothing logged yet."
-          columns={[
-            ["Time", (entry) => <time>{new Date(entry.timestamp).toLocaleTimeString()}</time>],
-            ["Level", (entry) => <Badge tone={tones[entry.level]}>{entry.level}</Badge>],
-            ["Message", (entry) => entry.fields?.message ?? JSON.stringify(entry.fields)],
-            [
-              "Job",
-              (entry) => (
-                <a href={href(`jobs/${encodeURIComponent(entry.span.task_id)}`)}>
-                  <code>{entry.span.task_id}</code>
+      {filter.job && (
+        <p className="filter">
+          Only job <code>{filter.job}</code>{" "}
+          <button type="button" onClick={() => go({ job: "" })}>
+            Show all
+          </button>
+        </p>
+      )}
+      <Table
+        label="Logs"
+        rows={data?.logs ?? []}
+        rowKey={(log) => log.id}
+        empty="No logs match."
+        columns={[
+          ["Time", (log) => <time dateTime={log.at}>{clock.format(new Date(log.at))}</time>],
+          ["Level", (log) => <Badge tone={TONES[log.level]}>{log.level}</Badge>],
+          [
+            "Message",
+            (log) => (
+              <>
+                {log.message} <LogFields fields={log.fields} />
+              </>
+            ),
+            "wrap",
+          ],
+          [
+            "Job",
+            (log) =>
+              log.job_id && (
+                <a href={href(`jobs/${encodeURIComponent(log.job_id)}`)} title={log.job_id}>
+                  <code>…{log.job_id.slice(-8)}</code>
                 </a>
               ),
-            ],
-          ]}
-        />
-      )}
+          ],
+          ["Container", (log) => <code>{log.instance}</code>],
+        ]}
+      />
+      <nav className="actions pager" aria-label="Pages">
+        {before && <a href={href("logs", filter)}>Newest</a>}
+        {data?.next && <a href={href("logs", { ...filter, before: data.next })}>Older</a>}
+      </nav>
     </Page>
   );
 }

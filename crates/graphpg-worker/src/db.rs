@@ -94,6 +94,7 @@ pub fn quote_ident(ident: &str) -> String {
 /// Renders the idempotent DDL installing the `graphpg_worker` SQL façade and operational tables.
 pub fn render_facade_sql(schema: &str) -> String {
     let s = quote_ident(schema);
+    let schema_literal = format!("'{}'", schema.replace('\'', "''"));
     format!(
         r#"CREATE SCHEMA IF NOT EXISTS {s};
 
@@ -119,6 +120,40 @@ CREATE TABLE IF NOT EXISTS {s}.schedule_state (
     name text PRIMARY KEY,
     last_slot timestamptz NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Logs of every process, in one partition an hour (`maintain_logs` makes and drops them)
+CREATE TABLE IF NOT EXISTS {s}.logs (
+    at timestamptz NOT NULL,
+    id bigserial,
+    level text NOT NULL,
+    target text NOT NULL,
+    message text NOT NULL,
+    job_id text,
+    instance text NOT NULL,
+    fields jsonb NOT NULL DEFAULT '{{}}'::jsonb,
+    PRIMARY KEY (at, id)
+) PARTITION BY RANGE (at);
+CREATE INDEX IF NOT EXISTS logs_job_id_idx ON {s}.logs (job_id, at DESC) WHERE job_id IS NOT NULL;
+
+-- Runs of `kind: workflow` targets. A run is a job: its queue retries, pauses and replays it
+CREATE TABLE IF NOT EXISTS {s}.workflow_runs (
+    job_id text PRIMARY KEY,
+    workflow text NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS workflow_runs_workflow_idx ON {s}.workflow_runs (workflow, job_id DESC);
+CREATE TABLE IF NOT EXISTS {s}.workflow_steps (
+    job_id text NOT NULL REFERENCES {s}.workflow_runs ON DELETE CASCADE,
+    step text NOT NULL,
+    position integer NOT NULL,
+    status text NOT NULL,
+    attempts integer NOT NULL DEFAULT 1,
+    output jsonb,
+    error text,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    finished_at timestamptz,
+    PRIMARY KEY (job_id, step)
 );
 
 DROP FUNCTION IF EXISTS {s}.enqueue(text, text, jsonb, timestamptz, text, integer, integer);
@@ -548,9 +583,73 @@ BEGIN
     );
 
     GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+    DELETE FROM {s}.workflow_runs r
+    WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = r.job_id);
+
     RETURN v_deleted;
 END;
 $$;
+
+-- As its owner, since a worker of a manual installation may not create tables
+CREATE OR REPLACE FUNCTION {s}.maintain_logs(
+    p_retention interval,
+    p_max_bytes bigint
+) RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_hour timestamptz := date_trunc('hour', now(), 'UTC');
+    v_current text := 'logs_' || to_char(v_hour AT TIME ZONE 'UTC', 'YYYYMMDDHH24');
+    v_from timestamptz;
+    v_name text;
+    v_size bigint;
+    v_total bigint := 0;
+BEGIN
+    -- One process at a time; the others find the work done
+    IF NOT pg_try_advisory_xact_lock(hashtext({schema_literal} || '.maintain_logs')) THEN
+        RETURN;
+    END IF;
+    PERFORM set_config('lock_timeout', '5s', true);
+
+    FOR i IN -1..1 LOOP
+        v_from := v_hour + make_interval(hours => i);
+        v_name := 'logs_' || to_char(v_from AT TIME ZONE 'UTC', 'YYYYMMDDHH24');
+        IF to_regclass(format('%I.%I', {schema_literal}, v_name)) IS NULL THEN
+            EXECUTE format(
+                'CREATE TABLE {s}.%I PARTITION OF {s}.logs FOR VALUES FROM (%L) TO (%L)',
+                v_name, v_from, v_from + interval '1 hour'
+            );
+        END IF;
+    END LOOP;
+
+    -- Newest first: what is left once the size is reached is older
+    FOR v_name, v_size IN
+        SELECT c.relname, pg_total_relation_size(c.oid)
+        FROM pg_inherits i
+        JOIN pg_class c ON c.oid = i.inhrelid
+        WHERE i.inhparent = '{s}.logs'::regclass
+        ORDER BY c.relname DESC
+    LOOP
+        v_total := v_total + v_size;
+        IF v_name > v_current THEN
+            CONTINUE;
+        ELSIF v_name = v_current THEN
+            IF v_total > p_max_bytes THEN
+                EXECUTE format('TRUNCATE {s}.%I', v_name);
+            END IF;
+        ELSIF v_total > p_max_bytes
+            OR v_name < 'logs_' || to_char((now() - p_retention) AT TIME ZONE 'UTC', 'YYYYMMDDHH24')
+        THEN
+            EXECUTE format('DROP TABLE {s}.%I', v_name);
+        END IF;
+    END LOOP;
+END;
+$$;
+REVOKE ALL ON FUNCTION {s}.maintain_logs(interval, bigint) FROM PUBLIC;
 "#
     )
 }
@@ -627,7 +726,15 @@ pub async fn setup_database(
                 .bind(format!("{}.paused_flags", quote_ident(schema)))
                 .fetch_one(pool)
                 .await?;
-            if exists.is_none() || queues_tbl.is_none() || flags_tbl.is_none() {
+            let logs_fn: Option<String> = sqlx::query_scalar("SELECT to_regprocedure($1)::text")
+                .bind(format!(
+                    "{}.maintain_logs(interval,bigint)",
+                    quote_ident(schema)
+                ))
+                .fetch_one(pool)
+                .await?;
+            if exists.is_none() || queues_tbl.is_none() || flags_tbl.is_none() || logs_fn.is_none()
+            {
                 return Err(DbError::ManualInstallMissing(format!(
                     "worker.install is `manual` and `{schema}` schema objects are missing or outdated; run `graphpg-worker sql` to install or upgrade the schema"
                 )));

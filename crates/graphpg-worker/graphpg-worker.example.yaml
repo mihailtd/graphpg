@@ -93,6 +93,27 @@ worker:
       statement: "SELECT portal.extend_schedule_slots()"
       statement_timeout: 120s
 
+    # A workflow: steps that pass their results on (docs/worker.md, "Workflows").
+    # import_contacts:
+    #   kind: workflow
+    #   queue: imports
+    #   steps:
+    #     - name: rows
+    #       kind: parse
+    #       from: .payload.text
+    #       format: { type: csv }
+    #     - name: save
+    #       kind: graphql
+    #       query: |
+    #         mutation ($inputs: [CreateContactInput!]!) {
+    #           createContacts(inputs: $inputs, onConflict: { key: EMAIL }) { contacts { id } }
+    #         }
+    #       variables: "{ inputs: .steps.rows }"
+
+  # The GraphQL APIs of `graphql` steps:
+  # graphql:
+  #   graphpg: { url: http://127.0.0.1:4000/graphql }
+
   schedules:
     programme_reminders:
       cron: "*/30 * * * * *"
@@ -132,6 +153,7 @@ telemetry:
   logs:
     level: info
     format: text
+    store: { enabled: true, retention: 7d, max_size_mb: 500 }   # for the Logs page
   metrics:
     enabled: true
     path: /metrics

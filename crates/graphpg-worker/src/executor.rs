@@ -4,6 +4,7 @@ use crate::config::{RetryConfig, TargetConfig, UnknownTargetPolicy, WorkerConfig
 use crate::db::{self, quote_ident, PauseSnapshot};
 use crate::metrics::{JobOutcome, WorkerMetrics};
 use crate::signing::sign_webhook;
+use crate::workflow::Workflows;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, PgPool};
@@ -123,6 +124,7 @@ pub struct JobExecutor {
     pause_recheck_interval: Duration,
     pause_cache: Arc<PauseCache>,
     metrics: Arc<WorkerMetrics>,
+    workflows: Workflows,
 }
 
 impl JobExecutor {
@@ -133,6 +135,7 @@ impl JobExecutor {
             .expect("reqwest HTTP client");
         let pause_cache = Arc::new(PauseCache::new(pool.clone(), config.worker.schema.clone()));
         Self {
+            workflows: Workflows::new(pool.clone(), http.clone(), config),
             pool,
             http,
             targets: config.worker.targets.clone(),
@@ -245,6 +248,11 @@ impl JobExecutor {
                     &envelope.payload,
                 )
                 .await
+            }
+            TargetConfig::Workflow { .. } => {
+                self.workflows
+                    .run(&target_name, task_id, attempt, &envelope.payload)
+                    .await
             }
         };
 
