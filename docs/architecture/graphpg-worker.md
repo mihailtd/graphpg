@@ -1,6 +1,6 @@
 # `graphpg-worker` — Architecture & Design
 
-**Status:** Implemented (`v1.6.0`) — see the [user guide](../worker.md)  
+**Status:** Implemented; this is the original design. For what it does today, see the [user guides](../worker.md)  
 **Scope:** `graphpg` monorepo (`crates/graphpg-worker`)  
 **Related:** [Event triggers](../events.md) · [Extending graphpg](../extending.md) · [Authentication](../authentication.md) · [Observability](../observability.md) · [Configuration](../configuration.md) · [Pipelines](../pipelines.md)
 

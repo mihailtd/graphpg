@@ -214,6 +214,7 @@ export default defineConfig({
       { text: "GraphQL", link: "/docs/graphql-api" },
       { text: "REST", link: "/docs/rest-api" },
       { text: "MCP", link: "/docs/ai-agents#built-in-mcp-server-mcp" },
+      { text: "Worker", link: "/docs/worker", activeMatch: "^/docs/worker" },
       { text: "PostgreSQL 19", link: "/docs/postgresql-19" },
       { text: "Changelog", link: "/changelog" },
       {
@@ -263,10 +264,20 @@ export default defineConfig({
           text: "Beyond the schema",
           items: [
             { text: "Event triggers", link: "/docs/events" },
-            { text: "Background worker", link: "/docs/worker" },
             { text: "PostgreSQL extensions", link: "/docs/extensions" },
             { text: "Other databases and files", link: "/docs/foreign-data" },
             { text: "Extending graphpg", link: "/docs/extending" },
+          ],
+        },
+        {
+          text: "Background worker",
+          items: [
+            { text: "Overview", link: "/docs/worker" },
+            { text: "Jobs and schedules", link: "/docs/worker-jobs" },
+            { text: "Workflows", link: "/docs/worker-workflows" },
+            { text: "Worker UI", link: "/docs/worker-ui" },
+            { text: "Running in production", link: "/docs/worker-deployment" },
+            { text: "Configuration", link: "/docs/worker-configuration" },
           ],
         },
         {

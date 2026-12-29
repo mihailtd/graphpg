@@ -1,0 +1,366 @@
+# Workflows (`graphpg-worker`)
+
+A workflow is a target made of steps, each of which gets the results of those before it: read a message, look something up, choose a branch, wait for somebody, save it, send an email. You make it in a visual editor in the browser, or write it as YAML. A run is a job, so everything in the [worker guide](worker.md) works for it as well: queues, retries, pauses, schedules, idempotency keys and the [UI](worker-ui.md).
+
+![The editor: an order is loaded; if it is large, a manager is asked by email and the workflow waits for the approval; then it is confirmed or cancelled. The panel on the right has the GraphQL mutation of the selected step.](../packages/website/src/public/worker/editor.webp)
+
+- [Try it: orders that need an approval](#try-it-orders-that-need-an-approval)
+- [Make one in the editor](#make-one-in-the-editor)
+- [A workflow in the configuration file](#a-workflow-in-the-configuration-file)
+- [In the UI or as code](#in-the-ui-or-as-code)
+- [Inputs and schedule](#inputs-and-schedule)
+- [Order, branches and waiting](#order-branches-and-waiting)
+- [Steps](#steps)
+- [Connections](#connections)
+- [Example: embed new documents](#example-embed-new-documents)
+- [Formats](#formats)
+- [Failures and repeats](#failures-and-repeats)
+- [What is stored](#what-is-stored)
+
+## Try it: orders that need an approval
+
+The [orders example](../examples/orders) has a small shop in PostgreSQL, graphpg, the worker, and a mailbox that catches every email:
+
+```bash
+git clone https://github.com/mihailtd/graphpg && cd graphpg/examples/orders
+docker compose up -d
+```
+
+**1. Add the workflow.** Orders over 1,000 need an approval, small ones go through. [`order_approval.yaml`](../examples/orders/order_approval.yaml) describes it. Send it to the worker, and open it at <http://localhost:8081/#/workflows/order_approval>:
+
+```bash
+curl -X PUT http://localhost:8081/api/v1/graphpg/workflows/order_approval \
+  -H 'content-type: application/yaml' --data-binary @order_approval.yaml
+```
+
+**2. Send two orders** to the other workflow, `import_order`. It is in [`graphpg-worker.yaml`](../examples/orders/graphpg-worker.yaml), reads a message, and saves the order with its customer and products in one [nested upsert](graphql-api.md#nested-upserts):
+
+```bash
+curl http://localhost:8081/api/v1/graphpg/workflows/import_order/run -H 'content-type: application/json' \
+  -d '{"payload": {"text": "ORD|P-1001\nCUS|C-7|Ann Example|ann@example.com\nLIN|1|SKU-1|Desk lamp|2|40"}}'
+
+curl http://localhost:8081/api/v1/graphpg/workflows/import_order/run -H 'content-type: application/json' \
+  -d '{"payload": {"text": "ORD|P-1002\nCUS|C-8|Ben Sample|ben@example.com\nLIN|1|SKU-3|Standing desk|3|690"}}'
+```
+
+Nothing calls `order_approval`: a [trigger](../examples/orders/schema.sql) on the table `orders` starts it for every new order, in the transaction that saves the order.
+
+**3. Look at the runs.** P-1001 is confirmed at once. P-1002 waits, and the mailbox at <http://localhost:8025> has the question to the manager:
+
+![A run in the UI: the steps order, large and ask are done, and the step approval is waiting](../packages/website/src/public/worker/run.webp)
+
+**4. Approve it**, with *Send it now* on the page of the run, from SQL, or over HTTP. The order is confirmed, and Ben gets an email:
+
+```bash
+curl http://localhost:8081/api/v1/graphpg/signals/approved:P-1002 -H 'content-type: application/json' \
+  -d '{"payload": {"by": "manager"}}'
+```
+
+**5. Make one fail**, with a message that has no lines. The page of the run shows which step failed, what it got, and why. *Replay* runs it again from there, with the newest version of the workflow:
+
+```bash
+curl http://localhost:8081/api/v1/graphpg/workflows/import_order/run -H 'content-type: application/json' \
+  -d '{"payload": {"text": "ORD|P-1003\nCUS|C-8|Ben Sample"}}'
+```
+
+![A failed run in the UI: the step message is done, the step order failed, and there is a button to replay it](../packages/website/src/public/worker/failed-run.webp)
+
+## Make one in the editor
+
+1. Add what steps connect to (graphpg, a mail server, a bucket) to the configuration file, under [`worker.graphql`, `worker.smtp` and so on](#connections). The secrets stay there; workflows only name the connection.
+2. *Workflows* → *New workflow*. Give it a name and a queue. Under *Inputs*, say what a run is started with: the UI makes a form of it.
+3. *Add a step…*, and connect the boxes by dragging from the bottom of one to the top of the next. *If* and *Wait for a signal* have two exits.
+4. Select a step to fill in its form. A GraphQL step knows the schema of your API: choose a query or mutation under *Start from a query or mutation*, and press *Write it*; Ctrl+Space completes fields. Fields marked *jq* take an expression, such as `.payload.reference` for an input or `.steps.order` for the result of the step `order`.
+5. *Save*, then *Run*. **A run is real**: it calls the APIs and changes the database, so try a new workflow against a test system.
+
+To change a workflow of the configuration file, *Duplicate* it: the copy can be edited.
+
+## A workflow in the configuration file
+
+```yaml
+worker:
+  queues:
+    imports: { concurrency: 4, timeout: 60s }
+
+  graphql:                      # the GraphQL APIs that steps call
+    graphpg:
+      url: http://graphpg:4000/graphql
+      headers: { authorization: "Bearer ${GRAPHPG_TOKEN}" }
+
+  targets:
+    import_purchase:
+      kind: workflow
+      queue: imports
+      description: Saves a purchase message with its customer and products
+      steps:
+        - name: message
+          kind: parse
+          from: .payload.text
+          format: { type: delimited, separators: ["|"], key_by_first: true }
+
+        - name: purchase
+          kind: map
+          expression: |
+            .steps.message as $m | {
+              reference: $m.ORD[0][1],
+              customer: {
+                create: { code: $m.CUS[0][1], name: $m.CUS[0][2] },
+                onConflict: { key: "CODE" }
+              },
+              purchaseLine: {
+                create: [$m.LIN[] | {
+                  position: (.[1] | tonumber),
+                  quantity: (.[3] | tonumber),
+                  product: { create: { sku: .[2] }, onConflict: { key: "SKU" } }
+                }],
+                onConflict: { key: "PRIMARY_KEY" },
+                deleteOthers: true
+              }
+            }
+
+        - name: save
+          kind: graphql
+          query: |
+            mutation ($input: CreatePurchaseInput!) {
+              createPurchase(input: $input, onConflict: { key: REFERENCE }) { purchase { id } }
+            }
+          variables: "{ input: .steps.purchase }"
+```
+
+It turns this message into one [nested upsert](graphql-api.md#nested-upserts), which can be sent any number of times:
+
+```text
+ORD|P-1001
+CUS|C-7|Ann Example
+LIN|1|SKU-1|5
+LIN|2|SKU-2|120
+```
+
+Start a run like any job, in the same transaction as your own changes if you like, or over HTTP. The answer comes once the message is stored in PostgreSQL, so a sender may then forget it:
+
+```sql
+SELECT graphpg_worker.enqueue('imports', 'import_purchase', jsonb_build_object('text', $1));
+```
+
+```bash
+curl https://jobs.example.com/api/v1/graphpg/workflows/import_purchase/run \
+  -H "authorization: Bearer $BOARD_BEARER_TOKEN" -H 'content-type: application/json' \
+  -d '{"payload": {"text": "ORD|P-1001"}, "key": "message-1"}'
+```
+
+Runs with the same `key` are one run.
+
+## In the UI or as code
+
+A workflow lives in one of two places, and can do the same in both:
+
+| | Configuration file | Database |
+| :--- | :--- | :--- |
+| Made | under `worker.targets`, in your repository | in the UI, or sent as YAML by a script |
+| Changed by | a new version of the file and a restart | saving: new runs use it at once, on every worker |
+| In the UI | shown, not changed; *Duplicate* makes a copy to edit | *Edit*, with every version kept, to look at or restore |
+
+Names are unique: the UI does not save a workflow with the name of a target in the file. `enqueue` steps and schedules in the file can only name targets of the file; workflows in the database can start both, and so can SQL.
+
+The editor is on the *Workflows* page. Steps are boxes that you connect; the selected one has a form. For `graphql` steps it knows the schema of the API: it completes and checks fields as you type, writes a query or mutation to start from, and makes inputs of its variables. It completes names in jq expressions and templates, and shows mistakes before you save. If somebody else saved in the meantime, it asks before it replaces their version.
+
+**Everyone who can use the board can edit workflows**, and so call the configured APIs and run SQL as the worker's database user. Turn that off with `board.edit_workflows: false`. Secrets stay in the configuration: a workflow only names the connection that has them.
+
+To keep workflows as code without a restart, download one as YAML in the UI, and send it back from a script:
+
+```bash
+curl -X PUT https://jobs.example.com/api/v1/graphpg/workflows/welcome \
+  -H "authorization: Bearer $BOARD_BEARER_TOKEN" -H 'content-type: application/yaml' \
+  --data-binary @welcome.yaml
+```
+
+The file has what is below the name of a workflow in `worker.targets`, without `kind`. A definition has at most 512 KB, with YAML aliases expanded. A run stays with the version it started with; replaying it takes the newest.
+
+## Inputs and schedule
+
+```yaml
+      inputs:                   # what the payload has; the UI makes a form of it
+        - { name: email, required: true, description: Of the new customer }
+        - { name: days, type: number, default: 14 }     # string (default), number, boolean, json
+      schedule:                 # optional: also runs by itself
+        cron: "0 6 * * *"
+        timezone: Europe/Vienna
+        payload: { email: team@example.com }
+```
+
+Steps get them as `.payload.email`, to pass on as GraphQL variables for example. A run with a missing or wrong input is refused over HTTP, and fails at once when it was added with SQL.
+
+## Order, branches and waiting
+
+Without `needs`, a step starts after the one above it. With `needs`, a workflow is a graph:
+
+```yaml
+      steps:
+        - { name: order, kind: graphql, query: "…", variables: "{ id: .payload.id }" }
+        - { name: large, kind: if, condition: ".steps.order.orderById.total > 1000" }
+        - { name: approval, kind: wait, needs: [large.yes], signal: '"approved:\(.payload.id)"', timeout: 3d }
+        - { name: ship, kind: http, needs: [large.no, approval.received], url: https://shop.example.com/ship }
+        - { name: cancel, kind: http, needs: [approval.timeout], url: https://shop.example.com/cancel }
+```
+
+- `needs: []` starts at once, `needs: [a, b]` after both. Steps that do not need each other run side by side, up to 8.
+- `if` has the exits `yes` and `no`, `wait` has `received` and `timeout`. A step runs when at least one of its `needs` leads to it, and gets `null` for the results of steps that did not run.
+- A step sees the results of the steps before it, not of those beside it.
+- `delay` and `wait` take no worker: the run goes back to the queue and continues later, also after a restart. That does not count as an attempt, and the `timeout` of the queue starts again.
+- There are no loops. For each item of a list, `enqueue` a run of another workflow.
+
+A `wait` step ends when somebody sends its signal: in SQL, in the transaction of your change, over HTTP, or with the button in the UI.
+
+```sql
+SELECT graphpg_worker.signal('approved:42', '{"by": "ann"}');
+```
+
+```bash
+curl https://jobs.example.com/api/v1/graphpg/signals/approved:42 \
+  -H "authorization: Bearer $BOARD_BEARER_TOKEN" -H 'content-type: application/json' \
+  -d '{"payload": {"by": "ann"}}'
+```
+
+A signal may come up to 7 days before the run waits for it. It reaches every run that waits for that name, so put an id in it.
+
+## Steps
+
+| `kind` | Does | Fields | Result |
+| :--- | :--- | :--- | :--- |
+| `parse` | reads a text | `from`, `format` | the text as JSON |
+| `map` | reshapes data | `expression` | the value of the expression |
+| `graphql` | runs a query or mutation of graphpg or another GraphQL API | `query`, `variables`, `endpoint` (when `worker.graphql` has several) | `data` of the answer |
+| `http` | calls an HTTP API | `method` (`POST`), `url`, or `link` for an address that another step got; `connection` (in `worker.http`), `params`, `headers`, `body`, `response` (`auto`, `text`, `base64`), `timeout` (`30s`) | `{ status, body }` |
+| `s3` | works on a bucket of S3 or a compatible storage | `operation` (`get`, `put`, `delete`, `list`, `presign`), `key`, `connection`, `as` (`auto`, `text`, `base64`), `content` and `content_type` for `put`, `expires` (`15m`) for `presign` | `get`: `{ key, size, content_type, content }`; `list`: `{ objects, truncated }`, up to 10,000; `presign`: `{ key, url, expires_at }` |
+| `email` | sends an email over SMTP | `to`, `subject`, `text`, `html`, `cc`, `reply_to`, `attachments` (a list of `{ name, content, type, base64 }`), `connection` | `{ message_id, recipients }` |
+| `sql` | runs a statement on the worker's database | `statement`, `params` (bound as `$1`, jsonb), `role`, `statement_timeout`, `rows` | `{ affected }`, or the list of rows with `rows: true` |
+| `enqueue` | adds a job for each item of a list | `target`, `payloads` | `{ jobs }` |
+| `if` | chooses a [branch](#order-branches-and-waiting) | `condition` | `true` or `false` |
+| `delay` | continues later | `for` (`2h`), or `until`: a time | – |
+| `wait` | waits for a [signal](#order-branches-and-waiting) | `signal`: its name, `timeout` (`7d`, at most 366 days) | `{ outcome, payload }`: `received` or `timeout`, and what came with the signal |
+
+`from`, `expression`, `variables`, `params`, `body`, `payloads`, `condition`, `link`, `key`, `content`, `to`, `cc`, `reply_to`, `attachments`, `until`, `signal` and `when` are [jq](https://jqlang.org/manual/) expressions, run inside the worker by [jaq](https://github.com/01mf02/jaq). Their input is:
+
+```json
+{ "payload": {}, "steps": { "message": {}, "purchase": {} }, "job": { "id": "…", "workflow": "import_purchase", "attempt": 1 } }
+```
+
+- An expression has exactly one result. Put several in a list: `[.payload.items[] | .id]`.
+- `when: .payload.items | length > 0` skips a step unless the expression is neither `false` nor `null`. The result of a skipped step is `null`.
+- `params` of `http` fills `{name}` in the path of the `url`, and what is left goes to the query string. Values are encoded.
+- For many records in one file, let one workflow parse it and `enqueue` a job for each group of records. Some hundred records in one mutation are much faster than one each.
+- The expressions cannot read environment variables, and `graphpg-worker check` finds syntax errors in them.
+
+`subject`, `text` and `html` of an email are templates with the same input, in the syntax of [Jinja](https://docs.rs/minijinja/latest/minijinja/syntax/index.html). Values in `html` are escaped:
+
+```yaml
+        - name: send
+          kind: email
+          to: .payload.email
+          subject: "Your order {{ steps.order.orderById.number }}"
+          html: |
+            <p>Hello {{ payload.name }},</p>
+            <ul>{% for line in steps.order.orderById.lines %}<li>{{ line.name }}</li>{% endfor %}</ul>
+```
+
+## Connections
+
+What steps connect to, with the secrets, is in the configuration. A step names one, or none when there is only one of its kind:
+
+```yaml
+worker:
+  graphql:
+    graphpg: { url: http://graphpg:4000/graphql, headers: { authorization: "Bearer ${GRAPHPG_TOKEN}" } }
+  http:                         # `url` of a step is below this one
+    models: { url: http://ollama:11434/api }
+  smtp:
+    mail: { url: "${SMTP_URL}", from: "Shop <orders@example.com>" }
+  s3:
+    files:
+      endpoint: https://s3.eu-central-1.amazonaws.com
+      region: eu-central-1
+      bucket: documents
+      access_key_id: ${S3_KEY}
+      secret_access_key: ${S3_SECRET}
+```
+
+- `SMTP_URL` is `smtps://user:password@host:465`, or `smtp://user:password@host:587?tls=required` for STARTTLS.
+- `graphql.<name>.schema` is a file with the schema (SDL), for the editor when the API does not allow introspection.
+
+## Example: embed new documents
+
+Every ten minutes, one workflow looks for documents without an embedding and starts a run of the other for each. That one reads the file from S3, has a model in [Ollama](https://ollama.com) make the vector, and saves it through graphpg:
+
+```yaml
+worker:
+  queues:
+    default: {}
+    embeddings: { concurrency: 2, timeout: 5m }
+  targets:
+    new_documents:
+      kind: workflow
+      queue: default
+      schedule: { cron: "*/10 * * * *" }
+      steps:
+        - name: documents
+          kind: graphql
+          query: |
+            { documentConnection(first: 100, filter: { documentEmbedding: { none: {} } }) { nodes { databaseId } } }
+        - name: embed
+          kind: enqueue
+          target: embed_document
+          payloads: "[.steps.documents.documentConnection.nodes[] | { id: .databaseId }]"
+
+    embed_document:
+      kind: workflow
+      queue: embeddings
+      inputs: [{ name: id, type: number, required: true }]
+      steps:
+        - name: document
+          kind: graphql
+          query: "query ($id: Int!) { documentById(id: $id) { fileKey } }"
+          variables: "{ id: .payload.id }"
+        - { name: file, kind: s3, operation: get, key: .steps.document.documentById.fileKey, as: text }
+        - name: embedding
+          kind: http
+          connection: models
+          url: embed
+          body: '{ model: "embeddinggemma", input: .steps.file.content }'
+        - name: save
+          kind: graphql
+          query: |
+            mutation ($input: CreateDocumentEmbeddingInput!) {
+              createDocumentEmbedding(input: $input, onConflict: { key: PRIMARY_KEY, action: UPDATE }) {
+                documentEmbedding { documentId }
+              }
+            }
+          variables: "{ input: { documentId: .payload.id, embedding: .steps.embedding.body.embeddings[0] } }"
+```
+
+If an API of yours hands out the links to files, get one with a `graphql` or `http` step, and the file with `{ kind: http, method: GET, link: .steps.link.body.url, response: text }`.
+
+## Formats
+
+| `format.type` | Reads | Options |
+| :--- | :--- | :--- |
+| `json` | JSON | |
+| `csv` | CSV; every row is an object, or a list with `header: false` | `delimiter` (`,`), `header` (`true`) |
+| `delimited` | rows split at separators, one inside the other, such as `["\|", "^"]`: lists of lists, with the row's name at index 0 | `separators`, `row_separator` (any line ending), `key_by_first`: an object of the rows by their first field |
+| `fixed_width` | lines with columns at fixed positions | `columns: [{ name, start, length }]`, `start` from 1 |
+| `xml` | XML: an element is an object with its children, `@attribute` and `#text`, or just its text; repeated elements are a list | `lists`: elements that are a list even when there is one |
+
+All values but those of `json` are texts: use `tonumber` in a `map` step.
+
+## Failures and repeats
+
+- A failed run follows the `retry` of its queue. Errors that would only happen again fail at once: a wrong expression or format, a refused request (`4xx`), invalid input for graphpg, a violated constraint. The database or an API being unavailable, `5xx`, `408` and `429` are tried again.
+- **A run continues where it failed.** Requests and statements that succeeded are not repeated. When you replay it, `parse` and `map` steps run again, with the newest version of the workflow. So you can correct an expression and replay the failed runs.
+- **A step can still happen twice**, when the worker stops between the request and storing its result. Make requests repeatable: `onConflict` in mutations, and the `idempotency-key` header (the same for every attempt) that `http` steps send. `sql` steps store their result in the transaction of the statement, and `enqueue` never adds a job twice. An email that is sent twice has the same `Message-ID`.
+- The `timeout` of the queue is for all steps together.
+- A result, and an answer over HTTP, can have up to 10 MB.
+
+## What is stored
+
+The payload and the result of every step are in PostgreSQL, and everyone who may use the board can read them. They are deleted with the job ([retention](worker-configuration.md)); with `keep_outputs: false`, the results are deleted as soon as the run succeeds. Files read with `s3` (`get`), links made with `presign`, and `base64` answers of `GET` requests are not stored: a run that continues reads them again when it needs them. Errors in jobs and logs name the step and what went wrong. Their details, which can quote your data, are only stored with the step.
+
+Every run of a workflow uses the `headers` of its GraphQL endpoint, so graphpg sees one user for all of them. Give it a role with just the permissions the workflows need.
