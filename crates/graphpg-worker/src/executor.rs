@@ -121,6 +121,7 @@ pub struct JobExecutor {
     default_timeout: Duration,
     unknown_target: UnknownTargetPolicy,
     unknown_target_snooze: Duration,
+    schema: String,
     pause_recheck_interval: Duration,
     pause_cache: Arc<PauseCache>,
     metrics: Arc<WorkerMetrics>,
@@ -142,6 +143,7 @@ impl JobExecutor {
             default_timeout: Duration::from_secs(30),
             unknown_target: config.worker.unknown_target,
             unknown_target_snooze: config.worker.unknown_target_snooze.0,
+            schema: config.worker.schema.clone(),
             pause_recheck_interval: config.worker.pause_recheck_interval.0,
             pause_cache,
             metrics,
@@ -150,6 +152,10 @@ impl JobExecutor {
 
     pub fn pause_cache(&self) -> Arc<PauseCache> {
         self.pause_cache.clone()
+    }
+
+    pub fn schema(&self) -> &str {
+        &self.schema
     }
 
     pub async fn execute(
@@ -176,7 +182,24 @@ impl JobExecutor {
             });
         }
 
-        let Some(target) = self.targets.get(&target_name) else {
+        let found = match self.targets.get(&target_name) {
+            None | Some(TargetConfig::Workflow(_)) => {
+                match self.workflows.find(&target_name, task_id).await {
+                    Ok(found) => found,
+                    Err(err) => {
+                        let outcome = outcome(&err, attempt, max_attempts);
+                        self.metrics
+                            .record(queue, &target_name, outcome, started.elapsed());
+                        return Err(err);
+                    }
+                }
+            }
+            Some(_) => None,
+        };
+        // Those of the database run in the queue they were added to: it may have changed since
+        let stored = found.is_some() && !self.targets.contains_key(&target_name);
+        let target = self.targets.get(&target_name);
+        if target.is_none() && !stored {
             return match self.unknown_target {
                 UnknownTargetPolicy::Snooze => {
                     self.metrics.record(
@@ -200,9 +223,9 @@ impl JobExecutor {
                     )))
                 }
             };
-        };
+        }
 
-        if target.queue() != queue {
+        if let Some(target) = target.filter(|target| target.queue() != queue) {
             self.metrics
                 .record(queue, &target_name, JobOutcome::Dead, started.elapsed());
             return Err(ExecutionError::Abort(format!(
@@ -212,14 +235,14 @@ impl JobExecutor {
         }
 
         let res = match target {
-            TargetConfig::Http {
+            Some(TargetConfig::Http {
                 url,
                 secret,
                 headers,
                 timeout,
                 retry_4xx,
                 ..
-            } => {
+            }) => {
                 self.execute_http(
                     queue,
                     task_id,
@@ -233,13 +256,13 @@ impl JobExecutor {
                 )
                 .await
             }
-            TargetConfig::Sql {
+            Some(TargetConfig::Sql {
                 role,
                 statement,
                 statement_timeout,
                 pass_payload,
                 ..
-            } => {
+            }) => {
                 self.execute_sql(
                     role.as_deref(),
                     statement,
@@ -249,24 +272,21 @@ impl JobExecutor {
                 )
                 .await
             }
-            TargetConfig::Workflow { .. } => {
-                self.workflows
-                    .run(&target_name, task_id, attempt, &envelope.payload)
-                    .await
-            }
+            Some(TargetConfig::Workflow(_)) | None => match &found {
+                Some(found) => {
+                    self.workflows
+                        .run(found, &target_name, task_id, attempt, &envelope.payload)
+                        .await
+                }
+                None => Err(ExecutionError::Abort(format!(
+                    "`{target_name}` is not a workflow"
+                ))),
+            },
         };
 
         let outcome = match &res {
             Ok(()) => JobOutcome::Completed,
-            Err(ExecutionError::Abort(_)) => JobOutcome::Dead,
-            Err(ExecutionError::Snooze { .. }) => JobOutcome::Snoozed,
-            Err(ExecutionError::Retryable(_)) => {
-                if (attempt as i32) >= max_attempts {
-                    JobOutcome::Dead
-                } else {
-                    JobOutcome::Retry
-                }
-            }
+            Err(err) => outcome(err, attempt, max_attempts),
         };
         self.metrics
             .record(queue, &target_name, outcome, started.elapsed());
@@ -384,6 +404,15 @@ impl JobExecutor {
             .await
             .map_err(|e| ExecutionError::Retryable(format!("commit tx failed: {e}")))?;
         Ok(())
+    }
+}
+
+fn outcome(err: &ExecutionError, attempt: usize, max_attempts: i32) -> JobOutcome {
+    match err {
+        ExecutionError::Abort(_) => JobOutcome::Dead,
+        ExecutionError::Snooze { .. } => JobOutcome::Snoozed,
+        ExecutionError::Retryable(_) if (attempt as i32) >= max_attempts => JobOutcome::Dead,
+        ExecutionError::Retryable(_) => JobOutcome::Retry,
     }
 }
 

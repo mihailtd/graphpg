@@ -134,7 +134,6 @@ CREATE TABLE IF NOT EXISTS {s}.logs (
     fields jsonb NOT NULL DEFAULT '{{}}'::jsonb,
     PRIMARY KEY (at, id)
 ) PARTITION BY RANGE (at);
-CREATE INDEX IF NOT EXISTS logs_job_id_idx ON {s}.logs (job_id, at DESC) WHERE job_id IS NOT NULL;
 
 -- Runs of `kind: workflow` targets. A run is a job: its queue retries, pauses and replays it
 CREATE TABLE IF NOT EXISTS {s}.workflow_runs (
@@ -142,7 +141,7 @@ CREATE TABLE IF NOT EXISTS {s}.workflow_runs (
     workflow text NOT NULL,
     started_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS workflow_runs_workflow_idx ON {s}.workflow_runs (workflow, job_id DESC);
+-- Of workflows in `workflows`: a run that is tried again stays at its version
 CREATE TABLE IF NOT EXISTS {s}.workflow_steps (
     job_id text NOT NULL REFERENCES {s}.workflow_runs ON DELETE CASCADE,
     step text NOT NULL,
@@ -156,6 +155,71 @@ CREATE TABLE IF NOT EXISTS {s}.workflow_steps (
     PRIMARY KEY (job_id, step)
 );
 
+-- Workflows made in the UI or through the API; those of the configuration are not here
+CREATE TABLE IF NOT EXISTS {s}.workflows (
+    name text PRIMARY KEY,
+    version integer NOT NULL,
+    deleted_at timestamptz
+);
+CREATE TABLE IF NOT EXISTS {s}.workflow_versions (
+    name text NOT NULL,
+    version integer NOT NULL,
+    definition jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    created_by text,
+    PRIMARY KEY (name, version)
+);
+
+-- What `signal` was called with, for runs that come to wait for it later
+CREATE TABLE IF NOT EXISTS {s}.signals (
+    id bigserial PRIMARY KEY,
+    key text NOT NULL,
+    payload jsonb NOT NULL,
+    sent_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS {s}.workflow_waits (
+    job_id text NOT NULL REFERENCES {s}.workflow_runs ON DELETE CASCADE,
+    step text NOT NULL,
+    key text NOT NULL,
+    expires_at timestamptz NOT NULL,
+    signal_id bigint,
+    payload jsonb,
+    PRIMARY KEY (job_id, step)
+);
+
+-- How often a job was put off (paused, waiting), which does not count as a try
+CREATE TABLE IF NOT EXISTS {s}.snoozes (
+    job_id text PRIMARY KEY,
+    count integer NOT NULL
+);
+
+-- Even with IF NOT EXISTS, these lock their tables against the runs of other workers
+DO $setup$
+BEGIN
+    IF NOT EXISTS (
+        SELECT FROM pg_attribute
+        WHERE attrelid = '{s}.workflow_runs'::regclass AND attname = 'replayed'
+    ) THEN
+        ALTER TABLE {s}.workflow_runs ADD COLUMN IF NOT EXISTS version integer;
+        ALTER TABLE {s}.workflow_runs ADD COLUMN replayed boolean NOT NULL DEFAULT false;
+    END IF;
+    IF to_regclass('{s}.logs_job_id_idx') IS NULL THEN
+        CREATE INDEX logs_job_id_idx ON {s}.logs (job_id, at DESC) WHERE job_id IS NOT NULL;
+    END IF;
+    IF to_regclass('{s}.workflow_runs_workflow_idx') IS NULL THEN
+        CREATE INDEX workflow_runs_workflow_idx ON {s}.workflow_runs (workflow, job_id DESC);
+    END IF;
+    IF to_regclass('{s}.workflow_steps_waiting_idx') IS NULL THEN
+        CREATE INDEX workflow_steps_waiting_idx ON {s}.workflow_steps (job_id) WHERE status = 'waiting';
+    END IF;
+    IF to_regclass('{s}.signals_key_idx') IS NULL THEN
+        CREATE INDEX signals_key_idx ON {s}.signals (key, id);
+    END IF;
+    IF to_regclass('{s}.workflow_waits_key_idx') IS NULL THEN
+        CREATE INDEX workflow_waits_key_idx ON {s}.workflow_waits (key) WHERE signal_id IS NULL;
+    END IF;
+END
+$setup$;
 DROP FUNCTION IF EXISTS {s}.enqueue(text, text, jsonb, timestamptz, text, integer, integer);
 DROP FUNCTION IF EXISTS {s}.enqueue(text, text, jsonb, timestamptz, text, integer, integer, text);
 
@@ -339,6 +403,90 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION {s}.cancel_job(
+    p_job_id text
+) RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+BEGIN
+    UPDATE apalis.jobs
+    SET
+        status = 'Killed',
+        done_at = now(),
+        last_result = jsonb_build_object('Err', 'cancelled')
+    WHERE id = p_job_id
+      AND (
+          status IN ('Pending', 'Queued')
+          -- Waits for its next try, or for what a workflow waits for
+          OR (status = 'Failed' AND attempts < max_attempts)
+      );
+
+    RETURN FOUND;
+END;
+$$;
+
+-- Lets the runs that wait for `p_key` go on, and returns how many there are. Runs that started
+-- already but wait for it later get it too.
+CREATE OR REPLACE FUNCTION {s}.signal(
+    p_key text,
+    p_payload jsonb DEFAULT '{{}}'::jsonb
+) RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+    v_signal bigint;
+    v_jobs text[];
+    v_count integer;
+    v_job record;
+BEGIN
+    IF p_key IS NULL OR btrim(p_key) = '' THEN
+        RAISE EXCEPTION 'key cannot be empty' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('signal:' || p_key));
+
+    -- Not `now()`, the start of the transaction: a run may have started since
+    INSERT INTO {s}.signals (key, payload, sent_at)
+    VALUES (p_key, coalesce(p_payload, '{{}}'::jsonb), clock_timestamp())
+    RETURNING id INTO v_signal;
+
+    -- One step of each run: the first that waits
+    WITH next AS (
+        SELECT DISTINCT ON (job_id) job_id, step
+        FROM {s}.workflow_waits
+        WHERE key = p_key AND signal_id IS NULL AND expires_at > now()
+        ORDER BY job_id, expires_at, step
+    ), woken AS (
+        UPDATE {s}.workflow_waits w
+        SET signal_id = v_signal, payload = coalesce(p_payload, '{{}}'::jsonb)
+        FROM next
+        WHERE w.job_id = next.job_id AND w.step = next.step
+        RETURNING w.job_id
+    )
+    SELECT coalesce(array_agg(job_id ORDER BY job_id), ARRAY[]::text[]) INTO v_jobs FROM woken;
+    v_count := cardinality(v_jobs);
+
+    FOR v_job IN
+        UPDATE apalis.jobs
+        SET
+            run_at = now(),
+            -- As `Failed` it would not start before the next poll
+            status = CASE WHEN status = 'Failed' THEN 'Pending' ELSE status END
+        WHERE id = ANY (v_jobs)
+          AND (status IN ('Pending', 'Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts))
+        RETURNING id, job_type
+    LOOP
+        PERFORM pg_notify(
+            'apalis::job::insert',
+            json_build_object('job_type', v_job.job_type, 'id', v_job.id, 'run_at', now())::text
+        );
+    END LOOP;
+
+    RETURN v_count;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION {s}.reschedule(
     p_queue text,
     p_idempotency_key text,
@@ -406,6 +554,10 @@ BEGIN
         RETURN false;
     END IF;
 
+    -- A fresh start, with the newest version of the workflow
+    DELETE FROM {s}.snoozes WHERE job_id = p_job_id;
+    UPDATE {s}.workflow_runs SET version = NULL, replayed = true WHERE job_id = p_job_id;
+
     PERFORM pg_notify(
         'apalis::job::insert',
         json_build_object(
@@ -456,6 +608,8 @@ BEGIN
         RETURNING j.id
     LOOP
         v_count := v_count + 1;
+        DELETE FROM {s}.snoozes WHERE job_id = v_id;
+        UPDATE {s}.workflow_runs SET version = NULL, replayed = true WHERE job_id = v_id;
         PERFORM pg_notify(
             'apalis::job::insert',
             json_build_object(
@@ -586,6 +740,9 @@ BEGIN
 
     DELETE FROM {s}.workflow_runs r
     WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = r.job_id);
+    DELETE FROM {s}.snoozes z
+    WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = z.job_id);
+    DELETE FROM {s}.signals WHERE sent_at < now() - interval '7 days';
 
     RETURN v_deleted;
 END;
@@ -733,7 +890,13 @@ pub async fn setup_database(
                 ))
                 .fetch_one(pool)
                 .await?;
-            if exists.is_none() || queues_tbl.is_none() || flags_tbl.is_none() || logs_fn.is_none()
+            let signal_fn: Option<String> = sqlx::query_scalar("SELECT to_regprocedure($1)::text")
+                .bind(format!("{}.signal(text,jsonb)", quote_ident(schema)))
+                .fetch_one(pool)
+                .await?;
+            if [&exists, &queues_tbl, &flags_tbl, &logs_fn, &signal_fn]
+                .iter()
+                .any(|object| object.is_none())
             {
                 return Err(DbError::ManualInstallMissing(format!(
                     "worker.install is `manual` and `{schema}` schema objects are missing or outdated; run `graphpg-worker sql` to install or upgrade the schema"
@@ -894,21 +1057,68 @@ pub async fn schedule_retry_delay(
     Ok(())
 }
 
-/// Pushes `run_at` forward and increments `max_attempts` by 1 so snoozing never exhausts retries.
+/// Puts a running job off, without counting it as a try: apalis gets one more in exchange.
+///
+/// A signal may come before the job is back in its queue. `signal` stores it with the wait and
+/// then sets `run_at` itself, so with the job locked, either it is found here or it comes after.
 pub async fn schedule_snooze_delay(
     pool: &PgPool,
+    schema: &str,
     job_id: &str,
     delay: Duration,
 ) -> Result<(), sqlx::Error> {
-    let secs = delay.as_secs_f64().max(0.001);
-    sqlx::query(
-        "UPDATE apalis.jobs SET run_at = now() + make_interval(secs => $2), max_attempts = max_attempts + 1 WHERE id = $1",
-    )
-    .bind(job_id)
-    .bind(secs)
-    .execute(pool)
-    .await?;
-    Ok(())
+    let schema = quote_ident(schema);
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT FROM apalis.jobs WHERE id = $1 FOR UPDATE")
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+    let sql = format!(
+        "WITH snoozed AS (
+             INSERT INTO {schema}.snoozes AS z (job_id, count) VALUES ($1, 1)
+             ON CONFLICT (job_id) DO UPDATE SET count = z.count + 1
+         )
+         UPDATE apalis.jobs SET
+             max_attempts = max_attempts + 1,
+             run_at = now() + make_interval(secs => CASE WHEN EXISTS (
+                 SELECT FROM {schema}.workflow_waits w
+                 JOIN {schema}.workflow_steps s ON s.job_id = w.job_id AND s.step = w.step
+                 WHERE w.job_id = $1 AND w.signal_id IS NOT NULL AND s.status = 'waiting'
+             ) THEN 0 ELSE $2 END)
+         WHERE id = $1"
+    );
+    sqlx::query(AssertSqlSafe(sql))
+        .bind(job_id)
+        .bind(delay.as_secs_f64().max(0.001))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// How often the job was put off since its last fresh start.
+pub async fn snoozes(pool: &PgPool, schema: &str, job_id: &str) -> Result<usize, sqlx::Error> {
+    let sql = format!(
+        "SELECT count FROM {}.snoozes WHERE job_id = $1",
+        quote_ident(schema)
+    );
+    let count: Option<i32> = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0))
+}
+
+/// Cancels a job that does not run right now, whatever its queue.
+pub async fn cancel_job_by_id(
+    pool: &PgPool,
+    schema: &str,
+    job_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!("SELECT {}.cancel_job($1)", quote_ident(schema));
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(job_id)
+        .fetch_one(pool)
+        .await
 }
 
 pub async fn replay_job(pool: &PgPool, schema: &str, job_id: &str) -> Result<bool, sqlx::Error> {

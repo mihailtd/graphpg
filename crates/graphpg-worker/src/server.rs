@@ -4,10 +4,12 @@ use crate::api;
 use crate::auth::{OidcError, OidcVerifier};
 use crate::config::{BoardAuthConfig, WorkerConfig};
 use crate::db;
+use crate::editor::{self, Editor, SaveWorkflow};
 use crate::executor::{JobEnvelope, PauseCache};
 use crate::login::{CallbackQuery, Login, PasswordError};
 use crate::logs;
 use crate::metrics::WorkerMetrics;
+use crate::store;
 use apalis_board::axum::framework::{ApiBuilder, RegisterRoute};
 use apalis_board::axum::sse::TracingBroadcaster;
 use apalis_postgres::PostgresStorage;
@@ -63,11 +65,16 @@ struct ServerDeps {
     metrics: Arc<WorkerMetrics>,
     schema: String,
     config: Arc<WorkerConfig>,
+    editor: Arc<Editor>,
     pause_cache: Option<Arc<PauseCache>>,
     health: Arc<WorkerHealth>,
     /// How long after its last heartbeat a worker counts as dead.
     dead_after: Duration,
 }
+
+/// Who sent the request, if they signed in with a name.
+#[derive(Clone)]
+struct BoardUser(Option<String>);
 
 struct BoardAuthState {
     config: BoardAuthConfig,
@@ -108,6 +115,7 @@ pub fn build_router(
         metrics,
         schema: config.worker.schema.clone(),
         config: Arc::new(config.clone()),
+        editor: Arc::default(),
         pause_cache,
         health: worker_health,
         dead_after: config
@@ -145,9 +153,21 @@ pub fn build_router(
             .route("/workers", get(workers_handler))
             .route("/logs", get(logs_handler))
             .route("/workflows", get(workflows_handler))
+            .route(
+                "/workflows/{workflow}",
+                get(workflow_handler)
+                    .put(save_workflow_handler)
+                    .delete(delete_workflow_handler),
+            )
+            .route("/workflows/{workflow}/yaml", get(workflow_yaml_handler))
             .route("/workflows/{workflow}/runs", get(workflow_runs_handler))
             .route("/workflows/{workflow}/run", post(run_workflow_handler))
+            .route("/editor", get(editor_handler))
+            .route("/editor/check", post(check_workflow_handler))
+            .route("/editor/schema/{endpoint}", get(graphql_schema_handler))
+            .route("/signals/{key}", post(signal_handler))
             .route("/jobs/{id}/replay", post(replay_job_handler))
+            .route("/jobs/{id}/cancel", post(cancel_job_handler))
             .route("/queues/{queue}/replay", post(replay_queue_handler))
             .route("/targets/paused", get(list_paused_targets_handler))
             .route("/targets/{target}/pause", post(pause_target_handler))
@@ -256,7 +276,7 @@ async fn jobs_handler(
     Query(query): Query<api::JobsQuery>,
     State(deps): State<ServerDeps>,
 ) -> Response {
-    json_or_error(api::jobs(&deps.pool, &query).await)
+    json_or_error(api::jobs(&deps.pool, &deps.schema, &query).await)
 }
 
 async fn job_handler(Path(id): Path<String>, State(deps): State<ServerDeps>) -> Response {
@@ -303,18 +323,226 @@ async fn workflow_runs_handler(
     json_or_error(api::workflow_runs(&deps.pool, &deps.schema, &workflow, before).await)
 }
 
+/// `body` as JSON, or what is wrong with the request.
+fn answer<T: Serialize>(body: Result<T, editor::Error>) -> Response {
+    let error = match body {
+        Ok(body) => return Json(body).into_response(),
+        Err(error) => error,
+    };
+    let status = match &error {
+        editor::Error::NotFound => StatusCode::NOT_FOUND,
+        editor::Error::Forbidden(_) => StatusCode::FORBIDDEN,
+        editor::Error::Invalid(_) | editor::Error::Problems(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        editor::Error::Conflict(_) => StatusCode::CONFLICT,
+        editor::Error::Api(_) => StatusCode::BAD_GATEWAY,
+        editor::Error::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let mut body = json!({ "error": error.to_string() });
+    match error {
+        editor::Error::Problems(problems) => body["problems"] = json!(problems),
+        editor::Error::Conflict(version) => body["version"] = json!(version),
+        _ => {}
+    }
+    (status, Json(body)).into_response()
+}
+
 async fn run_workflow_handler(
     Path(workflow): Path<String>,
     State(deps): State<ServerDeps>,
     Json(run): Json<api::RunWorkflow>,
 ) -> Response {
-    match api::run_workflow(&deps.pool, &deps.config, &workflow, &run).await {
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "workflow not found" })),
+    let id = api::run_workflow(&deps.pool, &deps.config, &workflow, &run).await;
+    answer(id.map(|id| json!({ "id": id })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct VersionQuery {
+    version: Option<i32>,
+}
+
+async fn workflow_handler(
+    Path(workflow): Path<String>,
+    Query(query): Query<VersionQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    answer(editor::detail(&deps.pool, &deps.config, &workflow, query.version).await)
+}
+
+async fn workflow_yaml_handler(
+    Path(workflow): Path<String>,
+    Query(query): Query<VersionQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    let yaml = editor::yaml(&deps.pool, &deps.config, &workflow, query.version).await;
+    match yaml {
+        Ok(yaml) => (
+            [(header::CONTENT_TYPE, "application/yaml; charset=utf-8")],
+            yaml,
         )
             .into_response(),
-        id => json_or_error(id.map(|id| json!({ "id": id }))),
+        Err(err) => answer::<()>(Err(err)),
+    }
+}
+
+/// Without a sign-in, a page on the internet could have its own name point to this computer and
+/// so get past the browser's rules. Such a request names that host, and workflows can do a lot.
+fn may_edit(deps: &ServerDeps, headers: &HeaderMap) -> Result<(), editor::Error> {
+    let board = &deps.config.board;
+    if board
+        .auth
+        .as_ref()
+        .is_some_and(BoardAuthConfig::is_configured)
+    {
+        return Ok(());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| reqwest::Url::parse(&format!("http://{host}")).ok());
+    let host = host.as_ref().and_then(|url| url.host_str());
+    let public = board
+        .public_url
+        .as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok());
+    let known = host.is_some_and(|host| {
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok()
+            || public.as_ref().and_then(|url| url.host_str()) == Some(host)
+    });
+    if known {
+        Ok(())
+    } else {
+        Err(editor::Error::Forbidden(
+            "a board without a sign-in only takes changes at `localhost`, an IP address or `board.public_url`",
+        ))
+    }
+}
+
+/// Saves a workflow: `{definition, version}` of the editor, or a definition in YAML, which
+/// replaces whatever there is.
+async fn save_workflow_handler(
+    Path(workflow): Path<String>,
+    State(deps): State<ServerDeps>,
+    user: Option<Extension<BoardUser>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(err) = may_edit(&deps, &headers) {
+        return answer::<()>(Err(err));
+    }
+    let kind = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .unwrap_or_default();
+    // Types that a form of another site cannot send
+    let json = kind.starts_with("application/json");
+    let yaml = kind.starts_with("application/yaml") || kind.starts_with("application/x-yaml");
+    let save = if !json && !yaml {
+        Err("send application/json or application/yaml".to_string())
+    } else if editor::within_limit(&body) {
+        if json {
+            Json::from_bytes(&body)
+                .map(|Json(save)| save)
+                .map_err(|err| err.body_text())
+        } else {
+            SaveWorkflow::from_yaml(&body)
+        }
+    } else {
+        Err("the definition is too large".to_string())
+    };
+    let user = user.and_then(|user| user.0 .0);
+    let saved = match save {
+        Ok(save) => {
+            let user = user.as_deref();
+            editor::save(&deps.pool, &deps.config, &workflow, save, user).await
+        }
+        Err(err) => Err(editor::Error::Invalid(err)),
+    };
+    if let Ok(version) = &saved {
+        tracing::info!(%workflow, version, user = user.as_deref(), "a workflow was saved");
+    }
+    answer(saved.map(|version| json!({ "name": workflow, "version": version })))
+}
+
+async fn delete_workflow_handler(
+    Path(workflow): Path<String>,
+    Query(query): Query<VersionQuery>,
+    State(deps): State<ServerDeps>,
+    user: Option<Extension<BoardUser>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err) = may_edit(&deps, &headers) {
+        return answer::<()>(Err(err));
+    }
+    let deleted = editor::delete(&deps.pool, &deps.config, &workflow, query.version).await;
+    if deleted.is_ok() {
+        let user = user.and_then(|user| user.0 .0);
+        tracing::info!(%workflow, user = user.as_deref(), "a workflow was deleted");
+    }
+    answer(deleted.map(|()| json!({ "deleted": true })))
+}
+
+async fn editor_handler(State(deps): State<ServerDeps>) -> Response {
+    answer(editor::options(&deps.pool, &deps.config).await)
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckBody {
+    name: Option<String>,
+    definition: serde_json::Value,
+}
+
+async fn check_workflow_handler(
+    State(deps): State<ServerDeps>,
+    Json(body): Json<CheckBody>,
+) -> Response {
+    let name = body.name.as_deref().unwrap_or_default();
+    let problems = editor::check(&deps.pool, &deps.config, name, &body.definition).await;
+    answer(problems.map(|(_, problems)| json!({ "problems": problems })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SchemaQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn graphql_schema_handler(
+    Path(endpoint): Path<String>,
+    Query(query): Query<SchemaQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    let schema = deps.editor.schema(&deps.config, &endpoint, query.refresh);
+    answer(schema.await)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SignalBody {
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+async fn signal_handler(
+    Path(key): Path<String>,
+    State(deps): State<ServerDeps>,
+    Json(body): Json<SignalBody>,
+) -> Response {
+    let runs = store::signal(&deps.pool, &deps.schema, &key, &body.payload).await;
+    json_or_error(runs.map(|runs| json!({ "runs": runs })))
+}
+
+async fn cancel_job_handler(Path(id): Path<String>, State(deps): State<ServerDeps>) -> Response {
+    match db::cancel_job_by_id(&deps.pool, &deps.schema, &id).await {
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "The job runs right now, or is over." })),
+        )
+            .into_response(),
+        cancelled => json_or_error(cancelled.map(|cancelled| json!({ "cancelled": cancelled }))),
     }
 }
 
@@ -634,11 +862,16 @@ async fn oauth_callback_handler(
 
 async fn board_auth_middleware(
     State(auth): State<Arc<BoardAuthState>>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     match authorize(&auth, req.method(), req.headers()).await {
-        Ok(()) => next.run(req).await,
+        Ok(()) => {
+            let login = auth.login.as_ref();
+            let user = login.and_then(|login| login.session_user(req.headers()));
+            req.extensions_mut().insert(BoardUser(user));
+            next.run(req).await
+        }
         Err(AuthFailure::Forbidden(msg)) => Response::builder()
             .status(StatusCode::FORBIDDEN)
             .body(Body::from(msg))

@@ -55,13 +55,29 @@ pub struct GraphQLGetParams {
     pub on_error: Option<String>,
 }
 
+/// Whether a text of the URL is within `limits.request_body_bytes`, like a request's body.
+fn within_limit(text: &str, limit: Option<usize>) -> bool {
+    limit.is_none_or(|limit| text.len() <= limit)
+}
+
 impl GraphQLGetParams {
-    fn into_request(self) -> Result<GraphQLRequest, String> {
-        let json = |name: &str, text: Option<String>| match text.filter(|t| !t.is_empty()) {
-            None => Ok(None),
-            Some(text) => serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|err| format!("`{name}` is not JSON: {err}")),
+    fn into_request(self, limit: Option<usize>) -> Result<GraphQLRequest, (StatusCode, String)> {
+        let json = |name: &str, text: Option<String>| {
+            let Some(text) = text.filter(|text| !text.is_empty()) else {
+                return Ok(None);
+            };
+            if within_limit(&text, limit) {
+                match axum::Json::from_bytes(text.as_bytes()) {
+                    Ok(axum::Json(value)) => Ok(Some(value)),
+                    Err(err) => {
+                        let message = format!("`{name}` is not JSON: {}", err.body_text());
+                        Err((StatusCode::BAD_REQUEST, message))
+                    }
+                }
+            } else {
+                let message = format!("`{name}` is larger than `limits.request_body_bytes`");
+                Err((StatusCode::PAYLOAD_TOO_LARGE, message))
+            }
         };
         Ok(GraphQLRequest {
             query: self.query,
@@ -1352,6 +1368,18 @@ fn asks_introspection(
         })
 }
 
+/// `variables` as the type the GraphQL library takes.
+fn variables_map(variables: Option<&serde_json::Value>) -> Result<JsonMap, String> {
+    match variables {
+        Some(serde_json::Value::Object(map)) => Ok(map
+            .iter()
+            .map(|(name, value)| (name.as_str().into(), value.clone().into()))
+            .collect()),
+        Some(serde_json::Value::Null) | None => Ok(JsonMap::new()),
+        Some(_) => Err("`variables` must be an object".to_string()),
+    }
+}
+
 /// Checks `variables` against the operation's variable definitions, as the spec's
 /// CoerceVariableValues does: a required variable left out, a null for a non-null type, a
 /// value of the wrong type, a field its input type lacks, or a required input field left out
@@ -1363,14 +1391,7 @@ pub(crate) fn check_variables(
     operation: &Operation,
     variables: Option<&serde_json::Value>,
 ) -> Result<(), String> {
-    let variables: JsonMap = match variables {
-        Some(serde_json::Value::Object(map)) => {
-            serde_json::from_value(serde_json::Value::Object(map.clone()))
-                .map_err(|e| format!("Invalid variables: {e}"))?
-        }
-        Some(serde_json::Value::Null) | None => JsonMap::new(),
-        Some(_) => return Err("`variables` must be an object".to_string()),
-    };
+    let variables = variables_map(variables)?;
     apollo_compiler::request::coerce_variable_values(schema, operation, &variables)
         .map(|_| ())
         .map_err(|err| err.to_graphql_error(&doc.sources).message)
@@ -1382,12 +1403,7 @@ pub(crate) fn execute_introspection(
     operation: &Operation,
     variables: Option<&serde_json::Value>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let variables: JsonMap = match variables {
-        Some(v) if !v.is_null() => {
-            serde_json::from_value(v.clone()).map_err(|e| format!("Invalid variables: {e}"))?
-        }
-        _ => JsonMap::new(),
-    };
+    let variables = variables_map(variables)?;
     let to_message =
         |err: apollo_compiler::request::RequestError| err.to_graphql_error(&doc.sources).message;
 
@@ -1474,9 +1490,10 @@ pub(crate) async fn graphql_get_or_upgrade(
         Err(rejection) => return rejection.into_response(),
     };
     let sse = super::subscriptions::transport::wants_only_sse(&parts.headers);
-    let response = match params.into_request() {
+    let limit = state.settings().limits.request_body_bytes;
+    let response = match params.into_request(limit) {
         Ok(req) => answer_graphql(state, parts.headers, req, true, peer).await,
-        Err(message) => error_response(StatusCode::BAD_REQUEST, message, None),
+        Err((status, message)) => error_response(status, message, None),
     };
     if sse {
         super::subscriptions::transport::json_as_sse(response).await
@@ -1550,9 +1567,10 @@ pub(crate) async fn graphql_get_handler(
 ) -> Response {
     let peer = peer_of(&extensions);
     let sse = super::subscriptions::transport::wants_only_sse(&request_headers);
-    let response = match params.into_request() {
+    let limit = state.settings().limits.request_body_bytes;
+    let response = match params.into_request(limit) {
         Ok(req) => answer_graphql(state, request_headers, req, true, peer).await,
-        Err(message) => error_response(StatusCode::BAD_REQUEST, message, None),
+        Err((status, message)) => error_response(status, message, None),
     };
     if sse {
         super::subscriptions::transport::json_as_sse(response).await

@@ -33,6 +33,7 @@ export function Time({ value }) {
 /** What a job's state means to a person, and its colour. */
 export function jobState(job) {
   if (job.cancelled) return ["Cancelled", "neutral"];
+  if (job.waiting) return ["Waits at a step", "info"];
   if (job.status === "Failed" && job.attempts < job.max_attempts) return ["Retrying", "warn"];
   if (job.status === "Failed" || job.status === "Killed") return ["Failed", "bad"];
   if (job.status === "Done") return ["Done", "good"];

@@ -5,6 +5,7 @@ layer: library
 fileGroups:
   sources:
     - src/**/*
+    - test/**/*
     - build.mjs
     - package.json
 
@@ -23,6 +24,12 @@ tasks:
     # rebuilds on change; a debug graphpg-worker reads the files from disk, so reload the page
     command: pnpm run dev
     preset: server
+  test:
+    command: pnpm run test
+    inputs:
+      - src/graph.js
+      - test/**/*
+      - package.json
   lint:
     command: pnpm exec biome lint
     inputs:

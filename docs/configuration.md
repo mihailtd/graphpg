@@ -387,7 +387,7 @@ In dev mode the watcher rewrites the files on every schema change (`watch.export
 | `cost` | 10 000 000 | An estimate of the rows an operation reads: each step's rows (its page size, 1 for a single row) times the rows it hangs from, summed. 100 forums with their last 100 messages and each message's author cost `100 + 100 × 100 + 100 × 100` (`COST_LIMIT_EXCEEDED`) |
 | `bulk_rows` | 1000 | Rows one write inserts, nested writes included (GraphQL `create<Types>`, REST bulk creates and upserts), and rows an update or delete by filter may affect (GraphQL `update<Types>(where:)`, `delete<Types>(where:)`, REST `PATCH` / `DELETE` on a collection): above it the write is rolled back (`BULK_LIMIT_EXCEEDED`, HTTP 413) |
 | `groups` | 10 000 | Groups an aggregate request may return (`TOO_MANY_GROUPS`) |
-| `request_body_bytes` | 1 MiB | Largest request body of `/graphql` and `/rest` (413). `/import` streams and is not limited |
+| `request_body_bytes` | 1 MiB | Largest request body of `/graphql` and `/rest`, and largest `variables` or `extensions` of `GET /graphql` (413). `/import` streams and is not limited |
 | `require_filter` | `false` | GraphQL `update<Types>(where:)` and `delete<Types>(where:)` with no condition (`where: {}`, every row) need `unfiltered: true`. REST always asks for it (`unfiltered=true`) |
 | `count_threshold` | 10 000 | Threshold for `Prefer: count=estimated`: exact count below it, planner estimate above |
 | `statement_timeout` | `30s` | `statement_timeout` of every connection: a statement running longer is cancelled and the request fails with `STATEMENT_TIMEOUT` (HTTP 503), without the database's message. A role's own lower `statement_timeout` applies first. Use a unit: `500ms`, `30s`, `2m`, `1h` |

@@ -4,9 +4,12 @@
 //! runs no jobs shows the same as a worker does.
 
 use crate::config::{
-    normalize_cron, CatchUp, QueueConfig, StepAction, StepConfig, TargetConfig, WorkerConfig,
+    normalize_cron, CatchUp, HttpMethod, QueueConfig, StepAction, StepConfig, TargetConfig,
+    WorkerConfig, WorkflowDefinition,
 };
 use crate::db::{self, quote_ident};
+use crate::store::{self, schedule_name};
+use crate::{editor, schedules};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
@@ -86,6 +89,8 @@ pub struct Job {
     pub target: Option<String>,
     pub status: String,
     pub cancelled: bool,
+    /// A run of a workflow that goes on at `run_at`, or when it gets a signal.
+    pub waiting: bool,
     pub attempts: i32,
     pub max_attempts: i32,
     pub priority: i32,
@@ -99,6 +104,9 @@ pub struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
     pub result: Option<Value>,
+    /// Only of a single job: the version of its workflow, if that is one of the database.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
     /// Only of a single job of a workflow: the steps that started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<StepRun>>,
@@ -107,7 +115,7 @@ pub struct Job {
 #[derive(Debug, Serialize)]
 pub struct StepRun {
     pub name: String,
-    /// `running`, `done`, `skipped` or `failed`.
+    /// `running`, `waiting`, `done`, `skipped`, `not_reached` or `failed`.
     pub status: String,
     pub attempts: i32,
     pub output: Option<Value>,
@@ -120,6 +128,10 @@ pub struct StepRun {
 pub struct WorkflowOverview {
     pub name: String,
     pub description: Option<String>,
+    /// `config`, or `database` for those made in the UI or through the API.
+    pub source: &'static str,
+    pub version: Option<i32>,
+    pub schedule: Option<String>,
     pub queue: String,
     pub paused: bool,
     pub steps: Vec<StepOverview>,
@@ -146,6 +158,9 @@ pub struct WorkflowRun {
     pub id: String,
     pub status: String,
     pub cancelled: bool,
+    pub waiting: bool,
+    /// Of workflows of the database.
+    pub version: Option<i32>,
     pub attempts: i32,
     pub max_attempts: i32,
     pub run_at: DateTime<Utc>,
@@ -270,12 +285,23 @@ pub async fn overview(
             kind: Some(match target {
                 TargetConfig::Http { .. } => "http",
                 TargetConfig::Sql { .. } => "sql",
-                TargetConfig::Workflow { .. } => "workflow",
+                TargetConfig::Workflow(_) => "workflow",
             }),
             queue: Some(target.queue().to_string()),
             paused: paused_targets.remove(name),
         })
         .collect();
+    for workflow in store::workflows(pool, schema, None).await? {
+        if !config.worker.targets.contains_key(&workflow.name) {
+            targets.push(TargetOverview {
+                configured: true,
+                kind: Some("workflow"),
+                queue: workflow.definition["queue"].as_str().map(str::to_string),
+                paused: paused_targets.remove(&workflow.name),
+                name: workflow.name,
+            });
+        }
+    }
     // Paused but not configured here: still listed, so that it can be resumed
     targets.extend(
         paused_targets
@@ -315,6 +341,7 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
         status: row.get("status"),
         // What `cancel` stores
         cancelled: result.as_ref().is_some_and(|r| r["Err"] == "cancelled"),
+        waiting: row.get("waiting"),
         attempts: row.get("attempts"),
         max_attempts: row.get("max_attempts"),
         priority: row.get::<Option<i32>, _>("priority").unwrap_or(0),
@@ -333,30 +360,43 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
             .then(|| envelope.get_mut("payload").map(Value::take))
             .flatten(),
         result,
+        version: None,
         steps: None,
     }
 }
 
+/// Whether the job, in the table called `jobs`, is a run that waits.
+fn waiting(schema: &str, jobs: &str) -> String {
+    format!(
+        "({jobs}.status IN ('Failed', 'Pending') AND {jobs}.attempts < {jobs}.max_attempts AND EXISTS (
+            SELECT FROM {}.workflow_steps w WHERE w.job_id = {jobs}.id AND w.status = 'waiting'
+        ))",
+        quote_ident(schema)
+    )
+}
+
 /// Jobs, newest first: ids are ULIDs, so their order is the order in which jobs were added.
-pub async fn jobs(pool: &PgPool, query: &JobsQuery) -> Result<JobPage, sqlx::Error> {
+pub async fn jobs(pool: &PgPool, schema: &str, query: &JobsQuery) -> Result<JobPage, sqlx::Error> {
     let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let set = |value: &Option<String>| value.clone().filter(|v| !v.is_empty());
-    let rows = sqlx::query(
+    let sql = format!(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
-                lock_by, done_at, idempotency_key, last_result
+                lock_by, done_at, idempotency_key, last_result, {} AS waiting
          FROM apalis.jobs
          WHERE ($1::text IS NULL OR job_type = $1)
            AND ($2::text IS NULL OR status = $2)
            AND ($3::text IS NULL OR id < $3)
          ORDER BY id DESC
          LIMIT $4",
-    )
-    .bind(set(&query.queue))
-    .bind(set(&query.status))
-    .bind(set(&query.before))
-    .bind(limit + 1)
-    .fetch_all(pool)
-    .await?;
+        waiting(schema, "jobs")
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .bind(set(&query.queue))
+        .bind(set(&query.status))
+        .bind(set(&query.before))
+        .bind(limit + 1)
+        .fetch_all(pool)
+        .await?;
     let page = usize::try_from(limit).unwrap_or(usize::MAX);
     let more = rows.len() > page;
     let jobs: Vec<Job> = rows.iter().take(page).map(|row| job(row, false)).collect();
@@ -365,14 +405,18 @@ pub async fn jobs(pool: &PgPool, query: &JobsQuery) -> Result<JobPage, sqlx::Err
 }
 
 pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<Job>, sqlx::Error> {
-    let row = sqlx::query(
+    let sql = format!(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
-                lock_by, done_at, idempotency_key, last_result
+                lock_by, done_at, idempotency_key, last_result, {} AS waiting,
+                (SELECT version FROM {}.workflow_runs r WHERE r.job_id = jobs.id) AS version
          FROM apalis.jobs WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
+        waiting(schema, "jobs"),
+        quote_ident(schema)
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
     let Some(row) = row else { return Ok(None) };
     let sql = format!(
         "SELECT step, status, attempts, output, error, started_at, finished_at
@@ -395,6 +439,7 @@ pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<J
         })
         .collect();
     Ok(Some(Job {
+        version: row.get("version"),
         steps: (!steps.is_empty()).then_some(steps),
         ..job(&row, true)
     }))
@@ -407,22 +452,44 @@ fn step_overview(step: &StepConfig, config: &WorkerConfig) -> StepOverview {
         .into_iter()
         .map(|(field, code)| (field, code.to_string()))
         .collect();
+    code.extend(
+        step.action
+            .templates()
+            .into_iter()
+            .map(|(field, code)| (field, code.to_string())),
+    );
+    let only = |names: Vec<&String>, name: &Option<String>| {
+        name.clone().or_else(|| names.first().map(|n| (*n).clone()))
+    };
+    let worker = &config.worker;
     let detail = match &step.action {
         StepAction::Parse { format, .. } => serde_json::to_value(format)
             .ok()
             .and_then(|format| format["type"].as_str().map(str::to_string)),
-        StepAction::Map { .. } => None,
+        StepAction::Map { .. } | StepAction::If { .. } => None,
         StepAction::Graphql {
             endpoint, query, ..
         } => {
             code.insert("query", query.clone());
-            endpoint
-                .clone()
-                .or_else(|| config.worker.graphql.keys().next().cloned())
+            only(worker.graphql.keys().collect(), endpoint)
         }
-        StepAction::Http { method, url, .. } => reqwest::Url::parse(url)
-            .ok()
-            .and_then(|url| Some(format!("{} {}", method.as_str(), url.host_str()?))),
+        StepAction::Http {
+            method,
+            url,
+            connection,
+            ..
+        } => {
+            let host = connection.clone().or_else(|| {
+                let url = reqwest::Url::parse(url).ok()?;
+                url.host_str().map(str::to_string)
+            });
+            let method: &HttpMethod = method;
+            Some(format!(
+                "{} {}",
+                method.as_str(),
+                host.as_deref().unwrap_or("link")
+            ))
+        }
         StepAction::Sql {
             statement, role, ..
         } => {
@@ -430,6 +497,21 @@ fn step_overview(step: &StepConfig, config: &WorkerConfig) -> StepOverview {
             role.as_ref().map(|role| format!("as {role}"))
         }
         StepAction::Enqueue { target, .. } => Some(target.clone()),
+        StepAction::Email { connection, .. } => only(worker.smtp.keys().collect(), connection),
+        StepAction::S3 {
+            connection,
+            operation,
+            ..
+        } => {
+            let operation = serde_json::to_value(operation).unwrap_or_default();
+            let bucket = only(worker.s3.keys().collect(), connection).unwrap_or_default();
+            Some(format!(
+                "{} {bucket}",
+                operation.as_str().unwrap_or_default()
+            ))
+        }
+        StepAction::Delay { duration, .. } => duration.map(|duration| duration.to_string()),
+        StepAction::Wait { timeout, .. } => Some(format!("up to {timeout}")),
     };
     StepOverview {
         name: step.name.clone(),
@@ -440,7 +522,7 @@ fn step_overview(step: &StepConfig, config: &WorkerConfig) -> StepOverview {
     }
 }
 
-/// The workflows of the configuration, with a summary of their runs.
+/// All workflows, with a summary of their runs.
 pub async fn workflows(
     pool: &PgPool,
     config: &WorkerConfig,
@@ -461,29 +543,48 @@ pub async fn workflows(
         .into_iter()
         .map(|row| (row.get("workflow"), row))
         .collect();
-    let targets = config.worker.targets.iter();
-    Ok(targets
-        .filter_map(|(name, target)| {
-            let TargetConfig::Workflow {
-                queue,
-                description,
-                steps,
-                ..
-            } = target
-            else {
-                return None;
-            };
-            let row = runs.remove(name);
-            Some(WorkflowOverview {
-                name: name.clone(),
-                description: description.clone(),
-                paused: paused_targets.contains_key(name) || paused_queues.contains_key(queue),
-                queue: queue.clone(),
-                steps: steps.iter().map(|s| step_overview(s, config)).collect(),
+    let targets = &config.worker.targets;
+    let mut all: Vec<(String, Option<i32>, WorkflowDefinition)> = targets
+        .iter()
+        .filter_map(|(name, target)| Some((name.clone(), None, target.workflow()?.clone())))
+        .collect();
+    for stored in store::workflows(pool, schema, None).await? {
+        if !targets.contains_key(&stored.name) {
+            match serde_json::from_value(stored.definition) {
+                Ok(workflow) => all.push((stored.name, Some(stored.version), workflow)),
+                Err(err) => {
+                    tracing::warn!(workflow = %stored.name, error = %err, "a stored workflow cannot be read");
+                }
+            }
+        }
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(all
+        .into_iter()
+        .map(|(name, version, workflow)| {
+            let row = runs.remove(&name);
+            WorkflowOverview {
+                paused: paused_targets.contains_key(&name)
+                    || paused_queues.contains_key(&workflow.queue),
+                name,
+                description: workflow.description,
+                source: if version.is_some() {
+                    "database"
+                } else {
+                    "config"
+                },
+                version,
+                schedule: workflow.schedule.map(|schedule| schedule.cron),
+                queue: workflow.queue,
+                steps: workflow
+                    .steps
+                    .iter()
+                    .map(|s| step_overview(s, config))
+                    .collect(),
                 runs: row.as_ref().map_or(0, |row| row.get("runs")),
                 failed: row.as_ref().map_or(0, |row| row.get("failed")),
                 last_run: row.and_then(|row| row.get("last_run")),
-            })
+            }
         })
         .collect())
 }
@@ -496,15 +597,16 @@ pub async fn workflow_runs(
     before: Option<&str>,
 ) -> Result<WorkflowRunPage, sqlx::Error> {
     let sql = format!(
-        "SELECT r.job_id, r.started_at, j.status, j.attempts, j.max_attempts, j.run_at, j.done_at,
+        "SELECT r.job_id, r.version, r.started_at, {waiting} AS waiting, j.status, j.attempts, j.max_attempts, j.run_at, j.done_at,
                 j.last_result IS NOT DISTINCT FROM jsonb_build_object('Err', 'cancelled') AS cancelled,
                 (SELECT s.step FROM {schema}.workflow_steps s
-                 WHERE s.job_id = r.job_id AND s.status IN ('running', 'failed')
+                 WHERE s.job_id = r.job_id AND s.status IN ('running', 'failed', 'waiting')
                  ORDER BY s.position DESC LIMIT 1) AS step
          FROM {schema}.workflow_runs r JOIN apalis.jobs j ON j.id = r.job_id
          WHERE r.workflow = $1 AND ($2::text IS NULL OR r.job_id < $2)
          ORDER BY r.job_id DESC
          LIMIT $3",
+        waiting = waiting(schema, "j"),
         schema = quote_ident(schema)
     );
     let mut runs: Vec<WorkflowRun> = sqlx::query(AssertSqlSafe(sql))
@@ -518,6 +620,8 @@ pub async fn workflow_runs(
             id: row.get("job_id"),
             status: row.get("status"),
             cancelled: row.get("cancelled"),
+            waiting: row.get("waiting"),
+            version: row.get("version"),
             attempts: row.get("attempts"),
             max_attempts: row.get("max_attempts"),
             run_at: row.get("run_at"),
@@ -541,34 +645,34 @@ pub struct RunWorkflow {
     pub key: Option<String>,
 }
 
-/// Adds a run and returns its job id, or `None` if there is no such workflow.
+/// Adds a run and returns its job id.
 pub async fn run_workflow(
     pool: &PgPool,
     config: &WorkerConfig,
     name: &str,
     run: &RunWorkflow,
-) -> Result<Option<String>, sqlx::Error> {
-    let Some(TargetConfig::Workflow { queue, .. }) = config.worker.targets.get(name) else {
-        return Ok(None);
-    };
+) -> Result<String, editor::Error> {
+    let workflow = editor::find(pool, config, name).await?;
+    let payload = workflow
+        .payload(run.payload.clone())
+        .map_err(editor::Error::Invalid)?;
     let max_attempts = config
         .effective_queues()
-        .get(queue)
+        .get(&workflow.queue)
         .map_or(10, QueueConfig::effective_max_attempts);
     let key = run.key.as_deref().filter(|key| !key.is_empty());
-    db::enqueue_job(
+    Ok(db::enqueue_job(
         pool,
         &config.worker.schema,
-        queue,
+        &workflow.queue,
         name,
-        &run.payload,
+        &payload,
         Utc::now(),
         key,
         0,
         max_attempts,
     )
-    .await
-    .map(Some)
+    .await?)
 }
 
 /// The idempotency key of the job a schedule adds for `slot`: one job however many workers run.
@@ -612,37 +716,50 @@ pub async fn schedules(
     .collect();
 
     let now = Utc::now();
-    Ok(config
-        .worker
-        .schedules
-        .iter()
-        .map(|(name, schedule)| {
-            let queue = config
-                .worker
-                .targets
-                .get(&schedule.target)
-                .map(|target| target.queue().to_string())
-                .unwrap_or_default();
+    let mut overview =
+        |name: &str, cron: &str, timezone: &str, target: &str, queue: String, catch_up| {
             // The first start records its own time, which is not a run: slots are whole seconds
             let last_run = last_runs
                 .get(name)
                 .copied()
                 .filter(|slot| slot.timestamp_subsec_nanos() == 0);
             ScheduleOverview {
-                name: name.clone(),
-                cron: schedule.cron.clone(),
-                timezone: schedule.timezone.clone(),
-                target: schedule.target.clone(),
-                catch_up: schedule.catch_up,
+                name: name.to_string(),
+                cron: cron.to_string(),
+                timezone: timezone.to_string(),
+                target: target.to_string(),
+                catch_up,
                 last_run,
                 last_job: last_run.and_then(|slot| last_jobs.remove(&schedule_job_key(name, slot))),
-                next_run: next_run(&schedule.cron, &schedule.timezone, now),
-                paused: paused_targets.contains_key(&schedule.target)
-                    || paused_queues.contains_key(&queue),
+                next_run: next_run(cron, timezone, now),
+                paused: paused_targets.contains_key(target) || paused_queues.contains_key(&queue),
                 queue,
             }
+        };
+    let mut all: Vec<ScheduleOverview> = config
+        .worker
+        .schedules
+        .iter()
+        .map(|(name, s)| {
+            let target = config.worker.targets.get(&s.target);
+            let queue = target.map(|target| target.queue().to_string());
+            let queue = queue.unwrap_or_default();
+            overview(name, &s.cron, &s.timezone, &s.target, queue, s.catch_up)
         })
-        .collect())
+        .collect();
+    for scheduled in schedules::list(pool, config).await? {
+        let (name, s) = (schedule_name(&scheduled.workflow), scheduled.schedule);
+        let (workflow, queue) = (&scheduled.workflow, scheduled.queue);
+        all.push(overview(
+            &name,
+            &s.cron,
+            &s.timezone,
+            workflow,
+            queue,
+            s.catch_up,
+        ));
+    }
+    Ok(all)
 }
 
 /// The workers seen in the last day, those alive first.

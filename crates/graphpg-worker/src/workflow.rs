@@ -1,31 +1,50 @@
 //! Workflows: targets made of steps, each of which gets the results of those before it.
 //!
 //! A run is a job, so queues, retries, pauses, schedules and replays work as for any target. The
-//! result of every step is stored (`<schema>.workflow_steps`), and a run that is tried again does
-//! not repeat what it did outside of this process. Steps that only compute run again, so that a
-//! corrected expression counts when a failed run is replayed.
+//! result of every step is stored (`<schema>.workflow_steps`), and a run that is tried again goes on
+//! after those. When someone replays a failed run, steps that only compute run again, so that a
+//! corrected expression counts; what a step did outside of this process is never repeated.
+//!
+//! Steps form a graph (`needs`), and those that do not need each other run at the same time. A run
+//! that waits (`delay`, `wait`) goes back to its queue until it is time: it takes no memory and
+//! survives restarts.
 //!
 //! What a step fails with has two parts: a summary for the job and the logs, and the details, which
 //! can hold data of the run and are only stored with the step.
 
 use crate::config::{
-    GraphqlEndpoint, HttpMethod, QueueConfig, StepAction, StepConfig, TargetConfig, WorkerConfig,
+    below, connection, ContentKind, GraphqlEndpoint, HttpMethod, QueueConfig, StepAction,
+    StepConfig, WorkerConfig, WorkflowDefinition,
 };
 use crate::db::{self, quote_ident, JobKeyMode, NewJob};
 use crate::executor::ExecutionError;
 use crate::jq::Program;
-use crate::parse;
+use crate::store::{self, Received};
+use crate::{mail, parse, s3};
+use base64::prelude::{Engine, BASE64_STANDARD};
 use chrono::{DateTime, Utc};
-use reqwest::{StatusCode, Url};
+use futures::stream::{FuturesUnordered, StreamExt};
+use minijinja::{AutoEscape, Environment, UndefinedBehavior};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{redirect, StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Row};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 /// Largest result of a step, and largest answer read over HTTP.
 const MAX_OUTPUT: usize = 10 * 1024 * 1024;
+/// Largest file, which is not stored.
+pub(crate) const MAX_FILE: usize = 20 * 1024 * 1024;
+/// Steps of a run that run at the same time.
+const MAX_PARALLEL: usize = 8;
+/// Compiled workflows that are kept.
+const MAX_COMPILED: usize = 200;
+/// Work that a template may do.
+const TEMPLATE_FUEL: u64 = 1_000_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const ENQUEUE_CHUNK: usize = 1000;
 /// Errors of graphpg that pass by themselves.
@@ -40,14 +59,15 @@ const RETRYABLE_CODES: [&str; 8] = [
     "STATEMENT_TIMEOUT",
 ];
 
-struct StepError {
+#[derive(Debug)]
+pub(crate) struct StepError {
     retry: bool,
     summary: String,
     details: String,
 }
 
 impl StepError {
-    fn abort(summary: impl Into<String>, details: impl ToString) -> Self {
+    pub(crate) fn abort(summary: impl Into<String>, details: impl ToString) -> Self {
         Self {
             retry: false,
             summary: summary.into(),
@@ -55,11 +75,17 @@ impl StepError {
         }
     }
 
-    fn retry(summary: impl Into<String>, details: impl ToString) -> Self {
+    pub(crate) fn retry(summary: impl Into<String>, details: impl ToString) -> Self {
         Self {
             retry: true,
             ..Self::abort(summary, details)
         }
+    }
+}
+
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.summary, self.details)
     }
 }
 
@@ -81,30 +107,71 @@ impl From<sqlx::Error> for StepError {
     }
 }
 
-struct Step {
+/// A step whose expressions and templates are compiled.
+pub(crate) struct Step {
     name: String,
     when: Option<Program>,
     action: StepAction,
-    /// The expression of the action, and the second one of `http` (`params`, `body`).
+    /// By field.
     programs: HashMap<&'static str, Program>,
+    /// The templates, by field.
+    templates: Environment<'static>,
 }
 
 impl Step {
-    fn new(config: &StepConfig) -> Result<Self, String> {
-        let compile = |code: &str| {
-            Program::compile(code).map_err(|err| format!("step `{}`: {err}", config.name))
-        };
+    /// Fails with the field that is wrong, and why.
+    pub(crate) fn new(config: &StepConfig) -> Result<Self, (&'static str, String)> {
+        let compile = |field, code: &str| Program::compile(code).map_err(|err| (field, err));
+        let mut templates = Environment::new();
+        templates.set_undefined_behavior(UndefinedBehavior::SemiStrict);
+        templates.set_fuel(Some(TEMPLATE_FUEL));
+        templates.set_auto_escape_callback(|field| match field {
+            "html" => AutoEscape::Html,
+            _ => AutoEscape::None,
+        });
+        templates.set_formatter(|out, state, value| {
+            if value.is_none() {
+                return Ok(());
+            }
+            // As in JSON, not as in Python
+            if value.kind() == minijinja::value::ValueKind::Bool {
+                return Ok(out.write_str(if value.is_true() { "true" } else { "false" })?);
+            }
+            minijinja::escape_formatter(out, state, value)
+        });
+        for (field, template) in config.action.templates() {
+            templates
+                .add_template_owned(field, template.to_string())
+                .map_err(|err| (field, format!("{err:#}")))?;
+        }
         Ok(Self {
             name: config.name.clone(),
-            when: config.when.as_deref().map(compile).transpose()?,
+            when: config
+                .when
+                .as_deref()
+                .map(|code| compile("when", code))
+                .transpose()?,
             action: config.action.clone(),
             programs: config
                 .action
                 .expressions()
                 .into_iter()
-                .map(|(field, code)| Ok((field, compile(code)?)))
-                .collect::<Result<_, String>>()?,
+                .map(|(field, code)| Ok((field, compile(field, code)?)))
+                .collect::<Result<_, _>>()?,
+            templates,
         })
+    }
+
+    fn render(&self, field: &str, context: &Value) -> Result<String, StepError> {
+        self.templates
+            .get_template(field)
+            .and_then(|template| template.render(minijinja::value::Serde(context)))
+            .map_err(|err| {
+                StepError::abort(
+                    format!("the template in `{field}` failed"),
+                    format!("{err:#}"),
+                )
+            })
     }
 
     fn eval(&self, field: &str, context: &Value) -> Result<Option<Value>, StepError> {
@@ -113,6 +180,29 @@ impl Step {
             .map(|program| program.run(context))
             .transpose()
             .map_err(|err| StepError::abort(format!("the expression in `{field}` failed"), err))
+    }
+
+    fn text(&self, field: &str, context: &Value) -> Result<String, StepError> {
+        match self.eval(field, context)? {
+            Some(Value::String(text)) => Ok(text),
+            Some(Value::Number(number)) => Ok(number.to_string()),
+            _ => Err(StepError::abort(format!("`{field}` is not a text"), "")),
+        }
+    }
+
+    /// Whether the step could use the result of `name`: by its expressions, looked at as text.
+    fn may_use(&self, config: &StepConfig, name: &str) -> bool {
+        let expressions = config.action.expressions().into_iter();
+        expressions
+            .chain(config.action.templates())
+            .map(|(_, code)| code)
+            .chain(config.when.as_deref())
+            .any(|code| {
+                code.contains(name)
+                    || code
+                        .match_indices("steps")
+                        .any(|(at, word)| !code[at + word.len()..].trim_start().starts_with('.'))
+            })
     }
 
     /// The values of all expressions; `None` when the step is skipped.
@@ -138,13 +228,51 @@ impl Step {
             StepAction::Map { .. } => {
                 Inputs::Result(self.eval("expression", context)?.unwrap_or_default())
             }
+            StepAction::If { .. } => {
+                let value = self.eval("condition", context)?.unwrap_or_default();
+                Inputs::Result(json!(!matches!(value, Value::Null | Value::Bool(false))))
+            }
             StepAction::Graphql { .. } => Inputs::One(self.eval("variables", context)?),
             StepAction::Http { .. } => Inputs::Http {
+                link: self.eval("link", context)?,
                 params: self.eval("params", context)?,
                 body: self.eval("body", context)?,
             },
             StepAction::Sql { .. } => Inputs::One(self.eval("params", context)?),
             StepAction::Enqueue { .. } => Inputs::One(self.eval("payloads", context)?),
+            StepAction::Email { text, html, .. } => {
+                let value = |field| -> Result<Value, StepError> {
+                    Ok(self.eval(field, context)?.unwrap_or_default())
+                };
+                let render =
+                    |field, set: bool| set.then(|| self.render(field, context)).transpose();
+                Inputs::Email(Box::new(mail::Email {
+                    to: value("to")?,
+                    cc: value("cc")?,
+                    reply_to: value("reply_to")?,
+                    attachments: value("attachments")?,
+                    subject: self.render("subject", context)?,
+                    text: render("text", text.is_some())?,
+                    html: render("html", html.is_some())?,
+                }))
+            }
+            StepAction::S3 { .. } => Inputs::S3 {
+                key: self.text("key", context)?,
+                content: self.eval("content", context)?,
+            },
+            StepAction::Delay { duration, .. } => {
+                Inputs::Until(match (duration, self.eval("until", context)?) {
+                    (Some(duration), _) => Utc::now() + duration.0,
+                    (None, until) => moment(&until.unwrap_or_default())?,
+                })
+            }
+            StepAction::Wait { .. } => {
+                let key = self.text("signal", context)?;
+                if key.is_empty() {
+                    return Err(StepError::abort("`signal` is empty", ""));
+                }
+                Inputs::Signal(key)
+            }
         }))
     }
 }
@@ -154,13 +282,54 @@ enum Inputs {
     /// The step is done with that.
     Result(Value),
     One(Option<Value>),
+    Email(Box<mail::Email>),
+    S3 {
+        key: String,
+        content: Option<Value>,
+    },
+    Until(DateTime<Utc>),
+    Signal(String),
     Http {
+        link: Option<Value>,
         params: Option<Value>,
         body: Option<Value>,
     },
 }
 
-#[derive(Serialize)]
+/// How a step ended, for those that need it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Done(Option<&'static str>),
+    Skipped,
+    /// No path of the run came to it.
+    NotReached,
+}
+
+impl State {
+    /// Whether the way out called `exit` is taken.
+    fn leads(self, exit: Option<&str>) -> bool {
+        match self {
+            Self::Done(taken) => exit.is_none() || exit == taken,
+            Self::Skipped => exit.is_none(),
+            Self::NotReached => false,
+        }
+    }
+}
+
+enum Outcome {
+    Done(Value),
+    Skipped,
+    /// The run cannot go on here before that time.
+    Waiting(DateTime<Utc>),
+}
+
+/// What an earlier try stored.
+struct Stored {
+    status: String,
+    output: Value,
+}
+
+#[derive(Clone, Serialize)]
 struct StepRow {
     step: String,
     position: usize,
@@ -171,136 +340,397 @@ struct StepRow {
     finished_at: Option<DateTime<Utc>>,
 }
 
-struct Workflow {
-    steps: Vec<Arc<Step>>,
-    keep_outputs: bool,
+impl StepRow {
+    fn finish(&mut self, status: &'static str, output: Option<Value>) {
+        self.status = status;
+        self.finished_at = Some(Utc::now());
+        self.output = output;
+    }
 }
+
+pub struct Workflow {
+    definition: WorkflowDefinition,
+    steps: Vec<Arc<Step>>,
+    needs: Vec<Vec<(usize, Option<String>)>>,
+    /// The steps whose results each one gets.
+    ancestors: Vec<Vec<usize>>,
+}
+
+impl Workflow {
+    fn new(definition: WorkflowDefinition) -> Result<Self, String> {
+        let steps = definition
+            .steps
+            .iter()
+            .map(|config| {
+                Step::new(config)
+                    .map(Arc::new)
+                    .map_err(|(field, err)| format!("step `{}`: `{field}`: {err}", config.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let needs: Vec<Vec<(usize, Option<String>)>> = definition
+            .needs()
+            .map_err(|problem| problem.to_string())?
+            .into_iter()
+            .map(|needs| {
+                let owned = |(n, exit): (usize, Option<&str>)| (n, exit.map(str::to_string));
+                needs.into_iter().map(owned).collect()
+            })
+            .collect();
+        let ancestors = (0..needs.len())
+            .map(|n| {
+                let mut found = HashSet::new();
+                let mut left: Vec<usize> = needs[n].iter().map(|(need, _)| *need).collect();
+                while let Some(n) = left.pop() {
+                    if found.insert(n) {
+                        left.extend(needs[n].iter().map(|(need, _)| *need));
+                    }
+                }
+                found.into_iter().collect()
+            })
+            .collect();
+        Ok(Self {
+            definition,
+            steps,
+            needs,
+            ancestors,
+        })
+    }
+
+    pub fn queue(&self) -> &str {
+        &self.definition.queue
+    }
+}
+
+/// A workflow as a run uses it.
+pub struct Found {
+    workflow: Arc<Workflow>,
+    /// Of workflows that are stored in the database.
+    version: Option<i32>,
+}
+
+impl Found {
+    pub fn queue(&self) -> &str {
+        self.workflow.queue()
+    }
+}
+
+/// One try of a run.
+struct Run<'a> {
+    workflow: &'a Workflow,
+    job_id: &'a str,
+    /// Results that cost nothing to make again: stored with the next write.
+    unsaved: SyncMutex<Vec<StepRow>>,
+    /// One step stores at a time. Only steps may wait for it: `run` does not poll them while it
+    /// waits for something else, so the one that has it would never give it back.
+    saving: Mutex<()>,
+}
+
+impl Run<'_> {
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Vec<StepRow>> {
+        self.unsaved.lock().expect("unsaved results lock poisoned")
+    }
+
+    fn note(&self, row: StepRow) {
+        self.unsaved().push(row);
+    }
+
+    fn take_unsaved(&self) -> Vec<StepRow> {
+        std::mem::take(&mut *self.unsaved())
+    }
+
+    fn row(&self, position: usize) -> StepRow {
+        StepRow {
+            step: self.workflow.steps[position].name.clone(),
+            position,
+            status: "running",
+            output: None,
+            error: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        }
+    }
+}
+
+type Compiled = HashMap<(String, Option<i32>), Arc<Workflow>>;
 
 pub struct Workflows {
     pool: PgPool,
     schema: String,
     http: reqwest::Client,
-    config: WorkerConfig,
-    /// Compiled when the first run needs them.
-    compiled: OnceLock<BTreeMap<String, Result<Workflow, String>>>,
+    /// Stays on the server it was sent to, along with the headers of the connection.
+    connected: reqwest::Client,
+    config: Arc<WorkerConfig>,
+    /// By name and version.
+    compiled: SyncMutex<Compiled>,
 }
 
 impl Workflows {
     pub fn new(pool: PgPool, http: reqwest::Client, config: &WorkerConfig) -> Self {
+        let same_server = redirect::Policy::custom(|attempt| {
+            let first = attempt.previous().first().map(Url::origin);
+            if attempt.previous().len() < 10 && first == Some(attempt.url().origin()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        });
         Self {
             pool,
             schema: config.worker.schema.clone(),
             http,
-            config: config.clone(),
-            compiled: OnceLock::new(),
+            connected: reqwest::Client::builder()
+                .user_agent(concat!("graphpg-worker/", env!("CARGO_PKG_VERSION")))
+                .redirect(same_server)
+                .build()
+                .expect("reqwest HTTP client"),
+            config: Arc::new(config.clone()),
+            compiled: SyncMutex::default(),
         }
     }
 
-    fn workflow(&self, name: &str) -> Result<&Workflow, ExecutionError> {
-        self.compiled
-            .get_or_init(|| {
-                let targets = self.config.worker.targets.iter();
-                targets
-                    .filter_map(|(name, target)| match target {
-                        TargetConfig::Workflow {
-                            steps,
-                            keep_outputs,
-                            ..
-                        } => {
-                            let steps = steps.iter().map(|s| Step::new(s).map(Arc::new)).collect();
-                            let workflow = |steps| Workflow {
-                                steps,
-                                keep_outputs: *keep_outputs,
-                            };
-                            Some((name.clone(), Result::map(steps, workflow)))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .get(name)
-            .ok_or_else(|| ExecutionError::Abort(format!("`{name}` is not a workflow")))?
-            .as_ref()
-            .map_err(|err| ExecutionError::Abort(err.clone()))
+    fn compiled(
+        &self,
+        name: &str,
+        version: Option<i32>,
+        definition: impl FnOnce() -> WorkflowDefinition,
+    ) -> Result<Found, ExecutionError> {
+        let key = (name.to_string(), version);
+        let mut compiled = self.compiled.lock().expect("workflow cache lock poisoned");
+        if let Some(workflow) = compiled.get(&key) {
+            let workflow = workflow.clone();
+            return Ok(Found { workflow, version });
+        }
+        let workflow = Arc::new(Workflow::new(definition()).map_err(ExecutionError::Abort)?);
+        if compiled.len() >= MAX_COMPILED {
+            compiled.clear();
+        }
+        compiled.insert(key, workflow.clone());
+        Ok(Found { workflow, version })
+    }
+
+    /// The workflow of the job: of the configuration, or the stored version that the run started
+    /// with. `None` if there is none of that name.
+    pub async fn find(&self, name: &str, job_id: &str) -> Result<Option<Found>, ExecutionError> {
+        if let Some(target) = self.config.worker.targets.get(name) {
+            let Some(definition) = target.workflow() else {
+                return Ok(None);
+            };
+            return self.compiled(name, None, || definition.clone()).map(Some);
+        }
+        let unavailable =
+            |err| ExecutionError::Retryable(format!("the workflow is unavailable: {err}"));
+        let Some(current) = store::version_for_run(&self.pool, &self.schema, name, job_id)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        if current.deleted {
+            return Err(ExecutionError::Abort(format!(
+                "workflow `{name}` was deleted"
+            )));
+        }
+        let version = current.version;
+        let key = (name.to_string(), Some(version));
+        let cached = {
+            let compiled = self.compiled.lock().expect("workflow cache lock poisoned");
+            compiled.get(&key).cloned()
+        };
+        if let Some(workflow) = cached {
+            return Ok(Some(Found {
+                workflow,
+                version: Some(version),
+            }));
+        }
+        let definition = store::definition(&self.pool, &self.schema, name, version)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                ExecutionError::Abort(format!("version {version} of `{name}` is missing"))
+            })?;
+        let definition = serde_json::from_value(definition).map_err(|err| {
+            ExecutionError::Abort(format!("version {version} of `{name}` is not valid: {err}"))
+        })?;
+        self.compiled(name, Some(version), || definition).map(Some)
     }
 
     /// Runs the steps, apart from those that already had their effect.
     pub async fn run(
         &self,
+        found: &Found,
         name: &str,
         job_id: &str,
         attempt: usize,
         payload: &Value,
     ) -> Result<(), ExecutionError> {
-        let workflow = self.workflow(name)?;
+        let workflow = &*found.workflow;
+        let payload = workflow
+            .definition
+            .payload(payload.clone())
+            .map_err(ExecutionError::Abort)?;
         let state_error =
             |err| ExecutionError::Retryable(format!("the state of the run is unavailable: {err}"));
-        let mut done = self.start(name, job_id).await.map_err(state_error)?;
-        let mut context = Arc::new(json!({
+        let (mut stored, replayed) = self
+            .start(name, job_id, found.version)
+            .await
+            .map_err(state_error)?;
+        let run = Run {
+            workflow,
+            job_id,
+            unsaved: SyncMutex::default(),
+            saving: Mutex::default(),
+        };
+        let base = json!({
             "payload": payload,
             "steps": {},
             "job": { "id": job_id, "workflow": name, "attempt": attempt },
-        }));
-        // Results that cost nothing to make again are stored with the next write
-        let mut unsaved = Vec::new();
+        });
 
-        for (position, step) in workflow.steps.iter().enumerate() {
-            let output = match done
-                .remove(&step.name)
-                .filter(|_| step.action.has_effects())
-            {
-                Some(output) => output,
-                None => {
-                    let mut row = StepRow {
-                        step: step.name.clone(),
-                        position,
-                        status: "running",
-                        output: None,
-                        error: None,
-                        started_at: Utc::now(),
-                        finished_at: None,
-                    };
-                    match self
-                        .run_step(step, job_id, &context, &mut row, &mut unsaved)
-                        .await
-                    {
-                        Ok(output) => output,
-                        Err(err) => {
-                            row.status = "failed";
-                            row.finished_at = Some(Utc::now());
-                            row.error = Some(if err.details.is_empty() {
-                                err.summary.clone()
-                            } else {
-                                format!("{}: {}", err.summary, err.details).replace('\0', "")
-                            });
-                            unsaved.push(row);
-                            if let Err(err) = self.save(&self.pool, job_id, &unsaved).await {
-                                tracing::warn!(job_id, error = %err, "the failed step could not be stored");
-                            }
-                            let message = format!("step `{}`: {}", step.name, err.summary);
-                            return Err(if err.retry {
-                                ExecutionError::Retryable(message)
-                            } else {
-                                ExecutionError::Abort(message)
-                            });
-                        }
-                    }
-                }
+        let count = workflow.steps.len();
+        let mut states: Vec<Option<State>> = vec![None; count];
+        let mut outputs: Vec<Value> = vec![Value::Null; count];
+        let mut started = vec![false; count];
+        // Settled by an earlier try
+        let configs = &workflow.definition.steps;
+        let files: Vec<&str> = workflow
+            .steps
+            .iter()
+            .filter(|step| step.action.reads_file())
+            .map(|step| step.name.as_str())
+            .collect();
+        for (n, step) in workflow.steps.iter().enumerate() {
+            let Some(before) = stored.get(&step.name) else {
+                continue;
             };
-            Arc::make_mut(&mut context)["steps"][&step.name] = output;
+            let again = replayed
+                && !step.action.has_effects()
+                && !files.iter().any(|file| step.may_use(&configs[n], file));
+            if again || step.action.reads_file() {
+                continue;
+            }
+            let state = match before.status.as_str() {
+                "done" => {
+                    outputs[n] = before.output.clone();
+                    State::Done(exit(&step.action, &before.output))
+                }
+                "skipped" => State::Skipped,
+                _ => continue,
+            };
+            (states[n], started[n]) = (Some(state), true);
+        }
+        // A file is not read again for steps that are over: it may be gone by now
+        for (n, step) in workflow.steps.iter().enumerate() {
+            let done = stored.get(&step.name).filter(|s| s.status == "done");
+            let Some(before) = done.filter(|_| step.action.reads_file()) else {
+                continue;
+            };
+            let needed = (0..count).any(|other| {
+                states[other].is_none()
+                    && other != n
+                    && workflow.steps[other].may_use(&configs[other], &step.name)
+            });
+            if !needed {
+                outputs[n] = before.output.clone();
+                (states[n], started[n]) = (Some(State::Done(None)), true);
+            }
         }
 
-        self.save(&self.pool, job_id, &unsaved)
-            .await
-            .map_err(state_error)?;
-        if !workflow.keep_outputs {
-            let sql = format!(
-                "UPDATE {}.workflow_steps SET output = NULL WHERE job_id = $1",
-                quote_ident(&self.schema)
-            );
-            sqlx::query(AssertSqlSafe(sql))
-                .bind(job_id)
-                .execute(&self.pool)
+        let mut running = FuturesUnordered::new();
+        let mut failure: Option<(String, StepError)> = None;
+        let mut resume: Option<DateTime<Utc>> = None;
+        loop {
+            // Start what can start, which can settle further steps at once
+            let mut changed = failure.is_none();
+            while changed {
+                changed = false;
+                for n in 0..count {
+                    let needs = &workflow.needs[n];
+                    // Not only those it needs: what comes before them can be computed again
+                    let ready = workflow.ancestors[n].iter().all(|&n| states[n].is_some());
+                    if started[n] || !ready {
+                        continue;
+                    }
+                    let reached = needs.is_empty()
+                        || needs.iter().any(|(need, exit)| {
+                            states[*need].is_some_and(|state| state.leads(exit.as_deref()))
+                        });
+                    if !reached {
+                        (states[n], started[n]) = (Some(State::NotReached), true);
+                        changed = true;
+                        let mut row = run.row(n);
+                        row.finish("not_reached", None);
+                        run.note(row);
+                    } else if running.len() < MAX_PARALLEL {
+                        started[n] = true;
+                        let mut context = base.clone();
+                        for &before in &workflow.ancestors[n] {
+                            let name = &workflow.steps[before].name;
+                            context["steps"][name] = outputs[before].clone();
+                        }
+                        let before = stored.remove(&workflow.steps[n].name);
+                        let run = &run;
+                        running.push(async move {
+                            let mut row = run.row(n);
+                            let result = self.step(run, n, context, before, &mut row).await;
+                            (n, row, result)
+                        });
+                    }
+                }
+            }
+            let Some((n, mut row, result)) = running.next().await else {
+                break;
+            };
+            match result {
+                Ok(Outcome::Done(output)) => {
+                    states[n] = Some(State::Done(exit(&workflow.steps[n].action, &output)));
+                    outputs[n] = output;
+                }
+                Ok(Outcome::Skipped) => states[n] = Some(State::Skipped),
+                Ok(Outcome::Waiting(until)) => {
+                    resume = Some(resume.map_or(until, |other| other.min(until)));
+                }
+                Err(err) => {
+                    row.finish("failed", None);
+                    row.error = Some(if err.details.is_empty() {
+                        err.summary.clone()
+                    } else {
+                        format!("{}: {}", err.summary, err.details).replace('\0', "")
+                    });
+                    run.note(row);
+                    // One that would fail again decides over one that might not
+                    if failure
+                        .as_ref()
+                        .is_none_or(|(_, last)| last.retry && !err.retry)
+                    {
+                        failure = Some((workflow.steps[n].name.clone(), err));
+                    }
+                }
+            }
+        }
+        drop(running);
+
+        let unsaved = run.take_unsaved();
+        let saved = self.save(&self.pool, job_id, &unsaved).await;
+        if let Some((step, err)) = failure {
+            if let Err(err) = saved {
+                tracing::warn!(job_id, error = %err, "the failed step could not be stored");
+            }
+            let message = format!("step `{step}`: {}", err.summary);
+            return Err(if err.retry {
+                ExecutionError::Retryable(message)
+            } else {
+                ExecutionError::Abort(message)
+            });
+        }
+        saved.map_err(state_error)?;
+        if let Some(until) = resume {
+            return Err(ExecutionError::Snooze {
+                delay: (until - Utc::now()).to_std().unwrap_or_default(),
+                reason: format!("waiting until {}", until.format("%Y-%m-%d %H:%M:%S UTC")),
+            });
+        }
+        if !workflow.definition.keep_outputs {
+            store::forget_results(&self.pool, &self.schema, job_id)
                 .await
                 .map_err(state_error)?;
         }
@@ -308,54 +738,59 @@ impl Workflows {
     }
 
     /// Runs one step and stores its result, or leaves it in `unsaved`.
-    async fn run_step(
+    async fn step(
         &self,
-        step: &Arc<Step>,
-        job_id: &str,
-        context: &Arc<Value>,
+        run: &Run<'_>,
+        position: usize,
+        context: Value,
+        before: Option<Stored>,
         row: &mut StepRow,
-        unsaved: &mut Vec<StepRow>,
-    ) -> Result<Value, StepError> {
+    ) -> Result<Outcome, StepError> {
+        let step = &run.workflow.steps[position];
+        let job_id = run.job_id;
+        let waiting = before.filter(|before| before.status == "waiting");
+        // It waits since an earlier try, for what was decided then
+        if let (Some(before), StepAction::Delay { .. }) = (&waiting, &step.action) {
+            return self
+                .delay(run, row, moment(&before.output["until"])?, true)
+                .await;
+        }
+        if let (Some(before), StepAction::Wait { timeout, .. }) = (&waiting, &step.action) {
+            if let Some(key) = before.output["signal"].as_str() {
+                return self.wait(run, row, key, timeout.0, true).await;
+            }
+        }
+
         let inputs = {
             // Large documents take a while: not on the threads that serve everything else
-            let (step, context) = (step.clone(), context.clone());
+            let step = step.clone();
             tokio::task::spawn_blocking(move || step.inputs(&context))
                 .await
                 .map_err(|err| StepError::abort("the expressions crashed", err))??
         };
-        let finish = |row: &mut StepRow, status, output: Value| {
-            row.status = status;
-            row.finished_at = Some(Utc::now());
-            row.output = Some(output);
-        };
-        let started = |row: &StepRow| StepRow {
-            step: row.step.clone(),
-            position: row.position,
-            status: "running",
-            output: None,
-            error: None,
-            started_at: row.started_at,
-            finished_at: None,
-        };
         let input = match inputs {
             None => {
-                finish(row, "skipped", Value::Null);
-                unsaved.push(std::mem::replace(row, started(row)));
-                return Ok(Value::Null);
+                row.finish("skipped", None);
+                run.note(row.clone());
+                return Ok(Outcome::Skipped);
             }
             Some(Inputs::Result(output)) => {
                 let output = storable(output)?;
-                finish(row, "done", output.clone());
-                unsaved.push(std::mem::replace(row, started(row)));
-                return Ok(output);
+                row.finish("done", Some(output.clone()));
+                run.note(row.clone());
+                return Ok(Outcome::Done(output));
+            }
+            Some(Inputs::Until(until)) => return self.delay(run, row, until, false).await,
+            Some(Inputs::Signal(key)) => {
+                let StepAction::Wait { timeout, .. } = &step.action else {
+                    return Err(StepError::abort("the step has the wrong inputs", ""));
+                };
+                return self.wait(run, row, &key, timeout.0, false).await;
             }
             Some(input) => input,
         };
 
-        unsaved.push(started(row));
-        self.save(&self.pool, job_id, unsaved).await?;
-        unsaved.clear();
-
+        self.save_with(run, row.clone()).await?;
         let output = match (&step.action, input) {
             (
                 StepAction::Graphql {
@@ -363,28 +798,14 @@ impl Workflows {
                 },
                 Inputs::One(variables),
             ) => {
-                let endpoint = self
-                    .config
-                    .worker
-                    .graphql_endpoint(endpoint.as_deref())
+                let endpoints = &self.config.worker.graphql;
+                let endpoint = connection(endpoints, "graphql", endpoint.as_deref())
                     .map_err(|err| StepError::abort(err, ""))?;
                 self.graphql(endpoint, query, variables).await?
             }
-            (
-                StepAction::Http {
-                    method,
-                    url,
-                    headers,
-                    timeout,
-                    ..
-                },
-                Inputs::Http { params, body },
-            ) => {
-                let url = request_url(url, params)?;
-                let timeout = timeout.map_or(HTTP_TIMEOUT, |t| t.0);
+            (StepAction::Http { .. }, Inputs::Http { link, params, body }) => {
                 let key = format!("{job_id}:{}", step.name);
-                self.request(*method, url, headers, timeout, &key, body)
-                    .await?
+                self.request(&step.action, &key, link, params, body).await?
             }
             (
                 StepAction::Sql {
@@ -432,51 +853,162 @@ impl Workflows {
                 if role.is_some() {
                     sqlx::query("SET LOCAL ROLE NONE").execute(&mut *tx).await?;
                 }
-                finish(row, "done", output.clone());
+                row.finish("done", Some(output.clone()));
                 self.save(&mut *tx, job_id, std::slice::from_ref(row))
                     .await?;
                 tx.commit().await?;
-                return Ok(output);
+                return Ok(Outcome::Done(output));
             }
             (StepAction::Enqueue { target, .. }, Inputs::One(payloads)) => {
                 self.enqueue(job_id, &step.name, target, payloads).await?
             }
+            (
+                StepAction::Email {
+                    connection: name, ..
+                },
+                Inputs::Email(email),
+            ) => {
+                let server = connection(&self.config.worker.smtp, "smtp", name.as_deref())
+                    .map_err(|err| StepError::abort(err, ""))?;
+                mail::send(server, &format!("{job_id}.{}", step.name), *email).await?
+            }
+            (
+                StepAction::S3 {
+                    connection: name,
+                    operation,
+                    r#as,
+                    content_type,
+                    expires,
+                    ..
+                },
+                Inputs::S3 { key, content },
+            ) => {
+                let bucket = connection(&self.config.worker.s3, "s3", name.as_deref())
+                    .map_err(|err| StepError::abort(err, ""))?;
+                let operation = s3::Operation {
+                    operation: *operation,
+                    key: &key,
+                    content,
+                    kind: *r#as,
+                    content_type: content_type.as_deref(),
+                    expires: expires.map(|e| e.0),
+                };
+                s3::run(&self.http, bucket, operation).await?
+            }
             _ => return Err(StepError::abort("the step has the wrong inputs", "")),
         };
-        let output = storable(output)?;
-        finish(row, "done", output.clone());
+        let output = if step.action.reads_file() {
+            row.finish("done", Some(without_file(&output)));
+            output
+        } else {
+            let output = storable(output)?;
+            row.finish("done", Some(output.clone()));
+            output
+        };
         self.save(&self.pool, job_id, std::slice::from_ref(row))
             .await?;
-        Ok(output)
+        Ok(Outcome::Done(output))
     }
 
-    /// Notes the run, and returns the results it already has.
+    /// Stores `row`, after everything that led to it.
+    async fn save_with(&self, run: &Run<'_>, row: StepRow) -> Result<(), StepError> {
+        // Held until all is stored: another step may be storing what led to this one
+        let _saving = run.saving.lock().await;
+        let mut rows = run.take_unsaved();
+        rows.push(row);
+        let saved = self.save(&self.pool, run.job_id, &rows).await;
+        if saved.is_err() {
+            rows.pop();
+            run.unsaved().splice(0..0, rows);
+        }
+        Ok(saved?)
+    }
+
+    async fn delay(
+        &self,
+        run: &Run<'_>,
+        row: &mut StepRow,
+        until: DateTime<Utc>,
+        stored: bool,
+    ) -> Result<Outcome, StepError> {
+        let output = json!({ "until": until });
+        if until <= Utc::now() {
+            row.finish("done", Some(output.clone()));
+            self.save_with(run, row.clone()).await?;
+            return Ok(Outcome::Done(output));
+        }
+        if !stored {
+            (row.status, row.output) = ("waiting", Some(output));
+            self.save_with(run, row.clone()).await?;
+        }
+        Ok(Outcome::Waiting(until))
+    }
+
+    async fn wait(
+        &self,
+        run: &Run<'_>,
+        row: &mut StepRow,
+        key: &str,
+        timeout: Duration,
+        stored: bool,
+    ) -> Result<Outcome, StepError> {
+        if !stored {
+            (row.status, row.output) = ("waiting", Some(json!({ "signal": key })));
+            self.save_with(run, row.clone()).await?;
+        }
+        let (pool, schema) = (&self.pool, &self.schema);
+        let output = match store::wait(pool, schema, run.job_id, &row.step, key, timeout).await? {
+            Received::Waiting(until) => return Ok(Outcome::Waiting(until)),
+            Received::Signal(payload) => json!({ "outcome": "received", "payload": payload }),
+            Received::Timeout => json!({ "outcome": "timeout", "payload": null }),
+        };
+        let output = storable(output)?;
+        row.finish("done", Some(output.clone()));
+        self.save_with(run, row.clone()).await?;
+        Ok(Outcome::Done(output))
+    }
+
+    /// Notes the run, and returns what it already has, and whether someone replayed it.
     async fn start(
         &self,
         workflow: &str,
         job_id: &str,
-    ) -> Result<HashMap<String, Value>, sqlx::Error> {
+        version: Option<i32>,
+    ) -> Result<(HashMap<String, Stored>, bool), sqlx::Error> {
         let schema = quote_ident(&self.schema);
         let sql = format!(
             "WITH run AS (
-                 INSERT INTO {schema}.workflow_runs (job_id, workflow) VALUES ($1, $2)
-                 ON CONFLICT (job_id) DO NOTHING
+                 INSERT INTO {schema}.workflow_runs AS r (job_id, workflow, version)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (job_id) DO UPDATE SET version = excluded.version, replayed = false
+                 WHERE r.version IS DISTINCT FROM excluded.version OR r.replayed
              )
-             SELECT step, output FROM {schema}.workflow_steps
-             WHERE job_id = $1 AND status = 'done'"
+             SELECT step, status, output, (
+                 SELECT r.replayed FROM {schema}.workflow_runs r WHERE r.job_id = $1
+             ) AS replayed
+             FROM {schema}.workflow_steps
+             WHERE job_id = $1 AND status IN ('done', 'skipped', 'waiting')"
         );
         let rows = sqlx::query(AssertSqlSafe(sql))
             .bind(job_id)
             .bind(workflow)
+            .bind(version)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows
+        let replayed = rows
+            .first()
+            .is_some_and(|row| row.get::<Option<bool>, _>("replayed") == Some(true));
+        let stored = rows
             .into_iter()
             .map(|row| {
-                let output: Option<Value> = row.get("output");
-                (row.get("step"), output.unwrap_or_default())
+                let stored = Stored {
+                    status: row.get("status"),
+                    output: row.get::<Option<Value>, _>("output").unwrap_or_default(),
+                };
+                (row.get("step"), stored)
             })
-            .collect())
+            .collect();
+        Ok((stored, replayed))
     }
 
     async fn save<'e>(
@@ -503,7 +1035,7 @@ impl Workflows {
                  error = excluded.error, started_at = excluded.started_at,
                  finished_at = excluded.finished_at,
                  attempts = s.attempts
-                     + (excluded.status = 'running' OR s.status <> 'running')::int",
+                     + (excluded.status = 'running' OR s.status NOT IN ('running', 'waiting'))::int",
             quote_ident(&self.schema)
         );
         sqlx::query(AssertSqlSafe(sql))
@@ -525,7 +1057,7 @@ impl Workflows {
             request = request.header(name, value);
         }
         let body = json!({ "query": query, "variables": variables.unwrap_or_else(|| json!({})) });
-        let (status, body) = send(request.json(&body)).await?;
+        let (status, _, body) = send(request.json(&body), MAX_OUTPUT).await?;
         let mut body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
 
         let errors = body.get("errors").and_then(Value::as_array);
@@ -558,13 +1090,55 @@ impl Workflows {
 
     async fn request(
         &self,
-        method: HttpMethod,
-        url: Url,
-        headers: &BTreeMap<String, String>,
-        timeout: Duration,
+        action: &StepAction,
         key: &str,
+        link: Option<Value>,
+        params: Option<Value>,
         body: Option<Value>,
     ) -> Result<Value, StepError> {
+        let StepAction::Http {
+            connection: name,
+            method,
+            url,
+            headers,
+            timeout,
+            response,
+            ..
+        } = action
+        else {
+            return Err(StepError::abort("the step has the wrong inputs", ""));
+        };
+        let mut client = &self.http;
+        let mut all = HeaderMap::new();
+        let mut set = |headers: &BTreeMap<String, String>| -> Result<(), StepError> {
+            for (name, value) in headers {
+                let invalid = || StepError::abort(format!("the header `{name}` is not valid"), "");
+                let value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+                let name = HeaderName::try_from(name.as_str()).map_err(|_| invalid())?;
+                all.insert(name, value);
+            }
+            Ok(())
+        };
+        set(headers)?;
+        let url = if let Some(name) = name {
+            let base = connection(&self.config.worker.http, "http", Some(name))
+                .map_err(|err| StepError::abort(err, ""))?;
+            client = &self.connected;
+            set(&base.headers)?;
+            let url =
+                below(&base.url, url).map_err(|err| StepError::abort("`url` is wrong", err))?;
+            request_url(&url, params)?
+        } else if let Some(link) = link {
+            let url = link
+                .as_str()
+                .and_then(|link| Url::parse(link).ok())
+                .filter(|url| ["http", "https"].contains(&url.scheme()))
+                .ok_or_else(|| StepError::abort("`link` is not an address", &link))?;
+            add_query(url, params_object(params)?)
+        } else {
+            request_url(url, params)?
+        };
+
         let method = match method {
             HttpMethod::Get => reqwest::Method::GET,
             HttpMethod::Post => reqwest::Method::POST,
@@ -572,14 +1146,10 @@ impl Workflows {
             HttpMethod::Patch => reqwest::Method::PATCH,
             HttpMethod::Delete => reqwest::Method::DELETE,
         };
-        let mut request = self
-            .http
+        let mut request = client
             .request(method, url)
-            .timeout(timeout)
+            .timeout(timeout.map_or(HTTP_TIMEOUT, |t| t.0))
             .header("idempotency-key", key);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
         if let Some(body) = body {
             // A text is sent as it is, with the content type of `headers`
             request = match body {
@@ -587,13 +1157,29 @@ impl Workflows {
                 body => request.json(&body),
             };
         }
-        let (status, body) = send(request).await?;
-        let body = serde_json::from_slice(&body)
-            .unwrap_or_else(|_| Value::from(String::from_utf8_lossy(&body)));
+        let limit = if action.reads_file() {
+            MAX_FILE
+        } else {
+            MAX_OUTPUT
+        };
+        // `headers` replaces, so that a content type of its own is not sent twice
+        let (status, headers, body) = send(request.headers(all), limit).await?;
         if !status.is_success() {
-            return Err(status_error("the server", status, &body));
+            return Err(status_error(
+                "the server",
+                status,
+                &decode(ContentKind::Auto, body),
+            ));
         }
-        Ok(json!({ "status": status.as_u16(), "body": body }))
+        let mut output = json!({ "status": status.as_u16() });
+        if *response == ContentKind::Base64 {
+            output["size"] = json!(body.len());
+            output["content_type"] = json!(headers
+                .get("content-type")
+                .and_then(|kind| kind.to_str().ok()));
+        }
+        output["body"] = decode(*response, body);
+        Ok(output)
     }
 
     async fn enqueue(
@@ -608,12 +1194,12 @@ impl Workflows {
             Some(Value::Null) | None => Vec::new(),
             Some(payload) => vec![payload],
         };
-        let queue = self
-            .config
-            .worker
-            .targets
-            .get(target)
-            .map(TargetConfig::queue)
+        let queue = match self.config.worker.targets.get(target) {
+            Some(target) => Some(target.queue().to_string()),
+            None => store::queue(&self.pool, &self.schema, target).await?,
+        };
+        let queue = queue
+            .as_deref()
             .ok_or_else(|| StepError::abort(format!("unknown target `{target}`"), ""))?;
         let max_attempts = self
             .config
@@ -654,7 +1240,7 @@ fn retryable(status: StatusCode) -> bool {
         || status == StatusCode::TOO_MANY_REQUESTS
 }
 
-fn status_error(who: &str, status: StatusCode, body: &Value) -> StepError {
+pub(crate) fn status_error(who: &str, status: StatusCode, body: &Value) -> StepError {
     let summary = format!("{who} answered {status}");
     if retryable(status) {
         StepError::retry(summary, body)
@@ -663,9 +1249,14 @@ fn status_error(who: &str, status: StatusCode, body: &Value) -> StepError {
     }
 }
 
-/// The status and body of the answer, of at most [`MAX_OUTPUT`].
-async fn send(request: reqwest::RequestBuilder) -> Result<(StatusCode, Vec<u8>), StepError> {
+/// The answer, with a body of at most `limit`.
+pub(crate) async fn send(
+    request: reqwest::RequestBuilder,
+    limit: usize,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), StepError> {
     let failed = |err: reqwest::Error| {
+        // A link can be a secret by itself
+        let err = err.without_url();
         if err.is_builder() {
             StepError::abort("the request is not valid", err)
         } else {
@@ -673,29 +1264,117 @@ async fn send(request: reqwest::RequestBuilder) -> Result<(StatusCode, Vec<u8>),
         }
     };
     let mut response = request.send().await.map_err(failed)?;
-    let status = response.status();
+    let (status, headers) = (response.status(), std::mem::take(response.headers_mut()));
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
-        if body.len() + chunk.len() > MAX_OUTPUT {
-            return Err(StepError::abort("the answer is larger than 10 MB", ""));
+        if body.len() + chunk.len() > limit {
+            let limit = limit / 1024 / 1024;
+            return Err(StepError::abort(
+                format!("the answer is larger than {limit} MB"),
+                "",
+            ));
         }
         body.extend_from_slice(&chunk);
     }
-    Ok((status, body))
+    Ok((status, headers, body))
+}
+
+/// `body` as JSON.
+pub(crate) fn decode(kind: ContentKind, body: Vec<u8>) -> Value {
+    let text = |body: &[u8]| Value::from(String::from_utf8_lossy(body));
+    match kind {
+        ContentKind::Auto => serde_json::from_slice(&body).unwrap_or_else(|_| text(&body)),
+        ContentKind::Text => text(&body),
+        ContentKind::Base64 => Value::from(BASE64_STANDARD.encode(body)),
+    }
+}
+
+/// What is stored of a step that read a file.
+fn without_file(output: &Value) -> Value {
+    let mut output = output.clone();
+    if let Some(fields) = output.as_object_mut() {
+        for field in ["content", "body", "url"] {
+            if let Some(value) = fields.get_mut(field) {
+                *value = Value::from("(not stored)");
+            }
+        }
+    }
+    output
+}
+
+/// The way out of a step with that result.
+fn exit(action: &StepAction, output: &Value) -> Option<&'static str> {
+    match action {
+        StepAction::If { .. } => Some(if output == &Value::Bool(true) {
+            "yes"
+        } else {
+            "no"
+        }),
+        StepAction::Wait { .. } => Some(if output["outcome"] == "received" {
+            "received"
+        } else {
+            "timeout"
+        }),
+        _ => None,
+    }
+}
+
+/// A date and time as text, or seconds since 1970 as jq has them.
+fn moment(value: &Value) -> Result<DateTime<Utc>, StepError> {
+    match value {
+        Value::String(text) => DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc()),
+        #[allow(clippy::cast_possible_truncation)]
+        Value::Number(seconds) => seconds
+            .as_f64()
+            .and_then(|seconds| DateTime::from_timestamp_millis((seconds * 1000.0) as i64)),
+        _ => None,
+    }
+    .filter(|time| *time <= Utc::now() + chrono::TimeDelta::days(366))
+    .ok_or_else(|| {
+        let summary = "`until` is not a time like 2030-01-31T09:00:00Z within a year";
+        StepError::abort(summary, value)
+    })
+}
+
+fn params_object(params: Option<Value>) -> Result<Map<String, Value>, StepError> {
+    match params {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(params)) => Ok(params),
+        Some(_) => Err(StepError::abort("`params` is not an object", "")),
+    }
+}
+
+fn plain(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        value => value.to_string(),
+    }
+}
+
+fn add_query(mut url: Url, params: Map<String, Value>) -> Url {
+    if !params.is_empty() {
+        let mut query = url.query_pairs_mut();
+        for (name, value) in params {
+            match value {
+                Value::Null => {}
+                Value::Array(values) => {
+                    for value in values {
+                        query.append_pair(&name, &plain(value));
+                    }
+                }
+                value => {
+                    query.append_pair(&name, &plain(value));
+                }
+            }
+        }
+    }
+    url
 }
 
 /// `template` with the `{name}` of its path replaced, and the other `params` as query string.
 fn request_url(template: &str, params: Option<Value>) -> Result<Url, StepError> {
     let invalid = |details: String| StepError::abort("the URL cannot be made", details);
-    let mut params = match params {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(params)) => params,
-        Some(_) => return Err(invalid("`params` is not an object".into())),
-    };
-    let text = |value: Value| match value {
-        Value::String(text) => text,
-        value => value.to_string(),
-    };
+    let mut params = params_object(params)?;
     // Whole segments are set by the URL library, which encodes them: a value cannot leave its place
     let mut url = Url::parse(template).map_err(|err| invalid(err.to_string()))?;
     let path = url.path().replace("%7B", "{").replace("%7D", "}");
@@ -711,7 +1390,7 @@ fn request_url(template: &str, params: Option<Value>) -> Result<Url, StepError> 
                 let value = params
                     .remove(name)
                     .filter(|value| !value.is_null())
-                    .map(text)
+                    .map(plain)
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| invalid(format!("`params` has no `{name}`")))?;
                 filled.push_str(before);
@@ -729,23 +1408,7 @@ fn request_url(template: &str, params: Option<Value>) -> Result<Url, StepError> 
             .clear()
             .extend(segments);
     }
-    if !params.is_empty() {
-        let mut query = url.query_pairs_mut();
-        for (name, value) in params {
-            match value {
-                Value::Null => {}
-                Value::Array(values) => {
-                    for value in values {
-                        query.append_pair(&name, &text(value));
-                    }
-                }
-                value => {
-                    query.append_pair(&name, &text(value));
-                }
-            }
-        }
-    }
-    Ok(url)
+    Ok(add_query(url, params))
 }
 
 /// `value` if it is not too large, without the NUL characters that PostgreSQL cannot store.
@@ -808,5 +1471,77 @@ mod tests {
         };
         assert_eq!(value, json!({"a": ["bc", {"d": ""}]}));
         assert!(storable(json!("x".repeat(MAX_OUTPUT))).is_err());
+    }
+
+    fn step(yaml: &str) -> Result<Step, (&'static str, String)> {
+        Step::new(&serde_yaml::from_str(yaml).expect("a step"))
+    }
+
+    #[test]
+    fn templates_escape_html_only_in_html() {
+        let step = step(
+            "{ name: mail, kind: email, to: .payload.to, subject: 'Hi {{ payload.name }}',
+               html: '<b>{{ payload.name }}</b>{% if payload.nick %}!{% endif %}{{ payload.none }}' }",
+        )
+        .unwrap_or_else(|(field, err)| panic!("{field}: {err}"));
+        let context = json!({"payload": {"to": "a@b.test", "name": "<Ann>", "none": null}});
+        let Ok(Some(Inputs::Email(email))) = step.inputs(&context) else {
+            panic!("an email");
+        };
+        assert_eq!(email.subject, "Hi <Ann>");
+        assert_eq!(email.html.as_deref(), Some("<b>&lt;Ann&gt;</b>"));
+        // A name that is not there is a mistake, not an empty text
+        assert!(step
+            .inputs(&json!({"payload": {"to": "a@b.test"}}))
+            .is_err());
+    }
+
+    #[test]
+    fn steps_tell_which_field_is_wrong() {
+        let field = |yaml| step(yaml).err().map(|(field, _)| field);
+        assert_eq!(
+            field("{name: a, kind: map, expression: '.a |'}"),
+            Some("expression")
+        );
+        assert_eq!(
+            field("{name: a, kind: map, expression: ., when: nope}"),
+            Some("when")
+        );
+        assert_eq!(
+            field("{name: a, kind: email, to: ., subject: '{{ a', text: x}"),
+            Some("subject")
+        );
+    }
+
+    #[test]
+    fn files_are_read_again_only_for_steps_that_could_use_them() {
+        let uses = |yaml: &str| {
+            let config = serde_yaml::from_str(yaml).unwrap();
+            step(yaml).ok().unwrap().may_use(&config, "file")
+        };
+        assert!(uses(
+            "{name: a, kind: map, expression: .steps.file.content}"
+        ));
+        assert!(uses(
+            "{name: a, kind: map, expression: '.steps[\"fi\" + \"le\"]'}"
+        ));
+        assert!(uses("{name: a, kind: map, expression: '.steps | keys'}"));
+        assert!(!uses("{name: a, kind: map, expression: .steps.other.id}"));
+    }
+
+    #[test]
+    fn moments_are_texts_or_seconds() {
+        assert_eq!(
+            moment(&json!("2020-01-01T00:00:00+01:00")).unwrap(),
+            moment(&json!(1_577_833_200)).unwrap()
+        );
+        for value in [
+            json!(null),
+            json!("tomorrow"),
+            json!("9999-01-01T00:00:00Z"),
+            json!(1e300),
+        ] {
+            assert!(moment(&value).is_err(), "{value}");
+        }
     }
 }
