@@ -445,7 +445,9 @@ async fn save_workflow_handler(
         Err("send application/json or application/yaml".to_string())
     } else if editor::within_limit(&body) {
         if json {
-            serde_json::from_slice(&body).map_err(|err| err.to_string())
+            Json::from_bytes(&body)
+                .map(|Json(save)| save)
+                .map_err(|err| err.body_text())
         } else {
             SaveWorkflow::from_yaml(&body)
         }

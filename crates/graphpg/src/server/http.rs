@@ -56,7 +56,6 @@ pub struct GraphQLGetParams {
 }
 
 /// Whether a text of the URL is within `limits.request_body_bytes`, like a request's body.
-/// CodeQL knows it as a check of untrusted input (`.github/codeql/extensions`).
 fn within_limit(text: &str, limit: Option<usize>) -> bool {
     limit.is_none_or(|limit| text.len() <= limit)
 }
@@ -68,10 +67,13 @@ impl GraphQLGetParams {
                 return Ok(None);
             };
             if within_limit(&text, limit) {
-                serde_json::from_str(&text).map(Some).map_err(|err| {
-                    let message = format!("`{name}` is not JSON: {err}");
-                    (StatusCode::BAD_REQUEST, message)
-                })
+                match axum::Json::from_bytes(text.as_bytes()) {
+                    Ok(axum::Json(value)) => Ok(Some(value)),
+                    Err(err) => {
+                        let message = format!("`{name}` is not JSON: {}", err.body_text());
+                        Err((StatusCode::BAD_REQUEST, message))
+                    }
+                }
             } else {
                 let message = format!("`{name}` is larger than `limits.request_body_bytes`");
                 Err((StatusCode::PAYLOAD_TOO_LARGE, message))

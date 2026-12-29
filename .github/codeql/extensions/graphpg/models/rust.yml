@@ -1,9 +1,0 @@
-extensions:
-  - addsTo:
-      pack: codeql/rust-all
-      extensible: barrierGuardModel
-    data:
-      # Bounds the size of JSON from a URL. serde_json bounds its depth, and makes plain data only.
-      - ["graphpg::server::http::within_limit", "Argument[0]", "true", "unsafe-deserialization", "manual"]
-      # The same for definitions of workflows; YAML is also bounded once its aliases are expanded.
-      - ["graphpg_worker::editor::within_limit", "Argument[0]", "true", "unsafe-deserialization", "manual"]
