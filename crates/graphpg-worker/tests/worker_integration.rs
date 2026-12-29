@@ -2854,6 +2854,9 @@ async fn logs_of_a_worker_are_shared() {
     let pool = connect_and_setup().await;
     let (layer, receiver) = logs::channel();
     let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    // While there is only one subscriber, `tracing` asks that of the thread that first reaches a
+    // log line. Tests on other threads have none, which would turn the line off here as well
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let queue = format!("q_logs_{}", Uuid::now_v7().simple());
     let mut config = noop_config(&queue);
