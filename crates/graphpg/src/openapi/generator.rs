@@ -3185,6 +3185,7 @@ mod tests {
     fn users_catalog() -> DatabaseCatalog {
         let mut catalog = DatabaseCatalog::default();
         catalog.tables.push(TableMetadata {
+            metrics: vec![],
             timescale: None,
             schema: "public".to_string(),
             name: "users".to_string(),
@@ -3351,6 +3352,7 @@ mod tests {
             elements_not_null: false,
         };
         let table = TableMetadata {
+            metrics: vec![],
             timescale: None,
             schema: "public".to_string(),
             name: "places".to_string(),

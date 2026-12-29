@@ -685,7 +685,12 @@ impl SchemaBuilder {
             ),
             SearchMethod::Bm25 => format!(
                 "\"\"\"Full-text query.\"\"\" query: String!, \
-                 \"\"\"Index to search (the first one by default).\"\"\" field: {type_name}Bm25Field"
+                 \"\"\"Index to search (the first one by default).\"\"\" field: {type_name}Bm25Field{}",
+                if catalog.bm25_typos(table) {
+                    ", \"\"\"Match words with up to this many wrong letters (1 or 2). The query is then plain words, without operators.\"\"\" typos: Int"
+                } else {
+                    ""
+                }
             ),
             SearchMethod::FullText => format!(
                 "\"\"\"Web-search-style query: words (stemmed), `\\\"quoted phrases\\\"`, `or` (`OR` for PGroonga indexes), `-excluded`.\"\"\" query: String!, \
@@ -730,13 +735,16 @@ impl SchemaBuilder {
             "\"\"\"Aggregates of the `{type_name}` rows sharing the same `groupBy` values.\"\"\"\ntype {type_name}AggregateGroup {{\n  \
              \"\"\"The group's values, in `groupBy` order.\"\"\"\n  keys: [JSON]!\n  count: Int!\n"
         ));
-        sdl.push_str(&Self::aggregate_fields_sdl(type_name, numeric));
+        sdl.push_str(&Self::aggregate_fields_sdl(table, numeric));
         sdl.push_str("}\n\n");
         sdl.push_str(&format!("\"\"\"Conditions groups must meet, all of them.\"\"\"\ninput {type_name}HavingInput {{\n  count: IntFilter\n"));
         if numeric {
             for kind in ["sum", "avg", "min", "max"] {
                 sdl.push_str(&format!("  {kind}: {type_name}HavingNumbersInput\n"));
             }
+        }
+        if table.metrics.iter().any(|m| m.pg_type.is_numeric()) {
+            sdl.push_str(&format!("  metrics: {type_name}HavingMetricsInput\n"));
         }
         sdl.push_str("}\n\n");
         if numeric {
@@ -747,6 +755,51 @@ impl SchemaBuilder {
             sdl.push_str("}\n\n");
         }
         sdl
+    }
+
+    /// `<Type>MetricsAggregate`, and what `having` compares metrics with. Numbers are `Float`,
+    /// like sums and averages.
+    fn metrics_sdl(catalog: &DatabaseCatalog, table: &TableMetadata) -> String {
+        let type_name = &table.type_name;
+        let mut sdl = format!(
+            "\"\"\"Metrics over `{type_name}` rows.\"\"\"\ntype {type_name}MetricsAggregate {{\n"
+        );
+        for m in &table.metrics {
+            sdl.push_str(&Self::format_docstring(m.description.as_deref(), "  "));
+            let ty = if m.pg_type.is_numeric() {
+                "Float".to_string()
+            } else {
+                catalog.graphql_type(&m.pg_type, None, false)
+            };
+            sdl.push_str(&format!("  {}: {ty}\n", m.name));
+        }
+        sdl.push_str("}\n\n");
+        let mut numbers = table
+            .metrics
+            .iter()
+            .filter(|m| m.pg_type.is_numeric())
+            .peekable();
+        if numbers.peek().is_some() {
+            sdl.push_str(&format!("input {type_name}HavingMetricsInput {{\n"));
+            for m in numbers {
+                sdl.push_str(&format!("  {}: FloatFilter\n", m.name));
+            }
+            sdl.push_str("}\n\n");
+        }
+        sdl
+    }
+
+    /// The `aggregates` and `groupedAggregates` fields of connections and search results.
+    fn aggregate_root_fields_sdl(type_name: &str) -> String {
+        format!(
+            "  aggregates(\"\"\"Only rows matching it are aggregated (the field's own filter applies too).\"\"\" filter: {type_name}Filter): {type_name}Aggregates\n  \
+             \"\"\"Aggregates of each group of the matching rows (all of them, not only this page), ordered by its keys.\"\"\"\n  \
+             groupedAggregates(groupBy: [{type_name}GroupBy!]!, having: {type_name}HavingInput, \
+             \"\"\"Time zone dates and times are truncated in (e.g. `Europe/Paris`); the session's by default.\"\"\" timeZone: String, \
+             \"\"\"Width of `_BINNED` groups, e.g. `PT15M`.\"\"\" binWidth: Interval, \
+             \"\"\"Where `_BINNED` groups start (2000-01-01 by default).\"\"\" binOrigin: Datetime, \
+             \"\"\"Include the empty groups between the first and the last (one truncated or binned key).\"\"\" fillGaps: Boolean = false): [{type_name}AggregateGroup!]!\n"
+        )
     }
 
     /// `<Type>ToManyFilter`: conditions on the rows of `table` related to a row.
@@ -770,11 +823,18 @@ impl SchemaBuilder {
 
     /// Fields of `<Type>Aggregates` and `<Type>AggregateGroup` objects. `numeric`: the table
     /// has numeric columns (sums, averages, statistics).
-    fn aggregate_fields_sdl(type_name: &str, numeric: bool) -> String {
-        let mut sdl = format!(
+    fn aggregate_fields_sdl(table: &TableMetadata, numeric: bool) -> String {
+        let type_name = &table.type_name;
+        let mut sdl = String::new();
+        if !table.metrics.is_empty() {
+            sdl.push_str(&format!(
+                "  \"\"\"The metrics defined for `{type_name}`: the same definitions in every API.\"\"\"\n  metrics: {type_name}MetricsAggregate\n"
+            ));
+        }
+        sdl.push_str(&format!(
             "  min: {type_name}MinAggregate\n  max: {type_name}MaxAggregate\n  \
              \"\"\"Number of distinct non-null values.\"\"\"\n  distinctCount: {type_name}DistinctCountAggregate\n"
-        );
+        ));
         if numeric {
             sdl.push_str(&format!(
                 "  sum: {type_name}SumAggregate\n  avg: {type_name}AvgAggregate\n  \
@@ -1291,6 +1351,9 @@ impl SchemaBuilder {
             let has_aggregates = !orderable_cols.is_empty();
 
             if has_aggregates {
+                if !table.metrics.is_empty() {
+                    connection_types_sdl.push_str(&Self::metrics_sdl(catalog, table));
+                }
                 for kind in ["Min", "Max"] {
                     connection_types_sdl.push_str(&format!("type {type_name}{kind}Aggregate {{\n"));
                     for col in &orderable_cols {
@@ -1330,10 +1393,8 @@ impl SchemaBuilder {
                 }
 
                 connection_types_sdl.push_str(&format!("type {type_name}Aggregates {{\n"));
-                connection_types_sdl.push_str(&Self::aggregate_fields_sdl(
-                    type_name,
-                    !numeric_cols.is_empty(),
-                ));
+                connection_types_sdl
+                    .push_str(&Self::aggregate_fields_sdl(table, !numeric_cols.is_empty()));
                 connection_types_sdl.push_str("}\n\n");
                 connection_types_sdl.push_str(&Self::grouped_aggregates_sdl(
                     table,
@@ -1407,7 +1468,8 @@ impl SchemaBuilder {
                             ..
                         }
                     )
-                }) {
+                }) || catalog.bm25_typos(table)
+                {
                     hit_extra.push_str(
                         "  \"\"\"Full-text searches: the fragments of the document's text that match, the query's words marked (null for other searches).\"\"\"\n  \
                          highlight(startSel: String = \"<b>\", stopSel: String = \"</b>\", maxWords: Int, minWords: Int, \
@@ -1417,11 +1479,21 @@ impl SchemaBuilder {
                 if !spatial.is_empty() {
                     hit_extra.push_str("  \"\"\"Nearest searches: the distance from `near` (null for other searches).\"\"\"\n  distance: Float\n");
                 }
+                // What a whole search result can be counted by: the methods that match rows
+                let mut counts = String::new();
+                if table.operations.connection
+                    && search_fields.iter().any(|(_, m)| m.matches_rows())
+                {
+                    counts.push_str("  \"\"\"Number of rows that match, not only the hits returned (searches by words, similar text or distance; a semantic or hybrid search only ranks).\"\"\"\n  totalCount: Int!\n");
+                    if has_aggregates {
+                        counts.push_str(&Self::aggregate_root_fields_sdl(type_name));
+                    }
+                }
                 connection_types_sdl.push_str(&format!(
                     "\"\"\"The best matches of a search, best first. Searches are not paginated: a \
                      query that does not surface the expected rows is refined instead.\"\"\"\n\
                      type {type_name}SearchResults {{\n  hits: [{type_name}SearchHit!]!\n  \
-                     \"\"\"More rows matched than were returned.\"\"\"\n  hasMore: Boolean!\n}}\n\n\
+                     \"\"\"More rows matched than were returned.\"\"\"\n  hasMore: Boolean!\n{counts}}}\n\n\
                      type {type_name}SearchHit {{\n  \
                      \"\"\"Relevance, higher is better; its scale depends on the search method.\"\"\"\n  score: Float!\n  \
                      node: {type_name}!\n{hit_extra}}}\n\n"
@@ -1483,17 +1555,7 @@ impl SchemaBuilder {
                 "  \"\"\"Number of matching rows (before paging). With `estimate`, the planner's estimate instead, from table statistics, or `EXPLAIN` for filtered rows: cheap on large tables, approximate (connections of a parent row always count exactly). With `exactBelow` too, the rows are counted exactly when the estimate is at most that many (an exact total for a small result, an estimate for a large one).\"\"\"\n  totalCount(estimate: Boolean = false, exactBelow: Int): Int!\n",
             );
             if has_aggregates {
-                connection_types_sdl.push_str(&format!(
-                    "  aggregates(\"\"\"Only rows matching it are aggregated (the connection's own filter applies too).\"\"\" filter: {type_name}Filter): {type_name}Aggregates\n"
-                ));
-                connection_types_sdl.push_str(&format!(
-                    "  \"\"\"Aggregates of each group of the rows (before paging), ordered by its keys.\"\"\"\n  \
-                     groupedAggregates(groupBy: [{type_name}GroupBy!]!, having: {type_name}HavingInput, \
-                     \"\"\"Time zone dates and times are truncated in (e.g. `Europe/Paris`); the session's by default.\"\"\" timeZone: String, \
-                     \"\"\"Width of `_BINNED` groups, e.g. `PT15M`.\"\"\" binWidth: Interval, \
-                     \"\"\"Where `_BINNED` groups start (2000-01-01 by default).\"\"\" binOrigin: Datetime, \
-                     \"\"\"Include the empty groups between the first and the last (one truncated or binned key).\"\"\" fillGaps: Boolean = false): [{type_name}AggregateGroup!]!\n"
-                ));
+                connection_types_sdl.push_str(&Self::aggregate_root_fields_sdl(type_name));
             }
             connection_types_sdl.push_str("}\n\n");
 

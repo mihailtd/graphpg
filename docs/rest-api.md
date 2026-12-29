@@ -135,7 +135,7 @@ A table whose indexes support a search gets one endpoint per method, `POST /rest
 | :--- | :--- | :--- |
 | `fuzzy` | `pg_trgm` | `query`, `field`, `minSimilarity` |
 | `semantic` | `pgvector` | `vector`, `field`, `minScore` |
-| `bm25` | BM25 (ParadeDB) | `query`, `field` |
+| `bm25` | BM25 (ParadeDB) | `query`, `field`, `typos` |
 | `hybrid` | vector and lexical | `query`, `vector`, `lexicalWeight`, `vectorWeight`, `rrfK` |
 | `full-text` | `tsvector` | `query`, `field` |
 | `nearest` | PostGIS | `near`, `maxDistance`, … |
@@ -150,7 +150,18 @@ The method arguments are those of the GraphQL search field (see [Search fields](
 { "hits": [{ "score": 0.875, "row": { "id": 1, "title": "PostgreSQL full text search" } }], "hasMore": false }
 ```
 
-A `full-text` search can mark the words that matched (`ts_headline`): `"highlight": true`, or `{"startSel": "<mark>", "stopSel": "</mark>", "maxWords": 35, "minWords": 15, "maxFragments": 2}`; each hit then has a `highlight` string. A `nearest` search puts the `distance` from `near` in each hit.
+**Filter counts.** `"total": true` counts every matching row, and `facets` (up to 10) counts them by a column, or `column:unit` for dates. Both are for the searches that select rows: `bm25`, `full-text`, `fuzzy`, and `nearest` with `maxDistance`.
+
+```json
+{ "query": "running", "first": 20, "total": true, "facets": ["brand", "createdAt:year"] }
+```
+
+```json
+{ "hits": [ … ], "hasMore": true, "total": 238,
+  "facets": { "brand": [{ "value": "Acme", "count": 142 }, { "value": "Globex", "count": 96 }], "createdAt:year": [ … ] } }
+```
+
+A `full-text` or `bm25` search can mark the words that matched: `"highlight": true`, or `{"startSel": "<mark>", "stopSel": "</mark>", "maxWords": 35, "minWords": 15, "maxFragments": 2}`; each hit then has a `highlight` string. A `nearest` search puts the `distance` from `near` in each hit.
 
 `GET` or `POST /rest/search` (`?query=…&first=…`) searches every searchable resource at once; each hit names the resource its row is from:
 
@@ -166,6 +177,7 @@ A `full-text` search can mark the words that matched (`ts_headline`): `"highligh
 | :--- | :--- |
 | `filter` | Which rows, like a list's (`filter[status][eq]=PAID`) |
 | `min`, `max`, `sum`, `avg`, `distinctCount`, `stddevSample`, `stddevPopulation`, `varianceSample`, `variancePopulation`, `median` | Columns to aggregate: `sum=total,quantity`. Sums and averages need numbers, minimums and maximums orderable columns |
+| `metrics` | The table's own [metrics](metrics.md): `metrics=noShowRate,revenue` |
 | `percentile`, `fraction` | Columns and the fraction (0 to 1) of `percentile_cont` |
 | `group` | What to group by, at most 4 values: a column, `column:unit` with a unit of `minute`, `hour`, `day`, `week`, `month`, `quarter` or `year`, or `column:binned` |
 | `having` | Conditions on the groups: `having[count][gt]=5`, `having[sum][total][gte]=100` (JSON: `{"count": {"greaterThan": 5}}`) |

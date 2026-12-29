@@ -1361,6 +1361,13 @@ pub struct McpConfig {
     /// in `initialize.instructions` and the `graphpg_usage` prompt.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Longest `sdl` of a `search_schema` match, in characters (default 4500).
+    #[serde(default = "default_mcp_max_sdl_chars", deserialize_with = "lenient")]
+    pub max_sdl_chars: usize,
+}
+
+fn default_mcp_max_sdl_chars() -> usize {
+    4_500
 }
 
 fn default_mcp_path() -> String {
@@ -1379,6 +1386,7 @@ impl Default for McpConfig {
             server_name: default_mcp_server_name(),
             mutations: false,
             instructions: None,
+            max_sdl_chars: default_mcp_max_sdl_chars(),
         }
     }
 }
@@ -1403,6 +1411,12 @@ impl McpConfig {
             }
             if self.server_name.trim().is_empty() {
                 problems.push("mcp.server_name must not be empty".to_string());
+            }
+            if self.max_sdl_chars < 1_000 {
+                problems.push(format!(
+                    "mcp.max_sdl_chars ({}) must be at least 1000: less cannot hold a table's columns",
+                    self.max_sdl_chars
+                ));
             }
         }
         problems
@@ -1804,6 +1818,20 @@ pub struct EntityConfig {
     /// `webhooks`, with the payload typed from the table's row.
     #[serde(default)]
     pub events: Option<EventsConfig>,
+    /// Shared metrics over the table's rows, by field name (also `@metric` lines in the SQL
+    /// comment, which these override).
+    #[serde(default)]
+    pub metrics: BTreeMap<String, MetricConfig>,
+}
+
+/// A metric: an aggregate expression served next to the built-in aggregates.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MetricConfig {
+    /// The aggregate expression, over the table's columns.
+    pub sql: String,
+    /// What it means and its unit, in the schema of every API.
+    pub description: Option<String>,
 }
 
 /// The change events of a table.

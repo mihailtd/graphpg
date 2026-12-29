@@ -129,10 +129,10 @@ entities:
 ```sql
 CREATE VIEW billing.my_invoices WITH (security_barrier) AS
 SELECT * FROM billing.invoices
-WHERE customer_id = current_setting('request.jwt.claim.customer_id', true)::int;
+WHERE customer_id = (SELECT current_setting('request.jwt.claim.customer_id', true)::int);
 ```
 
-`security_barrier` keeps a caller's own functions from seeing rows before the filter runs. The filter is pushed to the remote side like any other condition. Give the view its keys in `graphpg.yaml` or with `@primaryKey`: a view over a foreign table does not take the foreign table's key (see [Views](views.md#gotchas)).
+`security_barrier` keeps a caller's own functions from seeing rows before the filter runs. Keep the `SELECT` around `current_setting`: with it the filter is sent to the remote side, without it `postgres_fdw` fetches every row and filters them here. Give the view its keys in `graphpg.yaml` or with `@primaryKey`: a view over a foreign table does not take the foreign table's key (see [Views](views.md#gotchas)).
 
 ## Performance
 
@@ -201,10 +201,10 @@ Settings that matter:
 | :--- | :--- | :--- |
 | `file_fdw` (ships with PostgreSQL) | CSV and text files **on the database server's disk**, or a program's output (`program 'gunzip -c ...'`) | Creating one needs `pg_read_server_files` (`pg_execute_server_program` for `program`); often unavailable on managed services |
 | [`parquet_fdw`](https://github.com/adjust/parquet_fdw) | Parquet files on the server's disk | Skips row groups using the files' statistics |
-| [`pg_duckdb`](https://github.com/duckdb/pg_duckdb) | Parquet, CSV, JSON, Iceberg and Delta, on disk or in S3 / GCS / Azure | Functions such as `read_parquet(...)`: load them into a materialized view (below) |
+| [`pg_duckdb`](https://github.com/duckdb/pg_duckdb) | Parquet, CSV, JSON, Iceberg and Delta, on disk or in S3 / GCS / Azure | Foreign tables and functions: [load them into a table or a materialized view](#parquet-csv-and-json-with-pg_duckdb) |
 | [Supabase Wrappers](https://github.com/supabase/wrappers) (S3) | CSV, JSON Lines and Parquet in S3 | Foreign tables |
 
-graphpg's CI tests `file_fdw`, and `pg_duckdb` 1.2 on PostgreSQL 18 and 19 (Parquet through a materialized view, and the failure of a plain view). The others reach graphpg as foreign tables or views, the same shapes.
+graphpg's CI tests `file_fdw`, and `pg_duckdb` 1.2.3 on PostgreSQL 18 and 19 (files loaded into a table or a materialized view, and the failure of serving them directly). The others reach graphpg as foreign tables or views, the same shapes.
 
 Files are read-only (graphpg generates no writes for them) and have **no indexes**. `file_fdw` reads the whole file for every scan, and a to-many relation into a file reads it once per parent row (see [Performance](#performance)). Read a file directly only when it is small or rarely queried. Otherwise load it into a materialized view with indexes and refresh it when the file changes:
 
@@ -234,25 +234,68 @@ entities:
         reverse_field_name: customers
 ```
 
-With `pg_duckdb`, **load the files into a materialized view**; do not serve a plain view over them. A statement that reads a DuckDB function runs entirely in DuckDB, and DuckDB does not parse the SQL/JSON constructors (`JSON_OBJECT(... RETURNING json)`) graphpg's statements are built with, so every request on such a view fails (still true of pg_duckdb 1.2, on DuckDB 2.0). A materialized view is a PostgreSQL table: it takes indexes and keys, and only its refresh runs in DuckDB. Columns are read as `r['name']` (pg_duckdb 1.x):
+### Parquet, CSV and JSON with pg_duckdb
+
+[pg_duckdb](https://github.com/duckdb/pg_duckdb) 1.2.3 or later gives files a name and typed columns with a **DuckDB foreign table**. The columns are read from the file. A location can be a path, a URL or a pattern, for Parquet, CSV and JSON:
 
 ```sql
-CREATE MATERIALIZED VIEW analytics.sales AS
-SELECT r['id']::bigint AS id, r['customer_id']::int AS customer_id, r['total']::numeric AS total
-FROM read_parquet('s3://bucket/sales/*.parquet') r;
-CREATE UNIQUE INDEX ON analytics.sales (id);   -- a key, and REFRESH ... CONCURRENTLY
-REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.sales;   -- when the files change (pg_cron)
+CREATE EXTENSION pg_duckdb;
+SELECT duckdb.install_extension('httpfs');          -- for S3, GCS, R2 and https
+SELECT duckdb.create_simple_secret(type := 'S3', key_id := '...', secret := '...', region := 'eu-central-1');
+
+CREATE SCHEMA files;                                -- not listed in database.schemas
+CREATE FOREIGN TABLE files.sales () SERVER duckdb
+    OPTIONS (location 's3://bucket/sales/*.parquet');
+CREATE FOREIGN TABLE files.regions () SERVER duckdb
+    OPTIONS (location 's3://bucket/regions.csv', options '{"header": true}');
 ```
 
-pg_duckdb 1.2 can also load files into a regular table, `INSERT INTO ... SELECT ... FROM read_parquet(...)`. Prefer it when files only ever add rows: a table keeps its `NOT NULL` columns and foreign keys, and each load can read just the new files. Cast every `r['col']` to its column's type. pg_duckdb 1.2.2 refuses to insert into a `numeric` column without a precision: declare it as, say, `numeric(12,2)`.
+**Load the files, and serve what you loaded.** Do not serve a DuckDB foreign table, or a view over one, directly: a statement that reads it runs entirely in DuckDB, and DuckDB does not parse the SQL/JSON constructors (`JSON_OBJECT(... RETURNING json)`) graphpg's statements are built with, so every request fails. Keep these tables in a schema graphpg does not serve, or hide them with `omit: true`; `graphpg advise` names the ones that are exposed.
+
+A **table** is the better target when rows differ per user: it takes Row-Level Security, keys, foreign keys and `NOT NULL`.
 
 ```sql
+CREATE TABLE analytics.sales (
+    id bigint PRIMARY KEY,
+    customer_id int NOT NULL REFERENCES app.customers,
+    total numeric(12,2) NOT NULL
+);
+ALTER TABLE analytics.sales ENABLE ROW LEVEL SECURITY;
+CREATE POLICY own_sales ON analytics.sales FOR SELECT
+    USING (customer_id = (SELECT current_setting('request.jwt.claim.customer_id', true)::int));
+
 INSERT INTO analytics.sales (id, customer_id, total)
-SELECT r['id']::bigint, r['customer_id']::int, r['total']::numeric(12,2)
-FROM read_parquet('s3://bucket/sales/2026-12-*.parquet') r;
+SELECT id, customer_id, total FROM files.sales
+ON CONFLICT (id) DO NOTHING;                        -- repeat it when files are added
 ```
 
-pg_duckdb must be in `shared_preload_libraries`. With pg_duckdb 1.1.1, its DuckDB threads crashed the server alongside other preloaded extensions built with pgrx (VectorChord 1.1, on PostgreSQL 18). We could not reproduce this with pg_duckdb 1.2.2 and VectorChord 1.1.1 preloaded together, but graphpg's CI still runs pg_duckdb on a server of its own: test the combination before production.
+A **materialized view** is simpler for data every caller may read, and is replaced as a whole. It cannot have Row-Level Security:
+
+```sql
+CREATE MATERIALIZED VIEW analytics.regions AS SELECT * FROM files.regions;
+CREATE UNIQUE INDEX ON analytics.regions (id);      -- a key, and REFRESH ... CONCURRENTLY
+REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.regions;   -- when the files change (pg_cron)
+```
+
+#### Heavy calculations over your own tables
+
+DuckDB can also compute results from ordinary PostgreSQL tables, which helps with heavy questions (several distinct counts, medians over millions of rows). Let it fill a table on a schedule, and serve that table:
+
+```sql
+SET duckdb.force_execution = on;
+INSERT INTO analytics.sales_by_customer (customer_id, orders, median_total)
+SELECT customer_id, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY total) FROM app.sales GROUP BY customer_id
+ON CONFLICT (customer_id) DO UPDATE
+    SET orders = excluded.orders, median_total = excluded.median_total;
+RESET duckdb.force_execution;
+```
+
+Run it as a statement of its own, not inside a function: pg_duckdb refuses DuckDB there, and its setting that allows it (`duckdb.unsafe_allow_execution_inside_functions`) can crash the server, as its documentation says.
+
+- **Who may read the files.** S3 credentials belong to the role that created them. Another role needs a user mapping of its own on the secret's server, and must be a member of `duckdb.postgres_role`. The roles graphpg runs requests as need neither: they only read the loaded tables.
+- **Before pg_duckdb 1.2.3**, read files with the functions instead, and cast each column: `SELECT r['id']::bigint AS id FROM read_parquet('s3://bucket/sales/*.parquet') r`. Iceberg and Delta still need their functions (`iceberg_scan`, `delta_scan`).
+- **`numeric` needs a precision** in the table you insert into (`numeric(12,2)`): pg_duckdb 1.2.2 refused one without.
+- **Beside other extensions.** pg_duckdb must be in `shared_preload_libraries`. Version 1.1.1 crashed the server beside extensions built with pgrx (VectorChord 1.1). Its 1.2.3 release changed how it reads PostgreSQL tables to work with them. graphpg's CI runs pg_duckdb on a server of its own, so test your combination before production.
 
 Materialized views lose `NOT NULL`, so their fields are nullable in the schema.
 

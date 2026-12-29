@@ -442,6 +442,44 @@ async fn a_unique_index_on_the_declared_key_is_one_lookup() {
     assert!(!schema.contains("countryListByIdByCode"), "{schema}");
 }
 
+/// A filtering view's claim is sent to the remote side only from a subquery: `postgres_fdw`
+/// does not send a call of `current_setting`, and would fetch every row to filter it here.
+#[tokio::test]
+async fn a_claim_in_a_subquery_is_filtered_remotely() {
+    prepare().await;
+    let (client, connection) = tokio_postgres::connect(common::db_url(), NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    for (claim, remote) in [
+        (
+            "current_setting('request.jwt.claim.customer_id', true)::int",
+            false,
+        ),
+        (
+            "(SELECT current_setting('request.jwt.claim.customer_id', true)::int)",
+            true,
+        ),
+    ] {
+        let plan: Vec<String> = client
+            .query(
+                &format!(
+                    "EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM fdw_app.invoices WHERE customer_id = {claim}"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        let sent = plan.iter().find(|l| l.contains("Remote SQL")).unwrap();
+        assert_eq!(sent.contains("WHERE"), remote, "{plan:#?}");
+    }
+}
+
 /// Startup advice names what makes foreign tables slow or unsafe as they are set up.
 #[tokio::test]
 async fn startup_advice_for_foreign_tables() {

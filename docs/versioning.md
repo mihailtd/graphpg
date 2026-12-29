@@ -49,20 +49,20 @@ One compiled `graphpg` binary supports **PostgreSQL 18** and **PostgreSQL 19**. 
 
 ### Extension compatibility
 
-The whole test suite runs against PostgreSQL 18 with every extension below (`docker/test-pg/Dockerfile`), and against PostgreSQL 19.0 with the extensions that publish PostgreSQL 19 packages (`docker/test-pg/Dockerfile.19`, from the PGDG and Groonga repositories). Where an extension has no PostgreSQL 19 package yet, its tests are skipped on 19. Stay on PostgreSQL 18 if your database relies on it. Versions last checked on 2026-12-13.
+The whole test suite runs against PostgreSQL 18 with every extension below (`docker/test-pg/Dockerfile`), and against PostgreSQL 19.0 with the extensions that publish PostgreSQL 19 packages (`docker/test-pg/Dockerfile.19`, from the PGDG and Groonga repositories). Where an extension has no PostgreSQL 19 package yet, its tests are skipped on 19. Stay on PostgreSQL 18 if your database relies on it. Versions last checked on 2026-12-30.
 
 | Component / Extension | PostgreSQL 18 | PostgreSQL 19 | Notes |
 | :--- | :--- | :--- | :--- |
 | **PostgreSQL core** | Tested | Tested | 18.7 and 19.0 |
 | **Contrib** (`pg_stat_statements`, `postgres_fdw`, `file_fdw`, `pg_trgm`, `ltree`, `citext`, `btree_gist`, `pgcrypto`, `uuid-ossp`) | Tested | Tested | Ship with PostgreSQL |
 | **pgvector** | Tested | Tested | 1.0.0. Iterative HNSW scans are on by default: see [Semantic search](performance.md#semantic-search-pgvector). 0.8 is still supported |
-| **PostGIS** | Tested | Tested | 3.7.0 |
+| **PostGIS** | Tested | Tested | 3.7.1. It fixes missed and false matches of `geography` searches near the poles, at ±180° and between antipodal points: upgrade, then rebuild what [its release notes](https://raw.githubusercontent.com/postgis/postgis/3.7.1/NEWS) name |
 | **hypopg** | Tested | Tested | 1.4.6 |
 | **pg_cron** | Tested | Tested | 1.6.8 |
 | **pg_partman** | Tested | Tested | 5.5.1 |
 | **pgmq** | Tested | Tested | SQL only, installed from source (1.13.2) |
 | **PGroonga** | Tested | Tested | 4.1.1, from the Groonga repository (`postgresql-19-pgdg-pgroonga`) |
-| **ParadeDB** (pg_search) | Tested | Tested | 0.28.4, on a server of its own (`paradedb/paradedb:0.28.4-pg18`, `0.28.4-pg19`). Indexes made `USING paradedb` and `USING bm25` |
+| **ParadeDB** (pg_search) | Tested | Tested | 0.28.5, on a server of its own (`paradedb/paradedb:0.28.5-pg18`, `0.28.5-pg19`). Indexes made `USING paradedb` and `USING bm25` |
 | **pg_duckdb** | Tested | Tested | 1.2.3, on a server of its own (`pgduckdb/pgduckdb:18-v1.2.3`, `19-v1.2.3`) |
 | **TimescaleDB** | Tested | No release yet | 2.32.3. PostgreSQL 19 support is on TimescaleDB's main branch, not yet released |
 | **pg_jsonschema** | Tested | No package yet | 0.3.4 |

@@ -76,6 +76,9 @@ fn shape_results(
     })
 }
 
+/// Most values one search is counted by.
+pub const MAX_FACETS: usize = 10;
+
 /// `POST /rest/{resource}/search/{method}`.
 pub async fn rest_search_method_handler(
     State(state): State<Arc<ServerState>>,
@@ -122,6 +125,34 @@ pub async fn rest_search_method_handler(
             let fields = take_string_list(&mut body, "fields")?;
             let include = take_string_list(&mut body, "include")?;
             let highlight = take_highlight(&mut body, *search_method)?;
+            let total = match body.remove("total") {
+                None | Some(serde_json::Value::Null) => false,
+                Some(serde_json::Value::Bool(total)) => total,
+                Some(_) => {
+                    return Err(ProblemDetails::invalid("`total` is true or false", "total"))
+                }
+            };
+            let facets = take_string_list(&mut body, "facets")?.unwrap_or_default();
+            if total || !facets.is_empty() {
+                if !table.operations.connection {
+                    return Err(ProblemDetails::forbidden(format!(
+                        "Aggregates of `{}` are not available",
+                        table.name
+                    )));
+                }
+                if !search_method.matches_rows() {
+                    return Err(ProblemDetails::invalid(
+                        format!("A `{method}` search ranks rows without selecting any: it has no `total` or `facets`"),
+                        if total { "total" } else { "facets" },
+                    ));
+                }
+            }
+            if facets.len() > MAX_FACETS {
+                return Err(ProblemDetails::invalid(
+                    format!("`facets` accepts at most {MAX_FACETS} values"),
+                    "facets",
+                ));
+            }
 
             let schema = ctx.state.current_schema();
             let accepted = validate::root_argument_names(&schema, Root::Query, root);
@@ -133,7 +164,7 @@ pub async fn rest_search_method_handler(
                         .map(String::as_str)
                         .filter(|a| *a != "condition")
                         .collect();
-                    offered.extend(["fields", "include"]);
+                    offered.extend(["fields", "include", "total", "facets"]);
                     return Err(ProblemDetails::invalid(
                         format!(
                             "Unknown member `{name}` for a `{method}` search; it takes: {}",
@@ -176,12 +207,25 @@ pub async fn rest_search_method_handler(
             if *search_method == SearchMethod::Nearest {
                 hit.push(RequestField::new("distance"));
             }
+            let mut children = vec![
+                RequestField::new("hits").with_children(hit),
+                RequestField::new("hasMore"),
+            ];
+            if total {
+                children.push(RequestField::new("totalCount"));
+            }
+            for (i, facet) in facets.iter().enumerate() {
+                let value = super::aggregates::group_value(table, facet)?;
+                children.push(
+                    RequestField::new("groupedAggregates")
+                        .with_alias(format!("facet{i}"))
+                        .with_argument("groupBy", serde_json::json!([value]))
+                        .with_children(vec![RequestField::new("keys"), RequestField::new("count")]),
+                );
+            }
             let request = RequestField::new(root)
                 .with_arguments(args)
-                .with_children(vec![
-                    RequestField::new("hits").with_children(hit),
-                    RequestField::new("hasMore"),
-                ]);
+                .with_children(children);
             let data = ctx
                 .execute(
                     &table.schema,
@@ -192,7 +236,34 @@ pub async fn rest_search_method_handler(
                 .await?;
             let result = ResponseShaper::unwrap_single(&data, root)
                 .map_err(|e| shaping_error(e, ctx.is_prod))?;
-            let out = shape_results(&result, |node| Some((None, node.clone())));
+            let mut out = shape_results(&result, |node| Some((None, node.clone())));
+            if total {
+                out["total"] = result.get("totalCount").cloned().unwrap_or_default();
+            }
+            if !facets.is_empty() {
+                let max = ctx.state.settings().limits.groups;
+                let mut counts = serde_json::Map::new();
+                for (i, facet) in facets.iter().enumerate() {
+                    let groups = result
+                        .get(format!("facet{i}"))
+                        .and_then(|g| g.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if max.is_some_and(|max| groups.len() > max) {
+                        return Err(ProblemDetails::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            format!("The facet `{facet}` has too many values to list; narrow the search or choose a coarser value"),
+                        )
+                        .with_code("TOO_MANY_GROUPS"));
+                    }
+                    let values = groups
+                        .iter()
+                        .map(|g| serde_json::json!({ "value": g["keys"][0], "count": g["count"] }))
+                        .collect();
+                    counts.insert(facet.clone(), serde_json::Value::Array(values));
+                }
+                out["facets"] = serde_json::Value::Object(counts);
+            }
             Ok((StatusCode::OK, Json(out)).into_response())
         },
     )
@@ -208,9 +279,9 @@ fn take_highlight(
     let Some(value) = body.remove("highlight") else {
         return Ok(None);
     };
-    if method != SearchMethod::FullText {
+    if !matches!(method, SearchMethod::FullText | SearchMethod::Bm25) {
         return Err(ProblemDetails::invalid(
-            "`highlight` marks the words of a full-text search that matched: it is for `full-text`",
+            "`highlight` marks the words of a full-text search that matched: it is for `full-text` and `bm25`",
             "highlight",
         ));
     }

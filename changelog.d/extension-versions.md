@@ -1,0 +1,1 @@
+- **Tested with** ParadeDB 0.28.5 and PostGIS 3.7.1. PostGIS 3.7.1 fixes wrong results of `geography` searches near the poles, at ±180° and between antipodal points: if you use `geography`, upgrade and follow its release notes on what to rebuild.

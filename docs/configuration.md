@@ -155,6 +155,7 @@ mcp:                            # built-in automatic Streamable HTTP MCP endpoin
   path: /mcp
   server_name: graphpg
   mutations: false              # read-only by default (search_schema + execute_query + STABLE @mcp functions)
+  max_sdl_chars: 4500           # longest SDL of a search_schema match: raise it for very wide tables
   # instructions: "..."         # optional domain guidance appended to initialize.instructions & graphpg_usage
 
 auth: { ... }                   # OAuth 2.0 bearer tokens (see authentication.md)
@@ -233,6 +234,10 @@ entities:                      # tables, views, materialized views, foreign tabl
   authors:
     type_name: Writer          # derived names follow: WriterFilter, createWriter, ...
     description: People who write
+    metrics:                   # aggregates with a name, in every API (docs/metrics.md)
+      activeShare:
+        sql: "100.0 * count(*) FILTER (WHERE active) / nullif(count(*), 0)"
+        description: Share of active writers, in percent
     omit: false                # true removes the type and every relation to it
     omit_operations: [delete]  # read, list, connection, create, update, delete
     events:                    # change events: described as OpenAPI webhooks
@@ -441,6 +446,7 @@ Optional lines in SQL comments, versioned with your migrations:
 - `@name <GraphQLName>` names a table's type, a column's field, a function's field or a type.
 - `@deprecated [reason]` deprecates a column's field, a function's fields, or a table's root fields and the relation fields leading to it.
 - `@primaryKey <column>[, <column>...]` declares the key of a relation without one: a view, a materialized view or a foreign table (`COMMENT ON VIEW programme_adherence IS '@primaryKey patient_id'`). See [keys of views](views.md#keys).
+- `@metric <name>: <aggregate expression> [-- <description>]` on a table or view defines a [metric](metrics.md) every API serves.
 - `@notNull` declares a value that is never null where PostgreSQL cannot: a view's column, a composite type's attribute, a function's result (`COMMENT ON COLUMN invoice_total.amount IS '@notNull'`). See [nullability](nullability.md).
 
 The config (`deprecated:` and `primary_key:` on entities, columns and functions) wins over comment hints. A table or column's SQL comment is also its GraphQL description.

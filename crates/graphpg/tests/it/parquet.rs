@@ -1,11 +1,11 @@
 //! Parquet files through pg_duckdb (docs/foreign-data.md): loaded into a materialized view, or
 //! into a regular table with `INSERT ... SELECT` (pg_duckdb 1.2), they are served and joined
-//! like a table; a plain view over `read_parquet` cannot be served (DuckDB runs the whole
-//! statement, and does not parse graphpg's SQL/JSON).
+//! like a table; a plain view over `read_parquet`, or a DuckDB foreign table (pg_duckdb 1.2.3),
+//! cannot be served itself (DuckDB runs the whole statement, and does not parse graphpg's
+//! SQL/JSON).
 //!
 //! Runs against `DUCKDB_DATABASE_URL` (the `pgduckdb/pgduckdb:18` image, a service of the CI
-//! test job): pg_duckdb cannot share the main test image, where its threads crash the server
-//! alongside pgrx extensions. Skipped without it.
+//! test job). Skipped without it.
 use axum::body::Body;
 use axum::http::Request;
 use graphpg::catalog::CatalogInspector;
@@ -30,9 +30,13 @@ entities:
         reverse_field_name: sales
   sales_live:
     primary_key: [id]
+  sales_file:
+    primary_key: [id]
+  regions_file:
+    omit: true
 ";
 
-async fn app() -> Option<axum::Router> {
+async fn app() -> Option<(axum::Router, Vec<String>)> {
     let Ok(url) = std::env::var("DUCKDB_DATABASE_URL") else {
         eprintln!("SKIPPED: set DUCKDB_DATABASE_URL to a PostgreSQL with pg_duckdb (docker.io/pgduckdb/pgduckdb:18-v1.2.3)");
         return None;
@@ -74,18 +78,43 @@ async fn app() -> Option<axum::Router> {
          CREATE VIEW sales_live AS
            SELECT r['id']::int AS id, r['total']::float8 AS total
            FROM read_parquet('/tmp/graphpg_sales.parquet') r;
+         CREATE FOREIGN TABLE sales_file () SERVER duckdb
+           OPTIONS (location '/tmp/graphpg_sales.parquet');
+         COPY (SELECT * FROM (VALUES (1, 'North'), (2, 'South')) t(id, name))
+           TO '/tmp/graphpg_regions.csv' (FORMAT csv, HEADER true);
+         CREATE FOREIGN TABLE regions_file () SERVER duckdb
+           OPTIONS (location '/tmp/graphpg_regions.csv');
+         CREATE MATERIALIZED VIEW regions AS SELECT * FROM regions_file;
+         CREATE UNIQUE INDEX ON regions (id);
+         REFRESH MATERIALIZED VIEW CONCURRENTLY regions;
+         CREATE TABLE loaded (id int PRIMARY KEY, total numeric(12,2) NOT NULL);
+         INSERT INTO loaded SELECT id, total FROM sales_file;
+         CREATE TABLE order_summaries (customer_id int PRIMARY KEY, orders bigint NOT NULL, median_total float8);
+         SET duckdb.force_execution = on;
+         INSERT INTO order_summaries (customer_id, orders, median_total)
+           SELECT customer_id, count(*), percentile_cont(0.5) WITHIN GROUP (ORDER BY total) FROM orders GROUP BY customer_id
+           ON CONFLICT (customer_id) DO UPDATE SET orders = excluded.orders, median_total = excluded.median_total;
+         RESET duckdb.force_execution;
          RESET search_path;
          SELECT pg_advisory_unlock(7461027);",
     )
     .await
     .unwrap();
     let config = Config::from_yaml(CONFIG).unwrap();
-    let catalog = CatalogInspector::new(&db)
+    let inspector = CatalogInspector::new(&db);
+    let catalog = inspector
         .inspect_schema_with_config("parquet_app", &config)
         .await
         .unwrap();
+    let advice = inspector
+        .advise_foreign_tables(&["parquet_app"], &catalog, &config.auth)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.message)
+        .collect();
     let schema = SchemaBuilder::build(&catalog).unwrap();
-    Some(create_router(Arc::new(
+    let router = create_router(Arc::new(
         ServerState::new(
             create_pool(&url, 2).unwrap(),
             schema,
@@ -95,7 +124,8 @@ async fn app() -> Option<axum::Router> {
         )
         .with_config(config)
         .with_introspection(true),
-    )))
+    ));
+    Some((router, advice))
 }
 
 async fn graphql(app: &axum::Router, query: &str) -> Value {
@@ -108,8 +138,8 @@ async fn graphql(app: &axum::Router, query: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_materialized_view_over_parquet_is_served_and_joined() {
-    let Some(app) = app().await else {
+async fn files_read_by_duckdb_are_served_once_loaded() {
+    let Some((app, advice)) = app().await else {
         return;
     };
     let reply = graphql(
@@ -158,5 +188,52 @@ async fn a_materialized_view_over_parquet_is_served_and_joined() {
     assert_eq!(
         reply["errors"][0]["extensions"]["code"], "INTERNAL_SERVER_ERROR",
         "{reply}"
+    );
+
+    // DuckDB foreign tables (pg_duckdb 1.2.3): their columns are read from the file, and they
+    // load like the read functions
+    let reply = graphql(
+        &app,
+        "{ regionsConnection(orderBy: [ID_ASC]) { nodes { databaseId name } }
+           loadedConnection { aggregates { sum { total } } } }",
+    )
+    .await;
+    assert!(reply.get("errors").is_none(), "{reply}");
+    assert_eq!(
+        reply["data"]["regionsConnection"]["nodes"],
+        json!([{ "databaseId": "1", "name": "North" }, { "databaseId": "2", "name": "South" }]),
+        "{reply}"
+    );
+    assert_eq!(
+        reply["data"]["loadedConnection"]["aggregates"]["sum"]["total"], 37.75,
+        "{reply}"
+    );
+
+    // What DuckDB computed from PostgreSQL's own tables
+    let reply = graphql(
+        &app,
+        "{ orderSummariesConnection(orderBy: [CUSTOMER_ID_ASC]) { nodes { customerId orders medianTotal } } }",
+    )
+    .await;
+    assert_eq!(
+        reply["data"]["orderSummariesConnection"]["nodes"],
+        json!([
+            { "customerId": 1, "orders": "2", "medianTotal": 15.25 },
+            { "customerId": 2, "orders": "1", "medianTotal": 7.25 },
+        ]),
+        "{reply}"
+    );
+
+    // Served directly they fail like the view, and `graphpg advise` says so (and nothing else:
+    // they need no user mapping, no ANALYZE). A hidden one gets no advice.
+    let reply = graphql(&app, "{ salesFile { total } }").await;
+    assert_eq!(
+        reply["errors"][0]["extensions"]["code"], "INTERNAL_SERVER_ERROR",
+        "{reply}"
+    );
+    assert_eq!(advice.len(), 1, "{advice:#?}");
+    assert!(
+        advice[0].contains("parquet_app.sales_file") && advice[0].contains("omit: true"),
+        "{advice:#?}"
     );
 }

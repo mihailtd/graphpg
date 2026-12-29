@@ -10,7 +10,7 @@ use super::ServerState;
 use crate::catalog::DatabaseCatalog;
 use crate::config::models::McpConfig;
 use apollo_compiler::ast::{OperationType, Type, Value as AstValue};
-use apollo_compiler::schema::{ExtendedType, FieldDefinition};
+use apollo_compiler::schema::{ExtendedType, FieldDefinition, ObjectType};
 use apollo_compiler::validation::Valid;
 use apollo_compiler::{ExecutableDocument, Schema};
 use axum::body::Body;
@@ -25,8 +25,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
-const MAX_SDL_CHARS: usize = 4_500;
 const MAX_TYPE_FIELDS: usize = 40;
+/// Columns of the returned rows shown at most: what a query selects, so nearly all of them.
+const MAX_ROW_FIELDS: usize = 200;
+/// Length of a table's metrics in a match's SDL at most.
+const MAX_METRICS_CHARS: usize = 1500;
+/// Room kept in a match's SDL for the names of the types it leaves out.
+const NOT_SHOWN_CHARS: usize = 300;
 const BM25_K1: f64 = 1.5;
 const BM25_B: f64 = 0.75;
 
@@ -37,9 +42,100 @@ pub struct SchemaDoc {
     field_lower: String,
     pub kind: &'static str,
     pub summary: String,
-    pub sdl: String,
+    /// The field and the types around it, most needed first ([`SchemaDoc::sdl`]).
+    sections: Vec<SdlSection>,
     tf: HashMap<String, f64>,
     doc_len: f64,
+}
+
+/// A type of a match's SDL.
+#[derive(Debug, Clone)]
+struct SdlSection {
+    /// The type's name; empty for the field itself and for notes.
+    name: String,
+    text: String,
+    rank: SectionRank,
+    /// Words that ask for a type otherwise left out: any of these sets, all of its words.
+    asked_by: Vec<Vec<String>>,
+}
+
+/// The order of a match's types, and which of them give way when it is too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SectionRank {
+    /// The root field, with its arguments.
+    Field,
+    /// Its return type, and for a connection its rows' type: what a query selects.
+    Returned,
+    /// Its arguments' types.
+    Argument,
+    /// The types those refer to.
+    Related,
+    /// Shown only when the search names it: a connection's edges and aggregates, and the
+    /// `condition` input beside the richer `filter`.
+    OnRequest,
+}
+
+impl SchemaDoc {
+    /// The SDL shown for a search of these words, at most `max_chars` long: whole types while
+    /// they fit, then the names of the ones left out.
+    fn sdl(&self, words: &[String], max_chars: usize) -> String {
+        let budget = max_chars.saturating_sub(NOT_SHOWN_CHARS);
+        let asked = |set: &Vec<String>| {
+            !set.is_empty()
+                && set.iter().all(|w| {
+                    words
+                        .iter()
+                        .any(|q| q.trim_end_matches('s') == w.trim_end_matches('s'))
+                })
+        };
+        let mut out = String::new();
+        let mut used = 0usize;
+        let mut not_shown = Vec::new();
+        // Types asked for by name come right after what the field returns
+        let mut sections: Vec<(SectionRank, &SdlSection)> = self
+            .sections
+            .iter()
+            .filter_map(|s| match s.rank {
+                SectionRank::OnRequest if s.asked_by.iter().any(asked) => {
+                    Some((SectionRank::Returned, s))
+                }
+                SectionRank::OnRequest => {
+                    not_shown.push(s.name.as_str());
+                    None
+                }
+                rank => Some((rank, s)),
+            })
+            .collect();
+        sections.sort_by_key(|(rank, _)| *rank);
+        for (rank, section) in sections {
+            let separator = if out.is_empty() { "" } else { "\n\n" };
+            let left = budget.saturating_sub(used + separator.len());
+            let len = section.text.chars().count();
+            let text = if len <= left {
+                section.text.clone()
+            } else if rank <= SectionRank::Returned && left > 200 {
+                truncate_chars(&section.text, left)
+            } else {
+                if !section.name.is_empty() {
+                    not_shown.push(&section.name);
+                }
+                continue;
+            };
+            used += separator.len() + text.chars().count();
+            out.push_str(separator);
+            out.push_str(&text);
+        }
+        if !not_shown.is_empty() {
+            let note = format!(
+                "# Not shown (search for the name): {}",
+                not_shown.join(", ")
+            );
+            let note: String = note.chars().take(NOT_SHOWN_CHARS - 2).collect();
+            out.push_str("\n\n");
+            out.push_str(&note);
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +157,7 @@ pub struct McpIndex {
     pub mutations: bool,
     pub server_name: String,
     pub instructions: String,
+    max_sdl_chars: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -121,6 +218,7 @@ impl McpIndex {
             mutations: config.mutations,
             server_name: config.server_name.clone(),
             instructions,
+            max_sdl_chars: config.max_sdl_chars,
         }
     }
 
@@ -191,7 +289,7 @@ impl McpIndex {
                     "kind": doc.kind,
                     "summary": doc.summary,
                     "score": (score * 10_000.0).round() / 10_000.0,
-                    "sdl": doc.sdl,
+                    "sdl": doc.sdl(&q_tokens, self.max_sdl_chars),
                 })
             })
             .collect()
@@ -213,7 +311,7 @@ fn index_root_type(schema: &Schema, root_name: &str, kind: &'static str, out: &m
             continue;
         };
         let path = format!("{root_name}.{field_name}");
-        let (sdl, referenced_terms) = render_field_sdl(schema, root_name, field_name, field);
+        let (sections, referenced_terms) = render_field_sdl(schema, root_name, field_name, field);
         let desc = field
             .description
             .as_ref()
@@ -249,7 +347,7 @@ fn index_root_type(schema: &Schema, root_name: &str, kind: &'static str, out: &m
             field_lower: field_name.to_ascii_lowercase(),
             kind,
             summary: truncate_chars(&summary, 500),
-            sdl,
+            sections,
             tf,
             doc_len: doc_len.max(1.0),
         });
@@ -309,7 +407,7 @@ fn render_field_sdl(
     root_name: &str,
     field_name: &str,
     field: &FieldDefinition,
-) -> (String, Vec<String>) {
+) -> (Vec<SdlSection>, Vec<String>) {
     let mut sections = Vec::new();
     let mut extra_terms = Vec::new();
 
@@ -325,14 +423,49 @@ fn render_field_sdl(
         format_arg_list(field),
         field.ty
     ));
-    sections.push(header);
+    let section = |rank, name: &str, text| SdlSection {
+        name: name.to_string(),
+        text,
+        rank,
+        asked_by: Vec::new(),
+    };
+    sections.push(section(SectionRank::Field, "", header));
 
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
+    let returned = field.ty.inner_named_type().to_string();
+    let on_request = on_request_types(schema, field);
+    let rows = connection_rows(schema, &returned);
+    queue.push_back((returned.clone(), 0usize));
+    if let Some(rows) = &rows {
+        queue.push_back((rows.clone(), 1));
+    }
     for arg in &field.arguments {
         queue.push_back((arg.ty.inner_named_type().to_string(), 0usize));
     }
-    queue.push_back((field.ty.inner_named_type().to_string(), 0usize));
+    // The table's own metrics, always shown: the numbers its owner has defined
+    if let Some((name, metrics)) = metrics_type(schema, &returned) {
+        visited.insert(name.to_string());
+        let mut lines = vec![
+            "# The table's metrics, for aggregates { metrics { ... } } and groupedAggregates(groupBy: [...]) { keys metrics { ... } }".to_string(),
+            format!("type {name} {{"),
+        ];
+        for (metric, def) in &metrics.fields {
+            extra_terms.push(metric.to_string());
+            let about = def
+                .description
+                .as_ref()
+                .map(|d| d.trim().replace('\n', " "));
+            extra_terms.extend(about.clone());
+            lines.push(match about {
+                Some(about) => format!("  {metric}: {} # {about}", def.ty),
+                None => format!("  {metric}: {}", def.ty),
+            });
+        }
+        lines.push("}".to_string());
+        let text = truncate_chars(&lines.join("\n"), MAX_METRICS_CHARS);
+        sections.push(section(SectionRank::Field, name, text));
+    }
 
     let mut used_scalar_filter = false;
     let mut remaining_types = 10usize;
@@ -354,14 +487,32 @@ fn render_field_sdl(
         if matches!(ext, ExtendedType::Scalar(_)) {
             continue;
         }
-        remaining_types -= 1;
+        let asked_by = on_request.get(&type_name);
+        if asked_by.is_none() {
+            remaining_types -= 1;
+        }
         extra_terms.push(type_name.clone());
+        let selected = type_name == returned || rows.as_ref() == Some(&type_name);
+        let rank = if asked_by.is_some() {
+            SectionRank::OnRequest
+        } else if selected {
+            SectionRank::Returned
+        } else if depth == 0 {
+            SectionRank::Argument
+        } else {
+            SectionRank::Related
+        };
+        let max_fields = if selected {
+            MAX_ROW_FIELDS
+        } else {
+            MAX_TYPE_FIELDS
+        };
 
-        match ext {
+        let text = match ext {
             ExtendedType::Object(obj) => {
                 let mut lines = vec![format!("type {type_name} {{")];
                 let total = obj.fields.len();
-                for (fname, fdef) in obj.fields.iter().take(MAX_TYPE_FIELDS) {
+                for (fname, fdef) in obj.fields.iter().take(max_fields) {
                     extra_terms.push(fname.to_string());
                     lines.push(format!("  {fname}{}: {}", format_arg_list(fdef), fdef.ty));
                     if depth < 1 {
@@ -371,11 +522,11 @@ fn render_field_sdl(
                         }
                     }
                 }
-                if total > MAX_TYPE_FIELDS {
-                    lines.push(format!("  # ... +{} more fields", total - MAX_TYPE_FIELDS));
+                if total > max_fields {
+                    lines.push(format!("  # ... +{} more fields", total - max_fields));
                 }
                 lines.push("}".to_string());
-                sections.push(lines.join("\n"));
+                lines.join("\n")
             }
             ExtendedType::Interface(iface) => {
                 let mut lines = vec![format!("interface {type_name} {{")];
@@ -388,7 +539,7 @@ fn render_field_sdl(
                     lines.push(format!("  # ... +{} more fields", total - MAX_TYPE_FIELDS));
                 }
                 lines.push("}".to_string());
-                sections.push(lines.join("\n"));
+                lines.join("\n")
             }
             ExtendedType::InputObject(input) => {
                 let mut lines = vec![format!("input {type_name} {{")];
@@ -407,26 +558,31 @@ fn render_field_sdl(
                     lines.push(format!("  # ... +{} more fields", total - MAX_TYPE_FIELDS));
                 }
                 lines.push("}".to_string());
-                sections.push(lines.join("\n"));
+                lines.join("\n")
             }
             ExtendedType::Enum(enm) => {
-                let total = enm.values.len();
-                let mut vals: Vec<&str> = enm
-                    .values
-                    .keys()
-                    .take(MAX_TYPE_FIELDS)
-                    .map(|k| k.as_str())
-                    .collect();
-                for v in &vals {
+                let values: Vec<&str> = enm.values.keys().map(|k| k.as_str()).collect();
+                for v in values.iter().take(MAX_TYPE_FIELDS) {
                     extra_terms.push((*v).to_string());
                 }
-                let mut lines = vec![format!("enum {type_name} {{")];
-                lines.extend(vals.drain(..).map(|v| format!("  {v}")));
-                if total > MAX_TYPE_FIELDS {
-                    lines.push(format!("  # ... +{} more values", total - MAX_TYPE_FIELDS));
-                }
-                lines.push("}".to_string());
-                sections.push(lines.join("\n"));
+                let lines = match sort_orders(&values) {
+                    Some(lines) => lines,
+                    None => {
+                        let mut lines: Vec<String> = values
+                            .iter()
+                            .take(MAX_TYPE_FIELDS)
+                            .map(|v| (*v).to_string())
+                            .collect();
+                        if values.len() > MAX_TYPE_FIELDS {
+                            lines.push(format!(
+                                "# ... +{} more values",
+                                values.len() - MAX_TYPE_FIELDS
+                            ));
+                        }
+                        lines
+                    }
+                };
+                format!("enum {type_name} {{\n  {}\n}}", lines.join("\n  "))
             }
             ExtendedType::Union(u) => {
                 let members: Vec<&str> = u.members.iter().map(|m| m.name.as_str()).collect();
@@ -436,21 +592,146 @@ fn render_field_sdl(
                         queue.push_back(((*m).to_string(), depth + 1));
                     }
                 }
-                sections.push(format!("union {type_name} = {}", members.join(" | ")));
+                format!("union {type_name} = {}", members.join(" | "))
             }
-            ExtendedType::Scalar(_) => {}
+            ExtendedType::Scalar(_) => continue,
+        };
+        let mut section = section(rank, &type_name, text);
+        if let Some(asked_by) = asked_by {
+            section.asked_by.clone_from(asked_by);
         }
+        sections.push(section);
     }
 
     if used_scalar_filter {
-        sections.push(
+        sections.push(section(
+            SectionRank::Argument,
+            "",
             "# Scalar filter operators: equalTo, notEqualTo, in, notIn, isNull, ilike, contains, startsWith, greaterThanOrEqualTo, lessThanOrEqualTo"
                 .to_string(),
-        );
+        ));
     }
 
-    let joined = sections.join("\n\n");
-    (truncate_chars(&joined, MAX_SDL_CHARS), extra_terms)
+    (sections, extra_terms)
+}
+
+/// The type of the metrics in `type_name`'s aggregates, when the table has any.
+fn metrics_type<'a>(schema: &'a Schema, type_name: &str) -> Option<(&'a str, &'a ObjectType)> {
+    let object = |name: &str| match schema.types.get(name)? {
+        ExtendedType::Object(object) => Some(object),
+        _ => None,
+    };
+    let aggregates = object(type_name)?.fields.get("aggregates")?;
+    let metrics = object(aggregates.ty.inner_named_type().as_str())?
+        .fields
+        .get("metrics")?;
+    let name = metrics.ty.inner_named_type().as_str();
+    // A column can be called `metrics` too
+    if !name.ends_with("MetricsAggregate") {
+        return None;
+    }
+    Some((name, object(name)?))
+}
+
+/// The type of a connection's rows (its `nodes`); none for other types.
+fn connection_rows(schema: &Schema, type_name: &str) -> Option<String> {
+    let ExtendedType::Object(object) = schema.types.get(type_name)? else {
+        return None;
+    };
+    object.fields.get("edges")?;
+    Some(
+        object
+            .fields
+            .get("nodes")?
+            .ty
+            .inner_named_type()
+            .to_string(),
+    )
+}
+
+/// The types around `field` that are shown only when a search names them, each with the words
+/// that do: its own name, or the words of the field it is under.
+fn on_request_types(schema: &Schema, field: &FieldDefinition) -> HashMap<String, Vec<Vec<String>>> {
+    let mut types: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut add = |type_name: &str, under: &str| {
+        if is_builtin_or_hub(type_name) {
+            return;
+        }
+        let mut words = tokenize(under);
+        // `groupedAggregates` is asked for by "grouped aggregates" too
+        if words.len() > 1 {
+            words.remove(0);
+        }
+        types
+            .entry(type_name.to_string())
+            .or_insert_with(|| vec![vec![type_name.to_ascii_lowercase()]])
+            .push(words);
+    };
+    let returned = field.ty.inner_named_type().as_str();
+    if let (Some(rows), Some(ExtendedType::Object(connection))) = (
+        connection_rows(schema, returned),
+        schema.types.get(returned),
+    ) {
+        for (name, def) in &connection.fields {
+            let inner = def.ty.inner_named_type().as_str();
+            if inner != rows && matches!(schema.types.get(inner), Some(ExtendedType::Object(_))) {
+                add(inner, name);
+            }
+        }
+    }
+    let argument = |name: &str| field.arguments.iter().find(|a| a.name == name);
+    if let (Some(condition), Some(_)) = (argument("condition"), argument("filter")) {
+        add(condition.ty.inner_named_type().as_str(), "condition");
+    }
+    types
+}
+
+/// The values of an `orderBy` enum by column instead of one by one: every column with an `_ASC`
+/// and a `_DESC`, then those that also place NULLs, then any other value. None for other enums.
+fn sort_orders(values: &[&str]) -> Option<Vec<String>> {
+    const NULLS: [&str; 2] = ["_ASC_NULLS_FIRST", "_DESC_NULLS_LAST"];
+    let all: HashSet<&str> = values.iter().copied().collect();
+    let has = |column: &str, suffix: &str| all.contains(format!("{column}{suffix}").as_str());
+    let columns: Vec<&str> = values
+        .iter()
+        .filter_map(|v| v.strip_suffix("_ASC"))
+        .filter(|c| has(c, "_DESC"))
+        .collect();
+    if columns.is_empty() {
+        return None;
+    }
+    let nullable: Vec<&str> = columns
+        .iter()
+        .copied()
+        .filter(|c| NULLS.iter().all(|n| has(c, n)))
+        .collect();
+    let covered = |value: &str| {
+        let under = |columns: &[&str], suffix: &str| {
+            value
+                .strip_suffix(suffix)
+                .is_some_and(|c| columns.contains(&c))
+        };
+        under(&columns, "_ASC")
+            || under(&columns, "_DESC")
+            || NULLS.iter().any(|n| under(&nullable, n))
+    };
+    let mut lines = vec![format!(
+        "# <COLUMN>_ASC | <COLUMN>_DESC, for: {}",
+        columns.join(", ")
+    )];
+    if !nullable.is_empty() {
+        lines.push(format!(
+            "# <COLUMN>_ASC_NULLS_FIRST | <COLUMN>_DESC_NULLS_LAST, for: {}",
+            nullable.join(", ")
+        ));
+    }
+    lines.extend(
+        values
+            .iter()
+            .filter(|v| !covered(v))
+            .map(|v| (*v).to_string()),
+    );
+    Some(lines)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

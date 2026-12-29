@@ -19,6 +19,7 @@ mod incremental_delivery;
 mod input_errors;
 mod limits;
 mod many_to_many;
+mod metrics;
 mod multi_schema;
 mod naming;
 mod not_null_hints;

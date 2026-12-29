@@ -1,0 +1,1 @@
+- **MCP:** `search_schema` shows every column a query can select first, then the filter and the sort orders (by column, in a line instead of one per value). For a wide table or view the answer used to end before the columns (#319). Edges, aggregates and the simpler `condition` input are named, and shown when the search names them. `mcp.max_sdl_chars` (4500) sets the limit.

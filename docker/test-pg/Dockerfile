@@ -3,8 +3,11 @@
 # thing. Published as ghcr.io/mihailtd/graphpg-test-pg:18 by .github/workflows/test-image.yml.
 FROM docker.io/library/postgres:18-trixie
 
+# Change it to install the distribution's current packages (a cached layer keeps the old ones)
+ARG PACKAGES_AS_OF=2026-12-30
 ARG PGMQ_VERSION=1.13.2
 RUN set -eux; \
+    echo "packages as of ${PACKAGES_AS_OF}"; \
     apt-get update; \
     apt-get install -y --no-install-recommends curl ca-certificates gnupg make \
         postgresql-server-dev-18 \

@@ -592,7 +592,8 @@ impl ConfigSchemaGenerator {
                     "path": { "type": "string", "description": "Endpoint path (default /mcp)" },
                     "server_name": { "type": "string", "description": "Server name returned in MCP initialize (default graphpg)" },
                     "mutations": Self::switch_described("Allow Mutation operations in `execute_query` and `VOLATILE` `@mcp` SQL functions (default false: read-only)"),
-                    "instructions": { "type": "string", "description": "Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance in `initialize.instructions` and `prompts/get`" }
+                    "instructions": { "type": "string", "description": "Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance in `initialize.instructions` and `prompts/get`" },
+                    "max_sdl_chars": { "type": "integer", "minimum": 1000, "description": "Longest `sdl` of a `search_schema` match, in characters (default 4500)" }
                 },
                 "additionalProperties": false
             }),
@@ -925,6 +926,20 @@ impl ConfigSchemaGenerator {
                     "type": "string",
                     "enum": columns,
                     "description": "Column a trigger maintains as the row version (`rowVersion`, `expectedVersion`); rows are versioned by `xmin` without one"
+                },
+                "metrics": {
+                    "type": "object",
+                    "description": "Shared metrics over the rows, by field name (docs/metrics.md); they override `@metric` lines of the SQL comment",
+                    "propertyNames": { "pattern": "^[_A-Za-z][_0-9A-Za-z]*$" },
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "sql": { "type": "string", "minLength": 1, "description": "Aggregate expression over the table's columns, such as `sum(amount) FILTER (WHERE paid)`" },
+                            "description": { "type": "string", "description": "What it means and its unit" }
+                        },
+                        "required": ["sql"],
+                        "additionalProperties": false
+                    }
                 },
                 "columns": {
                     "type": "object",

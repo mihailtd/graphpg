@@ -1,6 +1,7 @@
 pub mod inflect;
 pub mod inspector;
 pub mod integrations;
+pub mod metrics;
 pub mod models;
 mod remote_keys;
 pub mod statements;
@@ -14,8 +15,8 @@ pub use models::{
     ColumnMetadata, CommentHints, ConstraintKind, ConstraintMetadata, CtiChild, CtiKind,
     CtiMetadata, DatabaseCatalog, DomainMetadata, ExclusiveArcMetadata, FieldKind,
     ForeignKeyMetadata, FunctionArgument, FunctionMetadata, FunctionReturn, JunctionRelationInfo,
-    ManyToManyMetadata, MutationAction, MutationField, ObjectField, Operations, OrderTarget,
-    PeriodKey, PgType, Pgroonga, Polymorphism, RelationInfo, RelationKind, SearchIndexKind,
-    SearchIndexMetadata, SearchLimits, SearchMethod, StiMetadata, StiVariant, TableMetadata,
-    TreeInfo, TreeLink, TypeLimits, UniqueKey, CUSTOM_SCALARS, RANGE_SCALARS,
+    ManyToManyMetadata, MetricMetadata, MutationAction, MutationField, ObjectField, Operations,
+    OrderTarget, PeriodKey, PgType, Pgroonga, Polymorphism, RelationInfo, RelationKind,
+    SearchIndexKind, SearchIndexMetadata, SearchLimits, SearchMethod, StiMetadata, StiVariant,
+    TableMetadata, TreeInfo, TreeLink, TypeLimits, UniqueKey, CUSTOM_SCALARS, RANGE_SCALARS,
 };

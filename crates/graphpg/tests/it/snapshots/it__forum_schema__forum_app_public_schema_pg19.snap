@@ -787,8 +787,8 @@ type ForumConnection {
   pageInfo: PageInfo!
   """Number of matching rows (before paging). With `estimate`, the planner's estimate instead, from table statistics, or `EXPLAIN` for filtered rows: cheap on large tables, approximate (connections of a parent row always count exactly). With `exactBelow` too, the rows are counted exactly when the estimate is at most that many (an exact total for a small result, an estimate for a large one)."""
   totalCount(estimate: Boolean = false, exactBelow: Int): Int!
-  aggregates("""Only rows matching it are aggregated (the connection's own filter applies too).""" filter: ForumFilter): ForumAggregates
-  """Aggregates of each group of the rows (before paging), ordered by its keys."""
+  aggregates("""Only rows matching it are aggregated (the field's own filter applies too).""" filter: ForumFilter): ForumAggregates
+  """Aggregates of each group of the matching rows (all of them, not only this page), ordered by its keys."""
   groupedAggregates(groupBy: [ForumGroupBy!]!, having: ForumHavingInput, """Time zone dates and times are truncated in (e.g. `Europe/Paris`); the session's by default.""" timeZone: String, """Width of `_BINNED` groups, e.g. `PT15M`.""" binWidth: Interval, """Where `_BINNED` groups start (2000-01-01 by default).""" binOrigin: Datetime, """Include the empty groups between the first and the last (one truncated or binned key).""" fillGaps: Boolean = false): [ForumAggregateGroup!]!
 }
 
@@ -1000,8 +1000,8 @@ type MessageConnection {
   pageInfo: PageInfo!
   """Number of matching rows (before paging). With `estimate`, the planner's estimate instead, from table statistics, or `EXPLAIN` for filtered rows: cheap on large tables, approximate (connections of a parent row always count exactly). With `exactBelow` too, the rows are counted exactly when the estimate is at most that many (an exact total for a small result, an estimate for a large one)."""
   totalCount(estimate: Boolean = false, exactBelow: Int): Int!
-  aggregates("""Only rows matching it are aggregated (the connection's own filter applies too).""" filter: MessageFilter): MessageAggregates
-  """Aggregates of each group of the rows (before paging), ordered by its keys."""
+  aggregates("""Only rows matching it are aggregated (the field's own filter applies too).""" filter: MessageFilter): MessageAggregates
+  """Aggregates of each group of the matching rows (all of them, not only this page), ordered by its keys."""
   groupedAggregates(groupBy: [MessageGroupBy!]!, having: MessageHavingInput, """Time zone dates and times are truncated in (e.g. `Europe/Paris`); the session's by default.""" timeZone: String, """Width of `_BINNED` groups, e.g. `PT15M`.""" binWidth: Interval, """Where `_BINNED` groups start (2000-01-01 by default).""" binOrigin: Datetime, """Include the empty groups between the first and the last (one truncated or binned key).""" fillGaps: Boolean = false): [MessageAggregateGroup!]!
 }
 
@@ -1140,8 +1140,8 @@ type UserConnection {
   pageInfo: PageInfo!
   """Number of matching rows (before paging). With `estimate`, the planner's estimate instead, from table statistics, or `EXPLAIN` for filtered rows: cheap on large tables, approximate (connections of a parent row always count exactly). With `exactBelow` too, the rows are counted exactly when the estimate is at most that many (an exact total for a small result, an estimate for a large one)."""
   totalCount(estimate: Boolean = false, exactBelow: Int): Int!
-  aggregates("""Only rows matching it are aggregated (the connection's own filter applies too).""" filter: UserFilter): UserAggregates
-  """Aggregates of each group of the rows (before paging), ordered by its keys."""
+  aggregates("""Only rows matching it are aggregated (the field's own filter applies too).""" filter: UserFilter): UserAggregates
+  """Aggregates of each group of the matching rows (all of them, not only this page), ordered by its keys."""
   groupedAggregates(groupBy: [UserGroupBy!]!, having: UserHavingInput, """Time zone dates and times are truncated in (e.g. `Europe/Paris`); the session's by default.""" timeZone: String, """Width of `_BINNED` groups, e.g. `PT15M`.""" binWidth: Interval, """Where `_BINNED` groups start (2000-01-01 by default).""" binOrigin: Datetime, """Include the empty groups between the first and the last (one truncated or binned key).""" fillGaps: Boolean = false): [UserAggregateGroup!]!
 }
 

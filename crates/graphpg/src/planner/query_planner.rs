@@ -3111,6 +3111,13 @@ impl<'a> PlanningContext<'a> {
                     .map(|i| i.schema.clone())
             })
             .flatten(),
+            columnar: matches!(
+                table_meta.timescale,
+                Some(crate::catalog::models::Timescale::Hypertable {
+                    columnstore: true,
+                    ..
+                })
+            ),
             cursor_columns: key
                 .into_iter()
                 .map(|c| (c.clone(), column_cast(table_meta, c)))
@@ -3185,11 +3192,80 @@ impl<'a> PlanningContext<'a> {
         .ok_or_else(|| {
             PlannerError::InvalidInput(format!("`{}`: invalid search arguments", field.name))
         })?;
+        if let SearchOperation::Bm25 {
+            typos: Some(typos),
+            text,
+            functions,
+            ..
+        } = &search
+        {
+            if !(1..=2).contains(typos) {
+                return Err(PlannerError::InvalidInput(
+                    "`typos` must be 1 or 2".to_string(),
+                ));
+            }
+            if text.is_empty() || functions != "pdb" {
+                return Err(PlannerError::InvalidInput(
+                    "`typos`: this index has no text column to match with typos".to_string(),
+                ));
+            }
+        }
 
         let mut selections = SearchSelections::default();
         for sel in &field.children {
             match sel.name.as_str() {
                 "hasMore" => selections.include_has_more = true,
+                "totalCount" | "aggregates" | "groupedAggregates" => {
+                    // A distance counts only when one is given: every row is at some distance
+                    let selects = method.matches_rows()
+                        && !matches!(
+                            search,
+                            SearchOperation::Nearest {
+                                max_distance: None,
+                                ..
+                            }
+                        );
+                    if !selects {
+                        return Err(PlannerError::InvalidInput(format!(
+                            "`{}` ranks rows without selecting any, so there is no `{}` of its matches{}",
+                            field.name,
+                            sel.name,
+                            if method == SearchMethod::Nearest { ": set `maxDistance`" } else { "" }
+                        )));
+                    }
+                    let key = sel.response_key().to_string();
+                    match sel.name.as_str() {
+                        "totalCount" => {
+                            if !selections.total_counts.contains(&key) {
+                                selections.total_counts.push(key);
+                            }
+                        }
+                        "aggregates" => {
+                            if selections.aggregates.iter().any(|a| a.field_alias == key) {
+                                continue;
+                            }
+                            let mut aggs = self.plan_aggregates(&sel.children, table_meta)?;
+                            aggs.field_alias = key;
+                            if let Some(filter) = sel.argument("filter") {
+                                aggs.filter = self.plan_filter_object(
+                                    filter,
+                                    schema,
+                                    table_name,
+                                    &table_alias,
+                                    alias_counter,
+                                )?;
+                            }
+                            selections.aggregates.push(aggs);
+                        }
+                        _ => {
+                            if !selections.grouped.iter().any(|g| g.field_alias == key) {
+                                selections
+                                    .grouped
+                                    .push(self.plan_grouped_aggregates(sel, table_meta)?);
+                            }
+                        }
+                    }
+                }
                 "hits" => {
                     selections.include_hits = true;
                     for hit_field in &sel.children {
@@ -3471,6 +3547,15 @@ impl<'a> PlanningContext<'a> {
             column: self.search_column_name(idx, table),
             query,
             functions: bm25_functions(idx),
+            text: match &idx.kind {
+                SearchIndexKind::Bm25 { text, .. } => text
+                    .iter()
+                    .filter(|c| table.get_column(c).is_some_and(|c| !c.omit))
+                    .cloned()
+                    .collect(),
+                _ => Vec::new(),
+            },
+            typos: obj.get("typos").and_then(|v| v.as_u64()).map(|n| n as u8),
         })
     }
 
@@ -4124,6 +4209,7 @@ impl<'a> PlanningContext<'a> {
                 "varianceSample" => ("var_samp", None),
                 "variancePopulation" => ("var_pop", None),
                 "median" => ("percentile_cont", Some(0.5)),
+                "metrics" => ("metric", None),
                 "percentile" => {
                     let fraction = agg_sel
                         .argument("fraction")
@@ -4144,6 +4230,27 @@ impl<'a> PlanningContext<'a> {
             }
             let mut fields = Vec::new();
             for col_sel in &agg_sel.children {
+                if function == "metric" {
+                    let key = col_sel.response_key().to_string();
+                    if fields.iter().any(|f: &AggregateField| f.field_alias == key) {
+                        continue;
+                    }
+                    if let Some(metric) = table_meta.metric(col_sel.name.as_str()) {
+                        fields.push(AggregateField {
+                            field_alias: key,
+                            column_name: metric.name.clone(),
+                            expression: Some(metric.sql.clone()),
+                            // Numbers are numbers, like sums; other values as their type is
+                            output: if metric.pg_type.is_numeric() {
+                                ValueOutput::Plain
+                            } else {
+                                self.plan_output(&metric.pg_type, None, None)
+                            },
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
                 let Some(col) = table_meta.column_by_field(col_sel.name.as_str()) else {
                     continue;
                 };
@@ -4155,6 +4262,7 @@ impl<'a> PlanningContext<'a> {
                     field_alias: key,
                     column_name: col.name.clone(),
                     is_range: col.pg_type.is_range(),
+                    expression: None,
                     extremes: crate::plan::step::Extremes::of(&col.pg_type),
                     // A range's or composite's fields are those selected under it
                     output: self.plan_output(
@@ -4258,6 +4366,7 @@ impl<'a> PlanningContext<'a> {
                             field_alias: c.response_key().to_string(),
                             column_name: col.name.clone(),
                             is_range: false,
+                            expression: None,
                             extremes: Default::default(),
                             output: ValueOutput::Plain,
                         })
@@ -4272,6 +4381,7 @@ impl<'a> PlanningContext<'a> {
                             field_alias: c.response_key().to_string(),
                             column_name: col.name.clone(),
                             is_range: col.pg_type.is_range(),
+                            expression: None,
                             extremes: Default::default(),
                             output: self.plan_output(
                                 &col.pg_type,
@@ -4351,12 +4461,14 @@ impl<'a> PlanningContext<'a> {
         let mut having = Vec::new();
         let conditions = |function: &str,
                           column: Option<String>,
+                          expression: Option<String>,
                           filter: &serde_json::Value,
                           having: &mut Vec<HavingCondition>| {
             for (operator, values) in comparisons(filter) {
                 having.push(HavingCondition {
                     function: function.to_string(),
                     column: column.clone(),
+                    expression: expression.clone(),
                     operator,
                     values,
                 });
@@ -4365,18 +4477,28 @@ impl<'a> PlanningContext<'a> {
         if let Some(serde_json::Value::Object(input)) = arg("having") {
             for (function, value) in &input {
                 if function == "count" {
-                    conditions("count", None, value, &mut having);
+                    conditions("count", None, None, value, &mut having);
                     continue;
                 }
                 let serde_json::Value::Object(columns) = value else {
                     continue;
                 };
                 for (field_name, filter) in columns {
+                    if function == "metrics" {
+                        if let Some(metric) = table_meta
+                            .metric(field_name)
+                            .filter(|m| m.pg_type.is_numeric())
+                        {
+                            let sql = Some(metric.sql.clone());
+                            conditions("metric", None, sql, filter, &mut having);
+                        }
+                        continue;
+                    }
                     if let Some(col) = table_meta
                         .column_by_field(field_name)
                         .filter(|c| c.pg_type.is_numeric())
                     {
-                        conditions(function, Some(col.name.clone()), filter, &mut having);
+                        conditions(function, Some(col.name.clone()), None, filter, &mut having);
                     }
                 }
             }
@@ -5887,7 +6009,7 @@ fn column_cast(table_meta: &TableMetadata, column: &str) -> Option<String> {
 /// Schema of the ParadeDB functions a BM25 index is searched with.
 fn bm25_functions(idx: &SearchIndexMetadata) -> String {
     match &idx.kind {
-        SearchIndexKind::Bm25 { functions } => functions.clone(),
+        SearchIndexKind::Bm25 { functions, .. } => functions.clone(),
         _ => "paradedb".to_string(),
     }
 }

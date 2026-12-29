@@ -559,6 +559,9 @@ pub struct AggregateField {
     pub field_alias: String,
     pub column_name: String,
     pub is_range: bool,
+    /// A metric's aggregate expression (`column_name` is the metric's name).
+    #[serde(default)]
+    pub expression: Option<String>,
     /// How `min` and `max` are computed for the column's type.
     #[serde(default)]
     pub extremes: Extremes,
@@ -586,7 +589,7 @@ pub struct AggregatesSelections {
 pub struct AggregatePart {
     pub field_alias: String,
     /// `min`, `max`, `sum`, `avg`, `count_distinct`, `stddev_samp`, `stddev_pop`,
-    /// `var_samp`, `var_pop` or `percentile_cont`.
+    /// `var_samp`, `var_pop`, `percentile_cont` or `metric`.
     pub function: String,
     /// The fraction of `percentile_cont`.
     pub fraction: Option<f64>,
@@ -647,6 +650,9 @@ pub struct HavingCondition {
     pub function: String,
     /// Aggregated column; `None` for `count`.
     pub column: Option<String>,
+    /// A metric's aggregate expression, instead of a function of a column.
+    #[serde(default)]
+    pub expression: Option<String>,
     /// `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `NOT IN`, `IS NULL`, `IS NOT NULL`.
     pub operator: String,
     pub values: Vec<serde_json::Value>,
@@ -728,6 +734,15 @@ pub struct SearchSelections {
     /// Response key of the `distance` of nearest-search hits, when selected.
     #[serde(default)]
     pub distance: Option<String>,
+    /// Response keys of `totalCount`: every matching row, not only the hits.
+    #[serde(default)]
+    pub total_counts: Vec<String>,
+    /// `aggregates` over every matching row.
+    #[serde(default)]
+    pub aggregates: Vec<AggregatesSelections>,
+    /// `groupedAggregates` over every matching row.
+    #[serde(default)]
+    pub grouped: Vec<GroupedAggregates>,
 }
 
 /// The rows of one table `globalSearch` searches.
@@ -772,6 +787,12 @@ pub enum SearchOperation {
         query: String,
         /// Schema of ParadeDB's `parse` and `score` (`pdb`, or `paradedb` before its v2 API).
         functions: String,
+        /// The text columns of the index: what is highlighted, and searched with `typos`.
+        #[serde(default)]
+        text: Vec<String>,
+        /// Words match with up to this many letters wrong (1 or 2): the query is plain words.
+        #[serde(default)]
+        typos: Option<u8>,
     },
     /// Full-text search: the rows whose document matches `query` (web search syntax), best
     /// `ts_rank` first.
@@ -1133,6 +1154,10 @@ pub enum Step {
         /// row estimate is `approximate_row_count()` (its own statistics are its chunks').
         #[serde(default)]
         hypertable: Option<String>,
+        /// The rows are (also) stored by column (TimescaleDB's columnstore): each grouping and
+        /// the totals are queries of their own, which it answers from the columns alone.
+        #[serde(default)]
+        columnar: bool,
     },
 
     /// A search root field: the `limit` best matches of `search` among the rows passing
@@ -1267,6 +1292,7 @@ impl Step {
             id_cast: None,
             cursor_columns: Vec::new(),
             hypertable: None,
+            columnar: false,
         }
     }
 }
