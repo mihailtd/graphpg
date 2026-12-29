@@ -57,7 +57,7 @@ jobs:
           fi
       # v0.6.3, not v0.6.4: GitHub stopped serving v0.6.4's commit (261c62c) by SHA on 2026-10-15
       # (its tag still works). They differ only in the Node runtime (20 → 24).
-      - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+      - uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
       # Once, before any task: pnpm-workspace.yaml makes stale dependencies an error rather
@@ -122,7 +122,7 @@ jobs:
         run: ln -sfn "$CI_TARGET_CACHE" target
       # v0.6.3, not v0.6.4: GitHub stopped serving v0.6.4's commit (261c62c) by SHA on 2026-10-15
       # (its tag still works). They differ only in the Node runtime (20 → 24).
-      - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+      - uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
       # Once, before any task: pnpm-workspace.yaml makes stale dependencies an error rather
@@ -226,7 +226,7 @@ jobs:
         run: ln -sfn "$CI_TARGET_CACHE" target
       # v0.6.3, not v0.6.4: GitHub stopped serving v0.6.4's commit (261c62c) by SHA on 2026-10-15
       # (its tag still works). They differ only in the Node runtime (20 → 24).
-      - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+      - uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
       # Once, before any task: pnpm-workspace.yaml makes stale dependencies an error rather

@@ -419,10 +419,25 @@ struct Run<'a> {
     workflow: &'a Workflow,
     job_id: &'a str,
     /// Results that cost nothing to make again: stored with the next write.
-    unsaved: Mutex<Vec<StepRow>>,
+    unsaved: SyncMutex<Vec<StepRow>>,
+    /// One step stores at a time. Only steps may wait for it: `run` does not poll them while it
+    /// waits for something else, so the one that has it would never give it back.
+    saving: Mutex<()>,
 }
 
 impl Run<'_> {
+    fn unsaved(&self) -> std::sync::MutexGuard<'_, Vec<StepRow>> {
+        self.unsaved.lock().expect("unsaved results lock poisoned")
+    }
+
+    fn note(&self, row: StepRow) {
+        self.unsaved().push(row);
+    }
+
+    fn take_unsaved(&self) -> Vec<StepRow> {
+        std::mem::take(&mut *self.unsaved())
+    }
+
     fn row(&self, position: usize) -> StepRow {
         StepRow {
             step: self.workflow.steps[position].name.clone(),
@@ -562,7 +577,8 @@ impl Workflows {
         let run = Run {
             workflow,
             job_id,
-            unsaved: Mutex::default(),
+            unsaved: SyncMutex::default(),
+            saving: Mutex::default(),
         };
         let base = json!({
             "payload": payload,
@@ -643,7 +659,7 @@ impl Workflows {
                         changed = true;
                         let mut row = run.row(n);
                         row.finish("not_reached", None);
-                        run.unsaved.lock().await.push(row);
+                        run.note(row);
                     } else if running.len() < MAX_PARALLEL {
                         started[n] = true;
                         let mut context = base.clone();
@@ -680,7 +696,7 @@ impl Workflows {
                     } else {
                         format!("{}: {}", err.summary, err.details).replace('\0', "")
                     });
-                    run.unsaved.lock().await.push(row);
+                    run.note(row);
                     // One that would fail again decides over one that might not
                     if failure
                         .as_ref()
@@ -693,7 +709,7 @@ impl Workflows {
         }
         drop(running);
 
-        let unsaved = run.unsaved.into_inner();
+        let unsaved = run.take_unsaved();
         let saved = self.save(&self.pool, job_id, &unsaved).await;
         if let Some((step, err)) = failure {
             if let Err(err) = saved {
@@ -755,13 +771,13 @@ impl Workflows {
         let input = match inputs {
             None => {
                 row.finish("skipped", None);
-                run.unsaved.lock().await.push(row.clone());
+                run.note(row.clone());
                 return Ok(Outcome::Skipped);
             }
             Some(Inputs::Result(output)) => {
                 let output = storable(output)?;
                 row.finish("done", Some(output.clone()));
-                run.unsaved.lock().await.push(row.clone());
+                run.note(row.clone());
                 return Ok(Outcome::Done(output));
             }
             Some(Inputs::Until(until)) => return self.delay(run, row, until, false).await,
@@ -897,13 +913,13 @@ impl Workflows {
     /// Stores `row`, after everything that led to it.
     async fn save_with(&self, run: &Run<'_>, row: StepRow) -> Result<(), StepError> {
         // Held until all is stored: another step may be storing what led to this one
-        let mut unsaved = run.unsaved.lock().await;
-        unsaved.push(row);
-        let saved = self.save(&self.pool, run.job_id, &unsaved).await;
-        if saved.is_ok() {
-            unsaved.clear();
-        } else {
-            unsaved.pop();
+        let _saving = run.saving.lock().await;
+        let mut rows = run.take_unsaved();
+        rows.push(row);
+        let saved = self.save(&self.pool, run.job_id, &rows).await;
+        if saved.is_err() {
+            rows.pop();
+            run.unsaved().splice(0..0, rows);
         }
         Ok(saved?)
     }

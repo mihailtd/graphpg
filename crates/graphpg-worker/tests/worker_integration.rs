@@ -3471,6 +3471,37 @@ steps:
     worker.stop().await;
 }
 
+/// A branch that is not reached, or a step that fails, while others are being stored.
+#[tokio::test]
+async fn branches_do_not_block_each_other() {
+    let queue = unique("q_branches");
+    let worker =
+        EditableWorker::start(&format!("  queues: {{ {queue}: {{ concurrency: 8 }} }}")).await;
+    let name = unique("branches");
+    let mut steps = String::new();
+    for n in 0..3 {
+        steps += &format!(
+            "  - {{ name: check{n}, kind: if, needs: [], condition: 'false' }}\n  \
+             - {{ name: never{n}, kind: map, needs: [check{n}.yes], expression: '1' }}\n  \
+             - {{ name: sql{n}, kind: sql, needs: [], statement: SELECT 1 }}\n"
+        );
+    }
+    let fails =
+        "  - { name: fails, kind: map, needs: [], when: .payload.fail, expression: error }\n";
+    let definition = format!("queue: {queue}\nsteps:\n{steps}{fails}");
+    worker.save(&name, &definition).await;
+    let mut runs = Vec::new();
+    for n in 0..150 {
+        let fail = n % 3 == 0;
+        runs.push((fail, worker.run(&name, json!({ "fail": fail })).await));
+    }
+    for (fail, id) in runs {
+        let job = worker.finished(&id).await;
+        assert_eq!(job["status"], if fail { "Killed" } else { "Done" }, "{job}");
+    }
+    worker.stop().await;
+}
+
 #[tokio::test]
 async fn runs_wait_for_signals_and_times() {
     let queue = unique("q_wait");

@@ -230,6 +230,16 @@ async fn request_bodies_are_bounded_for_both_apis() {
     )
     .await;
     assert_eq!(graphql_big.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // the JSON in a URL is bounded like a body
+    for (name, size, status) in [
+        ("variables", 4096, StatusCode::PAYLOAD_TOO_LARGE),
+        ("extensions", 4096, StatusCode::PAYLOAD_TOO_LARGE),
+        ("variables", 1024, StatusCode::OK),
+    ] {
+        let pad = "x".repeat(size);
+        let url = format!("/graphql?query=%7B__typename%7D&{name}=%7B%22pad%22:%22{pad}%22%7D");
+        assert_eq!(send(&app, "GET", &url, None).await.status, status, "{name}");
+    }
     let rest_big = send(
         &app,
         "POST",
