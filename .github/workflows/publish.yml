@@ -99,9 +99,11 @@ jobs:
           echo "newest=$([ "$newest" = "$TAG" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   # Runners: `vars.CI_RUNS_ON` (as in CI; GitHub-hosted by default) for everything but the arm64
-  # build, which needs a native arm runner: `vars.ARM_RUNS_ON`, else GitHub's (free for public
-  # repositories only, so the arm64 image is built for public repositories). main builds every
-  # platform a release has, so that a tag can promote main's images instead of building again.
+  # build. That one is off: nobody deploys on arm64, and it made every release wait. To build it
+  # again, name a native arm runner (GitHub's is free for public repositories):
+  #   gh variable set ARM_RUNS_ON --body '"ubuntu-24.04-arm"'
+  # main builds every platform a release has, so that a tag can promote main's images instead of
+  # building again.
   plan:
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     outputs:
@@ -109,17 +111,12 @@ jobs:
     steps:
       - id: p
         env:
-          PRIVATE: ${{ github.event.repository.private }}
           RUNS_ON: ${{ vars.CI_RUNS_ON || '"ubuntu-latest"' }}
           ARM_RUNS_ON: ${{ vars.ARM_RUNS_ON }}
         run: |
           platforms="[{\"platform\":\"linux/amd64\",\"runner\":${RUNS_ON},\"slug\":\"amd64\"}"
-          arm="${ARM_RUNS_ON}"
-          if [ -z "$arm" ]; then
-            arm='"ubuntu-24.04-arm"'
-          fi
-          if [ "$PRIVATE" != "true" ] && [ -n "$arm" ]; then
-            platforms+=",{\"platform\":\"linux/arm64\",\"runner\":${arm},\"slug\":\"arm64\"}"
+          if [ -n "$ARM_RUNS_ON" ]; then
+            platforms+=",{\"platform\":\"linux/arm64\",\"runner\":${ARM_RUNS_ON},\"slug\":\"arm64\"}"
           fi
           echo "platforms=${platforms}]" >> "$GITHUB_OUTPUT"
           echo "platforms: ${platforms}]"
@@ -341,6 +338,15 @@ jobs:
       - id: version
         run: echo "version=v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # Self-hosted runners keep the builder's cache on their own disk (a named volume),
+          # below what their clean-up hook allows Docker in total
+          name: ${{ runner.environment == 'self-hosted' && 'graphpg' || '' }}
+          keep-state: ${{ runner.environment == 'self-hosted' }}
+          buildkitd-config-inline: |
+            [worker.oci]
+              gc = true
+              maxUsedSpace = "15GB"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -364,9 +370,11 @@ jobs:
             VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ env.SHA }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=${{ matrix.slug }}
+          # GitHub-hosted runners keep their layers in GitHub's cache. From a self-hosted one,
+          # sending them there took longer than compiling: it has them on its disk.
           # A republished tag builds an older commit: it does not replace main's layer cache
-          cache-to: ${{ github.event_name != 'workflow_dispatch' && format('type=gha,scope={0},mode=max', matrix.slug) || '' }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope={0}', matrix.slug) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && github.event_name != 'workflow_dispatch' && format('type=gha,scope={0},mode=max', matrix.slug) || '' }}
           provenance: false
           sbom: false
       - name: Scan the image for known vulnerabilities
@@ -416,8 +424,8 @@ jobs:
             VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ env.SHA }}
           outputs: type=image,name=${{ env.WORKER_IMAGE }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=worker-${{ matrix.slug }}
-          cache-to: ${{ github.event_name != 'workflow_dispatch' && format('type=gha,scope=worker-{0},mode=max', matrix.slug) || '' }}
+          cache-from: ${{ runner.environment == 'github-hosted' && format('type=gha,scope=worker-{0}', matrix.slug) || '' }}
+          cache-to: ${{ runner.environment == 'github-hosted' && github.event_name != 'workflow_dispatch' && format('type=gha,scope=worker-{0},mode=max', matrix.slug) || '' }}
           provenance: false
           sbom: false
       - name: Scan the worker image for known vulnerabilities
