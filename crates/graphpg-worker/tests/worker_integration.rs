@@ -6,7 +6,7 @@ use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
 use graphpg_worker::config::{
     BoardAuthConfig, BoardConfig, CatchUp, DatabaseConfig, HumanDuration, InstallMode, Mode,
-    OidcBoardAuth, QueueConfig, RequiredClaim, RetryConfig, ScheduleConfig, TargetConfig,
+    OidcBoardAuth, QueueConfig, RequiredClaim, RetryConfig, Role, ScheduleConfig, TargetConfig,
     TrustedHeaderAuth, UnknownTargetPolicy, WorkerConfig, WorkerSection,
 };
 use graphpg_worker::db::{
@@ -322,6 +322,7 @@ async fn sql_target_executes_and_serves_board_and_metrics() {
             enabled: Some(true),
             listen: listen_addr.clone(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -567,6 +568,7 @@ async fn http_target_signs_standard_webhooks_and_aborts_on_4xx() {
             enabled: Some(false),
             listen: listen_addr.clone(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -676,7 +678,9 @@ async fn board_auth_protects_board_while_keeping_probes_open() {
                     allowed_values: vec!["platform_admin".to_string()],
                 }),
                 oidc: None,
+                ..Default::default()
             }),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -967,6 +971,7 @@ async fn retry_backoff_dead_letter_and_replay_via_api() {
             enabled: Some(true),
             listen: listen_addr.clone(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1107,6 +1112,7 @@ async fn pause_and_resume_target_via_api() {
             enabled: Some(true),
             listen: listen_addr.clone(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1306,6 +1312,7 @@ async fn cron_catch_up_and_retention_cleanup() {
             enabled: Some(false),
             listen: listen_addr,
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1477,7 +1484,9 @@ async fn oidc_jwks_board_auth_with_zitadel_role_claim() {
                         contains: "platform_admin".to_string(),
                     }),
                 }),
+                ..Default::default()
             }),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1640,6 +1649,7 @@ async fn flag_and_queue_dynamic_pause_and_resume() {
             enabled: Some(true),
             listen: listen_addr.clone(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1900,6 +1910,7 @@ async fn unknown_target_snooze_and_abort() {
             enabled: Some(false),
             listen: free_addr(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1990,6 +2001,7 @@ async fn unknown_target_snooze_and_abort() {
             enabled: Some(false),
             listen: free_addr(),
             auth: None,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -2357,4 +2369,464 @@ async fn cleanup_workers_keeps_recent_referenced_and_foreign_registrations() {
     let mut expected = vec![referenced, recent, foreign];
     expected.sort();
     assert_eq!(left, expected);
+}
+
+async fn get_json(url: String) -> Value {
+    let resp = reqwest::get(&url).await.expect("GET");
+    assert_eq!(resp.status(), StatusCode::OK, "{url}");
+    resp.json().await.expect("JSON")
+}
+
+async fn wait_until_ready(worker: &RunningWorker) {
+    wait_for_ready_status(worker, StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn board_and_worker_roles_share_the_work() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_roles_{}", Uuid::now_v7().simple());
+    let mut config = noop_config(&queue);
+    config.worker.schedules.insert(
+        queue.clone(),
+        ScheduleConfig {
+            cron: "* * * * * *".to_string(),
+            timezone: "UTC".to_string(),
+            target: "noop".to_string(),
+            payload: json!({}),
+            catch_up: CatchUp::None,
+        },
+    );
+    config.worker.role = Role::Board;
+    let board = RunningWorker::start(&pool, config.clone());
+    wait_until_ready(&board).await;
+
+    // The board alone: no worker, no schedule, and the job waits
+    let id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "noop",
+        &json!({"n": 1}),
+        Utc::now(),
+        None,
+        0,
+        3,
+    )
+    .await
+    .expect("enqueue");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let api = format!("{}/api/v1/graphpg", board.base_url);
+    let page = get_json(format!("{api}/jobs?queue={queue}")).await;
+    assert_eq!(page["jobs"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["jobs"][0]["status"], "Pending", "{page}");
+    let overview = get_json(format!("{api}/overview")).await;
+    assert_eq!(overview["role"], "board");
+    assert_eq!(overview["runs_jobs"], false);
+    let of_queue = |overview: &Value| {
+        let queues = overview["queues"].as_array().unwrap().clone();
+        queues.into_iter().find(|q| q["name"] == queue).unwrap()
+    };
+    assert_eq!(of_queue(&overview)["workers"], 0, "{overview}");
+
+    // A worker beside it does the work and serves no board
+    config.worker.role = Role::Worker;
+    config.board.enabled = Some(true);
+    config.board.listen = free_addr();
+    let worker = RunningWorker::start(&pool, config);
+    wait_until_ready(&worker).await;
+    let resp = reqwest::get(format!("{}/", worker.base_url)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let mut job = Value::Null;
+    let mut schedule = Value::Null;
+    for _ in 0..100 {
+        job = get_json(format!("{api}/jobs/{id}")).await;
+        schedule = get_json(format!("{api}/schedules")).await[0].clone();
+        if job["status"] == "Done" && schedule["last_job"]["status"] == "Done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(job["status"], "Done", "{job}");
+    assert_eq!(job["payload"], json!({"n": 1}));
+    assert_eq!(schedule["last_job"]["status"], "Done", "{schedule}");
+    assert!(schedule["next_run"].is_string(), "{schedule}");
+    let overview = get_json(format!("{api}/overview")).await;
+    assert_eq!(of_queue(&overview)["workers"], 1, "{overview}");
+    let workers = get_json(format!("{api}/workers")).await;
+    assert!(workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["queue"] == queue && w["alive"] == true));
+
+    worker.stop().await;
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn board_api_pages_filters_and_shows_pauses() {
+    let pool = connect_and_setup().await;
+    let queue = format!("q_board_{}", Uuid::now_v7().simple());
+    let mut config = noop_config(&queue);
+    config.worker.role = Role::Board;
+    let board = RunningWorker::start(&pool, config);
+    wait_until_ready(&board).await;
+    let api = format!("{}/api/v1/graphpg", board.base_url);
+
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let key = format!("{queue}-{n}");
+        let id = enqueue_job_with_flags(
+            &pool,
+            "graphpg_worker",
+            &queue,
+            "noop",
+            &json!({"n": n}),
+            Utc::now(),
+            Some(&key),
+            0,
+            3,
+            JobKeyMode::Dedupe,
+            &["tenant:a"],
+        )
+        .await
+        .expect("enqueue");
+        ids.push(id);
+    }
+    // Another application's job, which is not JSON, must not break the page
+    sqlx::query("UPDATE apalis.jobs SET job = '\\xff00'::bytea WHERE id = $1")
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        cancel_job(&pool, "graphpg_worker", &queue, &format!("{queue}-1"))
+            .await
+            .unwrap()
+    );
+
+    let mut seen = Vec::new();
+    let mut before = String::new();
+    loop {
+        let page = get_json(format!("{api}/jobs?queue={queue}&limit=2&before={before}")).await;
+        for job in page["jobs"].as_array().unwrap() {
+            assert!(job.get("payload").is_none(), "{job}");
+            seen.push(job.clone());
+        }
+        match page["next"].as_str() {
+            Some(next) => before = next.to_string(),
+            None => break,
+        }
+    }
+    let mut listed: Vec<&str> = seen.iter().map(|j| j["id"].as_str().unwrap()).collect();
+    assert!(listed.windows(2).all(|w| w[0] > w[1]), "{listed:?}");
+    listed.sort_unstable();
+    let mut expected: Vec<&str> = ids.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert_eq!(listed, expected, "every job once");
+    let find = |id: &str| seen.iter().find(|j| j["id"] == id).unwrap();
+    assert!(find(&ids[0])["target"].is_null());
+    assert_eq!(find(&ids[1])["cancelled"], true);
+    assert_eq!(find(&ids[2])["flags"], json!(["tenant:a"]));
+
+    let killed = get_json(format!("{api}/jobs?queue={queue}&status=Killed")).await;
+    assert_eq!(killed["jobs"].as_array().unwrap().len(), 1, "{killed}");
+    let missing = reqwest::get(format!("{api}/jobs/nothing")).await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    reqwest::Client::new()
+        .post(format!("{api}/queues/{queue}/pause"))
+        .json(&json!({"reason": "maintenance"}))
+        .send()
+        .await
+        .unwrap();
+    let overview = get_json(format!("{api}/overview")).await;
+    let paused = overview["queues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["name"] == queue)
+        .unwrap();
+    assert_eq!(paused["paused"]["reason"], "maintenance", "{paused}");
+    assert_eq!(paused["jobs"]["Pending"], 4, "{paused}");
+    reqwest::Client::new()
+        .post(format!("{api}/queues/{queue}/resume"))
+        .send()
+        .await
+        .unwrap();
+
+    board.stop().await;
+}
+
+#[tokio::test]
+async fn production_board_without_auth_does_not_start() {
+    let pool = connect_and_setup().await;
+    let mut config = noop_config("default");
+    config.board.enabled = Some(true);
+    let err = run_with_shutdown(pool, config, Mode::Prod, None, async {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("board.auth"), "{err}");
+}
+
+fn board_app(pool: PgPool, board: BoardConfig) -> Router {
+    let config = WorkerConfig {
+        board,
+        ..Default::default()
+    };
+    let storage = make_storage(&pool, "default", &QueueConfig::default(), &config);
+    build_router(
+        pool,
+        &config,
+        Arc::new(WorkerMetrics::new()),
+        vec![("default".to_string(), storage)],
+        None,
+        true,
+        None,
+        Arc::new(WorkerHealth::default()),
+    )
+}
+
+/// `name=value` of each cookie an answer sets.
+fn cookies(response: &axum::response::Response) -> Vec<String> {
+    let set = response.headers().get_all("set-cookie").iter();
+    set.map(|c| c.to_str().unwrap().split(';').next().unwrap().to_string())
+        .collect()
+}
+
+async fn json_body(response: axum::response::Response) -> serde_json::Value {
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn board_password_login() {
+    let pool = connect_and_setup().await;
+    let auth = json!({ "password": { "username": "ops", "password": "s3cret: yes" } });
+    let app = board_app(
+        pool,
+        serde_json::from_value(json!({ "auth": auth })).unwrap(),
+    );
+    let send = |request: Request<Body>| app.clone().oneshot(request);
+    let get = |path: &str, headers: &[(&str, &str)]| {
+        let mut request = Request::get(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        send(request.body(Body::empty()).unwrap())
+    };
+    let login = |password: &str| {
+        let body = json!({ "username": "ops", "password": password }).to_string();
+        let request = Request::post("/auth/login").header("content-type", "application/json");
+        send(request.body(Body::from(body)).unwrap())
+    };
+    const API: &str = "/api/v1/graphpg/overview";
+
+    // The page and what it needs to sign in are open, everything else is not
+    assert_eq!(get("/", &[]).await.unwrap().status(), StatusCode::OK);
+    let session = json_body(get("/auth/session", &[]).await.unwrap()).await;
+    assert_eq!(session["signed_in"], false);
+    assert_eq!(
+        (&session["password"], &session["oauth"]),
+        (&json!(true), &json!(false))
+    );
+    for path in [API, "/api/v1/queues", "/api/v1/events"] {
+        let status = get(path, &[]).await.unwrap().status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    let wrong = login("wrong").await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert!(cookies(&wrong).is_empty());
+
+    let right = login("s3cret: yes").await.unwrap();
+    assert_eq!(right.status(), StatusCode::OK);
+    let cookie = cookies(&right).remove(0);
+    let signed_in = [("cookie", cookie.as_str())];
+    assert_eq!(get(API, &signed_in).await.unwrap().status(), StatusCode::OK);
+    let session = json_body(get("/auth/session", &signed_in).await.unwrap()).await;
+    assert_eq!(
+        (&session["signed_in"], &session["user"]),
+        (&json!(true), &json!("ops"))
+    );
+
+    // Another site can make the browser send the cookie, but not the header of the page
+    let pause = |header: Option<&str>| {
+        let target = format!("t_{}", Uuid::now_v7().simple());
+        let uri = format!("/api/v1/graphpg/targets/{target}/pause");
+        let mut request = Request::post(uri).header("cookie", &cookie);
+        if let Some(name) = header {
+            request = request.header(name, "1");
+        }
+        send(request.body(Body::empty()).unwrap())
+    };
+    assert_eq!(pause(None).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let paused = pause(Some("x-graphpg-board")).await.unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+
+    // Scripts can use HTTP Basic authentication ("ops:s3cret: yes", "ops:wrong")
+    for (value, status) in [
+        ("Basic b3BzOnMzY3JldDogeWVz", StatusCode::OK),
+        ("Basic b3BzOndyb25n", StatusCode::UNAUTHORIZED),
+    ] {
+        let answer = get(API, &[("authorization", value)]).await.unwrap();
+        assert_eq!(answer.status(), status, "{value}");
+    }
+
+    let logout = send(Request::post("/auth/logout").body(Body::empty()).unwrap());
+    let logout = logout.await.unwrap();
+    assert_eq!(cookies(&logout), ["graphpg_worker_session="]);
+}
+
+#[tokio::test]
+async fn board_oauth_login() {
+    #[derive(Clone)]
+    struct Provider {
+        issuer: String,
+        key: EncodingKey,
+        jwks: serde_json::Value,
+        /// The query of the authorization request the "person" approved.
+        request: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    }
+    async fn metadata(State(p): State<Provider>) -> Json<serde_json::Value> {
+        Json(json!({
+            "issuer": p.issuer,
+            "authorization_endpoint": format!("{}/authorize", p.issuer),
+            "token_endpoint": format!("{}/token", p.issuer),
+            "jwks_uri": format!("{}/keys", p.issuer),
+        }))
+    }
+    async fn token(
+        State(p): State<Provider>,
+        headers: axum::http::HeaderMap,
+        axum::Form(form): axum::Form<HashMap<String, String>>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
+        use sha2::Digest;
+        let request = p.request.lock().unwrap().clone();
+        let digest = sha2::Sha256::digest(form["code_verifier"].as_bytes());
+        let ok = form["code"] == "good"
+            && form["redirect_uri"] == request["redirect_uri"]
+            && BASE64_URL_SAFE_NO_PAD.encode(digest) == request["code_challenge"]
+            // "board:p%3Aw": the secret is form-encoded first
+            && headers["authorization"] == "Basic Ym9hcmQ6cCUzQXc=";
+        if !ok {
+            let error = json!({ "error": "invalid_grant" });
+            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.kid = Some("k1".into());
+        let claims = json!({
+            "iss": p.issuer, "aud": ["board", "project"], "sub": "42", "email": "ana@example.com",
+            "nonce": request["nonce"], "exp": Utc::now().timestamp() + 60,
+        });
+        let id_token = jsonwebtoken::encode(&header, &claims, &p.key).unwrap();
+        Json(json!({ "id_token": id_token, "token_type": "Bearer" })).into_response()
+    }
+
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    der.extend_from_slice(&[9u8; 32]);
+    let key = EncodingKey::from_ed_der(&der);
+    let mut jwk = jsonwebtoken::jwk::Jwk::from_encoding_key(&key, Algorithm::EdDSA).unwrap();
+    jwk.common.key_id = Some("k1".into());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let provider = Provider {
+        issuer: issuer.clone(),
+        key,
+        jwks: json!({ "keys": [jwk] }),
+        request: Arc::default(),
+    };
+    let routes = Router::new()
+        .route("/.well-known/openid-configuration", get(metadata))
+        .route("/token", post(token))
+        .route(
+            "/keys",
+            get(|State(p): State<Provider>| async move { Json(p.jwks) }),
+        )
+        .with_state(provider.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await });
+
+    let pool = connect_and_setup().await;
+    let board = json!({
+        "public_url": "https://apps.example.com/jobs/",
+        "auth": { "oauth": { "issuer": issuer, "client_id": "board", "client_secret": "p:w" } },
+    });
+    let app = board_app(pool, serde_json::from_value(board).unwrap());
+    let get = |uri: String, cookie: String| {
+        let request = Request::get(uri).header("cookie", cookie);
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let location =
+        |r: &axum::response::Response| r.headers()["location"].to_str().unwrap().to_string();
+
+    let start = get("/auth/oauth".into(), String::new()).await.unwrap();
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let url = reqwest::Url::parse(&location(&start)).unwrap();
+    assert!(url.as_str().starts_with(&format!("{issuer}/authorize?")));
+    let sent: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(
+        sent["redirect_uri"],
+        "https://apps.example.com/jobs/auth/callback"
+    );
+    assert_eq!(
+        (&*sent["scope"], &*sent["code_challenge_method"]),
+        ("openid profile email", "S256")
+    );
+    *provider.request.lock().unwrap() = sent.clone();
+    let flow = cookies(&start).remove(0);
+
+    let page = "https://apps.example.com/jobs/";
+    let state = &sent["state"];
+    for (query, cookie, code) in [
+        (format!("code=good&state={state}"), "", "expired"),
+        ("code=good&state=other".into(), &*flow, "expired"),
+        ("code=good".into(), &*flow, "expired"),
+        (
+            format!("error=access_denied&state={state}"),
+            &*flow,
+            "denied",
+        ),
+        (format!("code=bad&state={state}"), &*flow, "failed"),
+    ] {
+        let answer = get(format!("/auth/callback?{query}"), cookie.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            location(&answer),
+            format!("{page}?signin={code}"),
+            "{query}"
+        );
+        assert_eq!(cookies(&answer), ["graphpg_worker_oauth="], "{query}");
+    }
+
+    let done = get(
+        format!("/auth/callback?code=good&state={state}"),
+        flow.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(location(&done), page);
+    let session = cookies(&done).pop().unwrap();
+    assert!(session.starts_with("graphpg_worker_session="));
+    let who = json_body(get("/auth/session".into(), session.clone()).await.unwrap()).await;
+    assert_eq!(
+        (&who["signed_in"], &who["user"]),
+        (&json!(true), &json!("ana@example.com"))
+    );
+    let api = "/api/v1/graphpg/overview".to_string();
+    assert_eq!(
+        get(api.clone(), session).await.unwrap().status(),
+        StatusCode::OK
+    );
+    // The cookie of a sign-in under way is not a session
+    let flow_as_session = flow.replace("_oauth=", "_session=");
+    let status = get(api, flow_as_session).await.unwrap().status();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

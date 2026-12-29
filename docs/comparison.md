@@ -69,7 +69,7 @@ A GraphQL server in front of PostgreSQL needs a schema and resolvers that transl
 | Persisted queries and allow-lists | Yes (APQ, Apollo and Code Generator manifests, allow-list) | Yes (`@grafserv/persisted`) | Yes (allow-lists) |
 | Multi-database joins | Through PostgreSQL foreign data wrappers, in one statement ([guide](foreign-data.md)) | Yes, across sources | Yes |
 | Event triggers / webhooks | Yes: captured in the change's transaction, Standard Webhooks signatures, retries and dead letter, cron schedules ([events](events.md)) | No (use a job queue) | Yes |
-| Background job worker | Companion binary `graphpg-worker` (`apalis-postgres`), SQL `enqueue` / `enqueue_many`, HTTP & SQL targets, `apalis-board` SSO ([worker](worker.md), [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Companion `graphile-worker` (in-process JS/TS handlers; [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Scheduled & one-off HTTP events (`v2` Console; remote actions in `v3` DDN) |
+| Background job worker | Companion binary `graphpg-worker` (`apalis-postgres`), SQL `enqueue` / `enqueue_many`, HTTP & SQL targets, web UI with SSO ([worker](worker.md), [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Companion `graphile-worker` (in-process JS/TS handlers; [compared below](#background-workers-graphpg-worker-graphile-worker-and-hasura)) | Scheduled & one-off HTTP events (`v2` Console; remote actions in `v3` DDN) |
 | REST endpoints | Yes ([see below](#compared-with-postgrest)) | No | Yes (REST endpoints from saved queries) |
 | Admin console / schema editor | GraphiQL and Scalar only | Ruru IDE | Full web console |
 | Live schema reload on DDL changes | Yes (`--mode dev`) | Watch mode | Console and metadata API |
@@ -304,7 +304,7 @@ PostgreSQL-backed background workers let applications enqueue durable jobs insid
 | **Rolling-deploy safety** | **Default snooze on unknown targets** (`unknown_target: snooze`) preserves retry budget | Drains / ignores unknown tasks when Worker Pro drain options are configured (otherwise fails attempts) | Unknown downstream route returns HTTP error and counts against retries |
 | **Cron & backfill** | `apalis-cron` with IANA timezones + `catch_up: latest \| none` (`schedule_state`) | Crontab with `backfillPeriod` + local timezone | UTC cron triggers (`v2`); no missed-slot backfill policy |
 | **Dead-letter replay** | **`replay(id)`** and **`replay_queue(queue, limit)`** in SQL + HTTP API | `reschedule_jobs` / `permanently_fail_jobs` helpers in SQL/JS | Manual inspect / retry in Hasura v2 Console |
-| **Dashboard & SSO** | **Built-in `apalis-board`** UI, SSE logs, bearer token / trusted header / **native OIDC JWT** (`MIT OR Apache-2.0`) | Commercial add-on (**Graphile Worker Pro**); OSS includes CLI/SQL tables only | Hasura v2 Web Console |
+| **Dashboard & SSO** | **Built-in** web UI, SSE logs, bearer token / trusted header / **native OIDC JWT** (`MIT OR Apache-2.0`) | Commercial add-on (**Graphile Worker Pro**); OSS includes CLI/SQL tables only | Hasura v2 Web Console |
 | **Metrics** | Prometheus `/metrics` (`graphpg_worker_jobs_total`, durations, queue depth, active workers) | Bring your own via Worker events / Prometheus plugin | Hasura Cloud / Enterprise metrics |
 | **License** | `MIT OR Apache-2.0` | MIT (core); commercial license for Worker Pro features | Apache-2.0 (`v2` CE); source-available (`v3` / EE) |
 
@@ -312,7 +312,7 @@ PostgreSQL-backed background workers let applications enqueue durable jobs insid
 
 - **`graphile-worker` fits better** when your team already runs Node.js/TypeScript services and wants workers to execute **in-process JavaScript functions** using existing npm libraries, Prisma/Drizzle TypeScript helpers or SDKs directly inside the worker process without HTTP calls.
 - **Hasura (`v2`) fits better** if you already manage schemas, permissions and one-off webhook events through Hasura's Console and Metadata APIs.
-- **`graphpg-worker` fits better** when you want to keep your application logic in **PostgreSQL functions or HTTP services in any language**, want `apalis-board` + OIDC SSO + Prometheus out of the box with no paid tier, and want a single small Rust binary that pairs natively with graphpg's schema and authentication conventions.
+- **`graphpg-worker` fits better** when you want to keep your application logic in **PostgreSQL functions or HTTP services in any language**, want a web UI + OIDC SSO + Prometheus out of the box with no paid tier, and want a single small Rust binary that pairs natively with graphpg's schema and authentication conventions.
 
 ## Frequently asked questions
 

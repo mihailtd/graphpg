@@ -15,7 +15,7 @@ To use another database, set `TEST_DATABASE_URL`. The tests create their own sch
 
 ## Monorepo commands
 
-The repository is a [moon](https://moonrepo.dev) workspace: Rust in `crates/graphpg`, the embedded web UIs (`crates/graphpg-ui`, built from the JS packages in `packages/`, GraphiQL in `packages/graphiql-ui`), the end-to-end suite in `e2e/` (TypeScript, with [Drizzle](https://orm.drizzle.team) owning the test schema and migrations), and the documentation website in `packages/website`. moon installs the pinned Rust and Node/pnpm toolchains (`.moon/toolchains.yml`) itself. Install moon, then from the repository root:
+The repository is a [moon](https://moonrepo.dev) workspace: Rust in `crates/graphpg`, the embedded web UIs (`crates/graphpg-ui`, built from the JS packages in `packages/`, GraphiQL in `packages/graphiql-ui` and the board of `graphpg-worker` in `packages/worker-ui`), the end-to-end suite in `e2e/` (TypeScript, with [Drizzle](https://orm.drizzle.team) owning the test schema and migrations), and the documentation website in `packages/website`. moon installs the pinned Rust and Node/pnpm toolchains (`.moon/toolchains.yml`) itself. Install moon, then from the repository root:
 
 ```bash
 pnpm install               # once: Node dependencies (git hooks are installed on the first moon run)

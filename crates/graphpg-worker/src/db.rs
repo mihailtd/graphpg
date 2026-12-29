@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -1009,6 +1009,22 @@ pub async fn last_schedule_slot(
         .bind(name)
         .fetch_optional(pool)
         .await
+}
+
+/// The last slot of every schedule that ever ran.
+pub async fn list_schedule_slots(
+    pool: &PgPool,
+    schema: &str,
+) -> Result<BTreeMap<String, DateTime<Utc>>, sqlx::Error> {
+    let sql = format!(
+        "SELECT name, last_slot FROM {}.schedule_state",
+        quote_ident(schema)
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("name"), r.get("last_slot")))
+        .collect())
 }
 
 pub async fn record_schedule_slot(

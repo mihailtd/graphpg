@@ -7,6 +7,7 @@ database:
   pool_size: 20
 
 worker:
+  role: all                     # all | board (UI and API only) | worker (jobs and schedules only)
   schema: graphpg_worker
   install: auto                 # auto | manual (`graphpg-worker sql` prints DDL)
   shutdown_grace: 30s
@@ -107,8 +108,14 @@ worker:
 board:
   # Default: enabled in `--mode dev`, disabled in `--mode prod` unless explicitly set.
   listen: 127.0.0.1:8081
-  # Optional auth for `apalis-board` and `/api/v1/graphpg/*` operational routes:
+  # Optional auth for the UI and its API:
+  # public_url: https://jobs.example.com   # BOARD_PUBLIC_URL, needed for oauth
   # auth:
+  #   password: { username: ops, password: "..." }   # or BOARD_USERNAME and BOARD_PASSWORD
+  #   oauth:                                         # or BOARD_OAUTH_ISSUER, _CLIENT_ID, _CLIENT_SECRET
+  #     issuer: https://auth.example.com
+  #     client_id: "123456"
+  #   session_secret: "..."                          # or BOARD_SESSION_SECRET (openssl rand -hex 32)
   #   bearer_token: ${BOARD_BEARER_TOKEN}
   #   trusted_header:
   #     name: x-forwarded-groups

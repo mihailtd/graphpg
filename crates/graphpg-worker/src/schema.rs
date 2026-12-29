@@ -87,6 +87,7 @@ fn worker_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
+            "role": { "type": "string", "enum": ["all", "board", "worker"], "default": "all" },
             "schema": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$", "default": "graphpg_worker" },
             "install": { "type": "string", "enum": ["auto", "manual"], "default": "auto" },
             "shutdown_grace": dur,
@@ -141,10 +142,35 @@ fn board_schema() -> Value {
         "properties": {
             "enabled": { "type": "boolean" },
             "listen": { "type": "string", "default": "127.0.0.1:8081" },
+            "public_url": { "type": "string" },
             "auth": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "password": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "username": { "type": "string" },
+                            "password": { "type": "string" }
+                        }
+                    },
+                    "oauth": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "issuer": { "type": "string" },
+                            "client_id": { "type": "string" },
+                            "client_secret": { "type": "string" },
+                            "scopes": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "default": ["openid", "profile", "email"]
+                            }
+                        }
+                    },
+                    "session_secret": { "type": "string", "minLength": 32 },
+                    "session_ttl": { "type": "string", "default": "12h" },
                     "bearer_token": { "type": "string" },
                     "trusted_header": {
                         "type": "object",

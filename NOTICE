@@ -44,5 +44,8 @@ build writes the licence notices of everything it bundles next to the bundle
   - @graphiql/plugin-explorer (https://github.com/graphql/graphiql), MIT License,
     Copyright (c) 2019-present OneGraph, Inc., GraphQL Foundation and contributors
 
+The graphpg-worker board (packages/worker-ui) bundles React and React DOM as well; its notices are
+served at /ui/worker.*.js.LEGAL.txt.
+
 The Scalar API reference, embedded through the scalar_api_reference crate:
   - Scalar (https://github.com/scalar/scalar), MIT License

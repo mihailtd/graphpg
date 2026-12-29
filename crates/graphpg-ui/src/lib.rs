@@ -1,61 +1,36 @@
-//! The web UIs of graphpg, embedded in the binary: GraphiQL for the GraphQL API and the Scalar
-//! API reference for the OpenAPI description. Both work offline and need no third-party hosts
+//! The web UIs of graphpg, embedded in the binaries: GraphiQL for the GraphQL API and the Scalar
+//! API reference for the OpenAPI description (`graphpg`), and the board of `graphpg-worker`. All work offline and need no third-party hosts
 //! (so a strict Content-Security-Policy can allow `'self'` only).
 //!
 //! GraphiQL is built from `packages/graphiql-ui` (`moon run graphiql-ui:build`) into
-//! `assets/graphiql/`, which this crate embeds. Every file is stored gzip-compressed: clients
+//! `assets/graphiql/` and the board from `packages/worker-ui` (`moon run worker-ui:build`) into
+//! `assets/worker/`, which this crate embeds. Every file is stored gzip-compressed: clients
 //! that accept gzip get the stored bytes, the rest get them inflated.
 
-#[cfg(feature = "graphiql")]
-mod graphiql {
-    use axum::extract::Path;
+/// Serves the files a UI build wrote: gzip-compressed only, with validators and cache headers.
+#[cfg(any(feature = "graphiql", feature = "worker"))]
+mod assets {
     use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
     use axum::response::{IntoResponse, Response};
-    use axum::routing::get;
-    use axum::Router;
     use flate2::read::GzDecoder;
     use rust_embed::RustEmbed;
     use std::io::Read;
 
-    /// `assets/` at compile time; absent until the UI was built (see [`unbuilt`]).
-    #[derive(RustEmbed)]
-    #[folder = "assets/"]
-    #[allow_missing = true]
-    struct Assets;
-
-    pub fn router<S>() -> Router<S>
-    where
-        S: Clone + Send + Sync + 'static,
-    {
-        Router::new()
-            .route("/graphiql", get(index_handler))
-            .route("/graphiql/", get(index_handler))
-            .route("/graphiql/{*path}", get(asset_handler))
-    }
-
-    async fn index_handler(headers: HeaderMap) -> Response {
-        serve("index.html", &headers)
-    }
-
-    async fn asset_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
-        serve(&path, &headers)
-    }
-
-    /// What the page says when the binary was built without the UI.
-    fn unbuilt() -> Response {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "The GraphiQL assets are not part of this build. Run `moon run graphiql-ui:build`, \
-             then rebuild graphpg.\n",
-        )
-            .into_response()
-    }
-
-    fn serve(path: &str, headers: &HeaderMap) -> Response {
-        let Some(file) = Assets::get(&format!("graphiql/{path}.gz")) else {
-            return if Assets::get("graphiql/index.html.gz").is_none() {
-                unbuilt()
+    /// `path` of the UI whose files `A` embeds and whose bundle is `<bundle>.<HASH>.js`.
+    pub fn serve<A: RustEmbed>(
+        bundle: &str,
+        path: &str,
+        headers: &HeaderMap,
+        unbuilt: &'static str,
+    ) -> Response {
+        let Some(file) = A::get(&format!("{path}.gz")) else {
+            return if A::get("index.html.gz").is_none() {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                    unbuilt,
+                )
+                    .into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
             };
@@ -69,7 +44,7 @@ mod graphiql {
         } else {
             format!("\"{hash}-identity\"")
         };
-        let cache_control = if is_hashed(path) {
+        let cache_control = if is_hashed(path, bundle) {
             "public, max-age=31536000, immutable"
         } else {
             "no-cache"
@@ -145,12 +120,12 @@ mod graphiql {
             .is_some_and(|v| v == "*" || v.split(',').any(|candidate| candidate.trim() == etag))
     }
 
-    /// `graphiql.<HASH>.js` and friends: the name carries a hash of the content, so the file
+    /// `<bundle>.<HASH>.js` and friends: the name carries a hash of the content, so the file
     /// never changes under its name.
-    pub(super) fn is_hashed(path: &str) -> bool {
+    pub(super) fn is_hashed(path: &str, bundle: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut parts = name.split('.');
-        parts.next() == Some("graphiql")
+        parts.next() == Some(bundle)
             && parts.next().is_some_and(|hash| {
                 hash.len() == 8
                     && hash
@@ -165,9 +140,85 @@ mod graphiql {
             Some("js" | "mjs") => "application/javascript; charset=utf-8",
             Some("css") => "text/css; charset=utf-8",
             Some("json") => "application/json; charset=utf-8",
+            Some("svg") => "image/svg+xml",
             Some("txt") => "text/plain; charset=utf-8",
             _ => "application/octet-stream",
         }
+    }
+}
+
+#[cfg(feature = "graphiql")]
+mod graphiql {
+    use crate::assets::serve;
+    use axum::extract::Path;
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use rust_embed::RustEmbed;
+
+    /// The build at compile time; absent until the UI was built (see [`UNBUILT`]).
+    #[derive(RustEmbed)]
+    #[folder = "assets/graphiql/"]
+    #[allow_missing = true]
+    struct Assets;
+
+    /// What the page says when the binary was built without the UI.
+    const UNBUILT: &str = "The GraphiQL assets are not part of this build. Run `moon run \
+                           graphiql-ui:build`, then rebuild graphpg.\n";
+
+    pub fn router<S>() -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        Router::new()
+            .route("/graphiql", get(index_handler))
+            .route("/graphiql/", get(index_handler))
+            .route("/graphiql/{*path}", get(asset_handler))
+    }
+
+    async fn index_handler(headers: HeaderMap) -> Response {
+        serve::<Assets>("graphiql", "index.html", &headers, UNBUILT)
+    }
+
+    async fn asset_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
+        serve::<Assets>("graphiql", &path, &headers, UNBUILT)
+    }
+}
+
+#[cfg(feature = "worker")]
+mod worker {
+    use crate::assets::serve;
+    use axum::extract::Path;
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use axum::routing::get;
+    use axum::Router;
+    use rust_embed::RustEmbed;
+
+    #[derive(RustEmbed)]
+    #[folder = "assets/worker/"]
+    #[allow_missing = true]
+    struct Assets;
+
+    const UNBUILT: &str = "The worker UI is not part of this build. Run `moon run \
+                           worker-ui:build`, then rebuild graphpg-worker.\n";
+
+    pub fn router<S>() -> Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+    {
+        Router::new()
+            .route("/", get(index_handler))
+            .route("/ui/{*path}", get(asset_handler))
+    }
+
+    async fn index_handler(headers: HeaderMap) -> Response {
+        serve::<Assets>("worker", "index.html", &headers, UNBUILT)
+    }
+
+    async fn asset_handler(Path(path): Path<String>, headers: HeaderMap) -> Response {
+        serve::<Assets>("worker", &path, &headers, UNBUILT)
     }
 }
 
@@ -255,6 +306,16 @@ where
     graphiql::router()
 }
 
+/// Routes of the `graphpg-worker` board: the page at `/` and its assets below `/ui/`. The page uses
+/// relative URLs only, so a proxy can serve it below a path of its own.
+#[cfg(feature = "worker")]
+pub fn worker_router<S>() -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    worker::router()
+}
+
 /// Routes of the Scalar API reference: `/scalar`, showing the OpenAPI document at
 /// `/openapi.json`.
 #[cfg(feature = "scalar")]
@@ -313,7 +374,7 @@ mod tests {
     #[cfg(feature = "graphiql")]
     mod graphiql {
         use super::*;
-        use crate::graphiql::{accepts_gzip, is_hashed};
+        use crate::assets::{accepts_gzip, is_hashed};
         use axum::http::HeaderMap;
 
         fn accept(value: &str) -> bool {
@@ -337,13 +398,13 @@ mod tests {
 
         #[test]
         fn only_content_hashed_names_are_immutable() {
-            assert!(is_hashed("graphiql.TAM6DLTY.js"));
-            assert!(is_hashed("graphiql.OSW2YSMT.css.LEGAL.txt"));
-            assert!(!is_hashed("index.html"));
-            assert!(!is_hashed("editor.worker.js"));
-            assert!(!is_hashed("graphiql.js"));
-            assert!(!is_hashed("graphiql.short.js"));
-            assert!(!is_hashed("manifest.json"));
+            assert!(is_hashed("graphiql.TAM6DLTY.js", "graphiql"));
+            assert!(is_hashed("graphiql.OSW2YSMT.css.LEGAL.txt", "graphiql"));
+            assert!(!is_hashed("index.html", "graphiql"));
+            assert!(!is_hashed("editor.worker.js", "graphiql"));
+            assert!(!is_hashed("graphiql.js", "graphiql"));
+            assert!(!is_hashed("graphiql.short.js", "graphiql"));
+            assert!(!is_hashed("manifest.json", "graphiql"));
         }
 
         #[tokio::test]
@@ -437,6 +498,27 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
             }
         }
+    }
+
+    #[cfg(feature = "worker")]
+    #[tokio::test]
+    async fn serves_the_worker_board_with_relative_urls() {
+        let app: Router = worker_router();
+        let page = get(&app, "/", &[]).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(body(page).await).unwrap();
+        assert!(html.contains("graphpg worker"), "{html}");
+        let start = html.find("src=\"ui/worker.").expect("a relative script") + 5;
+        let end = start + html[start..].find('"').unwrap();
+        let script = get(&app, &format!("/{}", &html[start..end]), &[]).await;
+        assert_eq!(script.status(), StatusCode::OK);
+        assert!(header_of(&script, header::CACHE_CONTROL).contains("immutable"));
+        let logo = get(&app, "/ui/logo.svg", &[]).await;
+        assert_eq!(header_of(&logo, header::CONTENT_TYPE), "image/svg+xml");
+        assert_eq!(
+            get(&app, "/ui/nothing.js", &[]).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[cfg(feature = "scalar")]

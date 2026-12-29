@@ -2,7 +2,7 @@
 
 `graphpg-worker` is a companion Rust binary for durable background jobs, delayed workflows, cron schedules and operational monitoring, backed by **PostgreSQL alone**. No Redis, Valkey, RabbitMQ or Node.js runtime is required.
 
-It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron` and the embedded `apalis-board` dashboard), sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
+It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`) and has a web UI of its own, sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
 
 - [Event triggers vs. graphpg-worker](#event-triggers-vs-graphpg-worker)
 - [Quick start](#quick-start)
@@ -11,7 +11,8 @@ It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgre
 - [Delivery, retries and rolling deploys](#delivery-retries-and-rolling-deploys)
 - [Cron schedules and backfill](#cron-schedules-and-backfill)
 - [Dynamic pausing and dead-letter replay](#dynamic-pausing-and-dead-letter-replay)
-- [Operations dashboard and SSO (`apalis-board`)](#operations-dashboard-and-sso-apalis-board)
+- [Several containers: `role`](#several-containers-role)
+- [Worker UI and SSO](#worker-ui-and-sso)
 - [Observability and CLI](#observability-and-cli)
 - [Configuration reference](#configuration-reference)
 
@@ -27,7 +28,7 @@ graphpg includes built-in [event triggers](events.md) (`events:` in `graphpg.yam
 | Idempotency & debouncing | Unique `(trigger_name, scheduled_for)` on crons | `job_key_mode`: `dedupe`, `replace` (debounce), `preserve_run_at` (coalesce) |
 | Cancel / reschedule | Direct SQL on `graphpg_events.event` | `cancel(queue, key)` and `reschedule(queue, key, run_at)` in SQL |
 | Dynamic pausing | — | Pause and resume per target, per queue, or per job flag without restarts |
-| Operations UI | SQL queries | Embedded `apalis-board` web UI, live SSE logs, JSON/OIDC API |
+| Operations UI | SQL queries | Embedded web UI (queues, jobs, schedules, replay, pause), live SSE logs, JSON/OIDC API |
 
 ## Quick start
 
@@ -203,20 +204,104 @@ Operators can pause delivery at three granularities without editing YAML or rest
 
 Paused jobs are snoozed by `pause_recheck_interval` (default `30s`) without consuming their `max_attempts` budget. Pauses are cached in memory for 2 seconds and invalidated immediately on HTTP API calls.
 
-## Operations dashboard and SSO (`apalis-board`)
+## Several containers: `role`
 
-`graphpg-worker` embeds `apalis-board` (the queue inspection SPA, JSON endpoints under `/api/v1/*`, and live SSE log stream at `/api/v1/events`) alongside operational endpoints under `/api/v1/graphpg`:
+One image does everything, or splits the work. `worker.role` in the configuration, or `--role` on the command line (which wins), says what a process does:
 
+| Role | UI and API | Jobs and schedules | Use it for |
+| :--- | :--- | :--- | :--- |
+| `all` (default) | when `board.enabled` | yes | one container that does everything |
+| `board` | yes | no | the container people open in a browser |
+| `worker` | no | yes | more capacity: run as many as you need |
+
+The processes only share PostgreSQL. They never call each other: without the board, jobs and schedules keep running. Give every container the same configuration file:
+
+```yaml
+# compose.yaml
+services:
+  board:
+    image: ghcr.io/mihailtd/graphpg-worker:latest
+    command: ["--mode", "prod", "--role", "board"]
+    ports: ["8081:8081"]
+  worker:
+    image: ghcr.io/mihailtd/graphpg-worker:latest
+    command: ["--mode", "prod", "--role", "worker"]
+    deploy: { replicas: 3 }
+```
+
+(Both need `DATABASE_URL` and `graphpg-worker.yaml`, as in the [quick start](#quick-start), and `board.listen: 0.0.0.0:8081` to be reachable from outside the container.)
+
+What to know when you add workers:
+
+- **Every job goes to one worker**, and [each schedule slot adds one job](#cron-schedules-and-backfill). A job whose worker crashes runs again, so targets should tolerate repeats.
+- **`concurrency` and `rate_limit` are per process.** Three workers with `max: 10, per: 1s` make up to 30 calls a second.
+- **Each process opens up to `database.pool_size` connections** (default 20). Lower it, or raise `max_connections` in PostgreSQL, before you run many.
+- **A pause reaches every worker within 2 seconds.** Jobs already running finish.
+- **A worker for some queues only** has a configuration file with just those queues and their targets.
+
+## Worker UI and SSO
+
+The UI is at `/` of `board.listen`: queues, jobs with their payload and error, schedules with their last and next run, targets, and workers. It replays failed jobs, and pauses and resumes queues and targets. Its live log shows the process that serves it, so it stays empty with the `board` role: read the logs of the workers where your containers' logs go.
+
+Schedules are read from the configuration file and cannot be edited in the UI. All URLs of the page are relative, so a proxy can serve it below a path such as `/jobs/`.
+
+The UI uses these endpoints below `/api/v1/graphpg`, which scripts can use too:
+
+- `GET /api/v1/graphpg/overview` — queues with their job counts, workers and pauses; targets; paused flags
+- `GET /api/v1/graphpg/jobs?queue=&status=&before=&limit=50` — newest first; `next` in the answer is the `before` of the next page
+- `GET /api/v1/graphpg/jobs/{id}`, `GET /api/v1/graphpg/schedules`, `GET /api/v1/graphpg/workers`
 - `POST /api/v1/graphpg/jobs/{id}/replay`
 - `POST /api/v1/graphpg/queues/{queue}/replay?limit=100`
 - `GET /api/v1/graphpg/targets/paused`, `POST /api/v1/graphpg/targets/{target}/pause`, `POST /api/v1/graphpg/targets/{target}/resume`
 - `GET /api/v1/graphpg/queues/paused`, `POST /api/v1/graphpg/queues/{queue}/pause`, `POST /api/v1/graphpg/queues/{queue}/resume`
 - `GET /api/v1/graphpg/flags/paused`, `POST /api/v1/graphpg/flags/{flag}/pause`, `POST /api/v1/graphpg/flags/{flag}/resume`
 
+The JSON API of [`apalis-board`](https://github.com/apalis-dev/apalis-board) is served under `/api/v1/*` as well, with the live log stream at `/api/v1/events`.
+
 ### Security and fail-closed startup
 
 - In `--mode dev`, `board.enabled` defaults to `true`.
-- In `--mode prod`, `board.enabled` defaults to `false`. Enabling `board.enabled: true` in `--mode prod` **refuses to start** unless `board.auth` configures at least one authentication mechanism (`bearer_token`, `trusted_header`, or `oidc`).
+- In `--mode prod`, `board.enabled` defaults to `false`. Enabling it, or the role `board`, **refuses to start** without a login: at least one of `password`, `oauth`, `bearer_token`, `trusted_header` or `oidc` below `board.auth`.
+- With `password` or `oauth`, the page itself is public and shows the sign-in form; it holds no data. All of `/api/` needs a session. With the other methods, the page is protected as well.
+
+#### Username and password
+
+Two environment variables are enough:
+
+```bash
+BOARD_USERNAME=ops
+BOARD_PASSWORD=<a long random password>
+```
+
+People sign in on the page; scripts can use HTTP Basic authentication (`curl -u ops:... https://jobs.example.com/api/v1/graphpg/overview`). After a wrong password, further attempts are slowed down to about four a second for everyone together. Serve the board over HTTPS, as the password is sent to it.
+
+#### Single sign-on with OAuth / OpenID Connect
+
+The board signs people in itself, without a proxy such as `oauth2-proxy` (authorization code flow with PKCE). It works with any OpenID Connect provider that has a discovery document and signs ID tokens with an asymmetric key: ZITADEL (tested), Keycloak, Auth0, Entra ID and others.
+
+```bash
+BOARD_PUBLIC_URL=https://jobs.example.com        # where people open the board
+BOARD_OAUTH_ISSUER=https://auth.example.com
+BOARD_OAUTH_CLIENT_ID=...
+BOARD_OAUTH_CLIENT_SECRET=...                    # leave out for a public client (PKCE only)
+```
+
+At the provider, register a web application with the redirect URI `<BOARD_PUBLIC_URL>/auth/callback`. In ZITADEL: *Project → New application → Web*, method *PKCE* (no secret) or *Code*.
+
+> **Everyone who can sign in to that client can use the board**, including its buttons: there are no roles yet. Limit who that is at the provider, in ZITADEL with *Check authorization on authentication* in the project's settings. Do not use a provider where anyone can make an account, such as Google, without such a limit.
+
+#### Sessions
+
+- A session is a signed cookie that lasts `board.auth.session_ttl` (12 hours). Signing out removes it from the browser, but does not sign out at the provider. Someone removed at the provider keeps access until their session ends.
+- Without `BOARD_SESSION_SECRET`, a restart signs everyone out. Set it (`openssl rand -hex 32`) to keep sessions, and to the same value when several `board` containers run behind one address.
+- To end all sessions at once, change the secret or the password.
+- Scripts that use a session cookie must send the header `x-graphpg-board: 1` with requests that change something.
+
+The same settings exist in the [configuration file](#configuration-reference) (`board.public_url`, `board.auth.password`, `board.auth.oauth`); the variables win. Prefer the variables for secrets: `${VAR}` in the file breaks when a value has characters that mean something in YAML.
+
+#### Other methods
+
+- **`board.auth.bearer_token`** and **`board.auth.trusted_header`** are for scripts, and for a proxy that signs people in. With `trusted_header`, only that proxy may reach `board.listen`: anyone else could send the header.
 - **`board.auth.oidc`** validates asymmetric Bearer JWTs (`RS*`, `PS*`, `ES256/384`, `EdDSA`) via OIDC discovery + JWKS caching, checks `issuer` and `audience`, and optionally enforces `required_claim` (supporting scalar strings, arrays, dot-paths, and role maps such as ZITADEL's `urn:zitadel:iam:org:project:roles`), returning `401` for invalid tokens and `403` when the claim does not match.
 
 ## Observability and CLI
@@ -234,8 +319,8 @@ Health probes and metrics are served outside `board.auth` so Kubernetes and Prom
 
 CLI commands:
 
-- `graphpg-worker [--config path] [--mode dev|prod]` — start the worker runtime and HTTP server.
-- `graphpg-worker check` — load, expand `${VAR}` / `${VAR:-default}` placeholders, validate YAML configuration, and exit.
+- `graphpg-worker [--config path] [--mode dev|prod] [--role all|board|worker]` — start the worker runtime and HTTP server.
+- `graphpg-worker check` — load, expand `${VAR}` / `${VAR:-default}` placeholders, validate YAML configuration, and exit. Pass `--mode` and `--role` to check them too.
 - `graphpg-worker sql` — print the SQL façade DDL for `worker.install: manual` migration pipelines.
 - `graphpg-worker schema` — print the Draft 2020-12 JSON Schema for editor YAML validation.
 
@@ -248,6 +333,7 @@ database:
   pool_size: 20
 
 worker:
+  role: all                     # all | board (UI and API only) | worker (jobs and schedules only)
   schema: graphpg_worker        # schema holding enqueue/cancel/replay/pause functions & tables
   install: auto                 # auto | manual (`graphpg-worker sql`)
   shutdown_grace: 30s
@@ -308,7 +394,18 @@ worker:
 board:
   enabled: true                 # defaults to true in dev, false in prod
   listen: 127.0.0.1:8081
-  auth:
+  public_url: https://jobs.example.com   # needed for oauth; BOARD_PUBLIC_URL
+  auth:                         # any of these; several can be combined
+    password:                   # BOARD_USERNAME, BOARD_PASSWORD
+      username: ops
+      password: ${BOARD_LOGIN_PASSWORD}
+    oauth:                      # BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID, BOARD_OAUTH_CLIENT_SECRET
+      issuer: https://auth.example.com
+      client_id: "123456"
+      client_secret: ${OAUTH_SECRET}     # not for public clients
+      scopes: [openid, profile, email]
+    session_secret: ${SESSION_SECRET}    # at least 32 characters; BOARD_SESSION_SECRET
+    session_ttl: 12h
     bearer_token: ${BOARD_BEARER_TOKEN}
     trusted_header:
       name: x-forwarded-groups
@@ -336,8 +433,8 @@ telemetry:
 No. `graphpg-worker` stores queues, locks, retries, dead letters, paused flags, and cron schedule state in PostgreSQL alone via `apalis-postgres`, using `FOR UPDATE SKIP LOCKED` and `LISTEN`/`NOTIFY` alongside a configurable polling interval.
 
 ### When should I use `events:` vs `graphpg-worker`?
-Use `events:` for lightweight `AFTER INSERT/UPDATE/DELETE` webhooks dispatched inline by the `graphpg` server. Use `graphpg-worker` when you want process isolation from the API server, named per-queue concurrency and rate limits, SQL function targets (`kind: sql`), debouncing/coalescing (`job_key_mode`), dynamic target/queue/flag pausing, or the embedded `apalis-board` dashboard.
+Use `events:` for lightweight `AFTER INSERT/UPDATE/DELETE` webhooks dispatched inline by the `graphpg` server. Use `graphpg-worker` when you want process isolation from the API server, named per-queue concurrency and rate limits, SQL function targets (`kind: sql`), debouncing/coalescing (`job_key_mode`), dynamic target/queue/flag pausing, or the worker UI.
 
-### Is `apalis-board` safe to expose in production?
-In `--mode prod`, `board.enabled` defaults to `false`. If you enable it in production, `graphpg-worker` refuses to start unless `board.auth` configures `bearer_token`, `trusted_header`, or asymmetric `oidc` JWT validation (with optional `required_claim` role enforcement).
+### Is the worker UI safe to expose in production?
+In `--mode prod`, `board.enabled` defaults to `false`. If you enable it in production, `graphpg-worker` refuses to start without a login: a username and password, single sign-on with an OAuth / OpenID Connect provider, or a token or proxy header ([details](#security-and-fail-closed-startup)). Serve it over HTTPS.
 

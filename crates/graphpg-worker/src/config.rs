@@ -10,7 +10,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Runtime mode controlling defaults such as whether `apalis-board` is exposed.
+/// Runtime mode controlling defaults such as whether the board is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
     Dev,
@@ -119,6 +119,34 @@ fn default_pool_size() -> u32 {
     20
 }
 
+/// What a `graphpg-worker` process does. Processes with different roles share one database, which
+/// is all they need to work together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Runs jobs and schedules, and serves the board when `board.enabled`.
+    #[default]
+    All,
+    /// Serves the board only: runs no jobs and no schedules.
+    Board,
+    /// Runs jobs and schedules only: never serves the board.
+    Worker,
+}
+
+impl Role {
+    pub fn runs_jobs(self) -> bool {
+        self != Self::Board
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Board => "board",
+            Self::Worker => "worker",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallMode {
@@ -175,6 +203,8 @@ fn default_retention_interval() -> HumanDuration {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSection {
+    #[serde(default)]
+    pub role: Role,
     #[serde(default = "default_schema")]
     pub schema: String,
     #[serde(default)]
@@ -208,6 +238,7 @@ pub struct WorkerSection {
 impl Default for WorkerSection {
     fn default() -> Self {
         Self {
+            role: Role::default(),
             schema: default_schema(),
             install: InstallMode::Auto,
             shutdown_grace: default_shutdown_grace(),
@@ -413,6 +444,9 @@ pub struct BoardConfig {
     pub enabled: Option<bool>,
     #[serde(default = "default_board_listen")]
     pub listen: String,
+    /// The board's address in a browser, such as `https://jobs.example.com`.
+    #[serde(default)]
+    pub public_url: Option<String>,
     #[serde(default)]
     pub auth: Option<BoardAuthConfig>,
 }
@@ -422,6 +456,7 @@ impl Default for BoardConfig {
         Self {
             enabled: None,
             listen: default_board_listen(),
+            public_url: None,
             auth: None,
         }
     }
@@ -431,7 +466,7 @@ fn default_board_listen() -> String {
     "127.0.0.1:8081".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardAuthConfig {
     #[serde(default)]
@@ -440,6 +475,75 @@ pub struct BoardAuthConfig {
     pub trusted_header: Option<TrustedHeaderAuth>,
     #[serde(default)]
     pub oidc: Option<OidcBoardAuth>,
+    /// Signing in on the board's own page with a username and a password.
+    #[serde(default)]
+    pub password: Option<PasswordLogin>,
+    /// Signing in with an OAuth 2.0 / OpenID Connect provider.
+    #[serde(default)]
+    pub oauth: Option<OAuthLogin>,
+    /// Signs the sessions of `password` and `oauth`. Random at each start when not set.
+    #[serde(default)]
+    pub session_secret: Option<String>,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl: HumanDuration,
+}
+
+impl Default for BoardAuthConfig {
+    fn default() -> Self {
+        Self {
+            bearer_token: None,
+            trusted_header: None,
+            oidc: None,
+            password: None,
+            oauth: None,
+            session_secret: None,
+            session_ttl: default_session_ttl(),
+        }
+    }
+}
+
+impl BoardAuthConfig {
+    /// Whether anything at all is needed to use the board.
+    pub fn is_configured(&self) -> bool {
+        self.bearer_token.is_some()
+            || self.trusted_header.is_some()
+            || self.oidc.is_some()
+            || self.password.is_some()
+            || self.oauth.is_some()
+    }
+}
+
+fn default_session_ttl() -> HumanDuration {
+    HumanDuration(Duration::from_secs(12 * 3600))
+}
+
+// The fields may be missing in YAML, as each can come from the environment; `validate` wants them.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasswordLogin {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuthLogin {
+    pub issuer: String,
+    pub client_id: String,
+    /// Not needed for a public client: PKCE is always used.
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+impl Default for OAuthLogin {
+    fn default() -> Self {
+        Self {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            scopes: ["openid", "profile", "email"].map(String::from).to_vec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -556,7 +660,32 @@ fn default_metrics_path() -> String {
 
 impl WorkerConfig {
     pub fn board_enabled(&self, mode: Mode) -> bool {
-        self.board.enabled.unwrap_or(mode == Mode::Dev)
+        match self.worker.role {
+            Role::All => self.board.enabled.unwrap_or(mode == Mode::Dev),
+            Role::Board => true,
+            Role::Worker => false,
+        }
+    }
+
+    /// Checks what depends on how the process is started (`--mode`, `--role`): a board that is
+    /// wanted and turned off, and a production board anyone could use.
+    pub fn validate_start(&self, mode: Mode) -> Result<(), String> {
+        if self.worker.role == Role::Board && self.board.enabled == Some(false) {
+            return Err("role `board` serves only the board, but board.enabled is false".into());
+        }
+        let has_auth = self
+            .board
+            .auth
+            .as_ref()
+            .is_some_and(BoardAuthConfig::is_configured);
+        if mode == Mode::Prod && self.board_enabled(mode) && !has_auth {
+            return Err(
+                "the board needs a login in --mode prod: set BOARD_USERNAME and BOARD_PASSWORD, \
+                 or configure board.auth (password, oauth, bearer_token, trusted_header or oidc)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Returns configured queues, falling back to a single `"default"` queue when none are listed.
@@ -691,7 +820,57 @@ impl WorkerConfig {
             }
         }
 
+        if let Some(url) = &self.board.public_url {
+            if !is_https_or_localhost(url) || url.contains(['?', '#']) {
+                errors.push(format!(
+                    "board.public_url `{url}` must be an https:// address (except localhost/127.0.0.1)"
+                ));
+            }
+        }
+
         if let Some(auth) = &self.board.auth {
+            if let Some(login) = &auth.password {
+                if login.username.is_empty() || login.password.is_empty() {
+                    errors.push(
+                        "board.auth.password needs a username and a password (BOARD_USERNAME, BOARD_PASSWORD)"
+                            .into(),
+                    );
+                }
+                if login.username.contains(':') {
+                    errors.push("board.auth.password.username cannot contain `:`".into());
+                }
+            }
+            if let Some(oauth) = &auth.oauth {
+                if oauth.issuer.is_empty() || oauth.client_id.is_empty() {
+                    errors.push(
+                        "board.auth.oauth needs an issuer and a client_id (BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID)"
+                            .into(),
+                    );
+                } else if !is_https_or_localhost(&oauth.issuer) {
+                    errors.push(format!(
+                        "board.auth.oauth.issuer `{}` must use https:// (except localhost/127.0.0.1)",
+                        oauth.issuer
+                    ));
+                }
+                if self.board.public_url.is_none() {
+                    errors.push(
+                        "board.auth.oauth needs board.public_url (BOARD_PUBLIC_URL), the address the provider sends people back to"
+                            .into(),
+                    );
+                }
+                if !oauth.scopes.iter().any(|scope| scope == "openid") {
+                    errors.push("board.auth.oauth.scopes must contain `openid`".into());
+                }
+            }
+            if auth.session_secret.as_ref().is_some_and(|s| s.len() < 32) {
+                errors.push(
+                    "board.auth.session_secret must have at least 32 characters (`openssl rand -hex 32`)"
+                        .into(),
+                );
+            }
+            if auth.session_ttl.0 < Duration::from_secs(60) {
+                errors.push("board.auth.session_ttl must be at least 1m".into());
+            }
             if let Some(token) = &auth.bearer_token {
                 if token.trim().is_empty() {
                     errors.push("board.auth.bearer_token cannot be empty".into());
@@ -763,9 +942,14 @@ pub fn normalize_cron(expr: &str) -> String {
 }
 
 pub fn is_https_or_localhost(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://127.0.0.1")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 pub fn is_valid_pg_ident(ident: &str) -> bool {
@@ -832,6 +1016,43 @@ fn reject_database_url(raw_yaml: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Applies the `BOARD_*` variables, which win over the file. Unlike `${VAR}` in the file, their
+/// values may hold any character, as they never pass through YAML. Empty ones count as not set.
+fn apply_board_env(board: &mut BoardConfig, lookup: impl Fn(&str) -> Option<String>) {
+    let var = |name: &str| lookup(name).filter(|value| !value.is_empty());
+    if let Some(url) = var("BOARD_PUBLIC_URL") {
+        board.public_url = Some(url);
+    }
+
+    let (username, password) = (var("BOARD_USERNAME"), var("BOARD_PASSWORD"));
+    if username.is_some() || password.is_some() {
+        let login = board
+            .auth
+            .get_or_insert_default()
+            .password
+            .get_or_insert_default();
+        login.username = username.unwrap_or(std::mem::take(&mut login.username));
+        login.password = password.unwrap_or(std::mem::take(&mut login.password));
+    }
+
+    let (issuer, client_id) = (var("BOARD_OAUTH_ISSUER"), var("BOARD_OAUTH_CLIENT_ID"));
+    let client_secret = var("BOARD_OAUTH_CLIENT_SECRET");
+    if issuer.is_some() || client_id.is_some() || client_secret.is_some() {
+        let oauth = board
+            .auth
+            .get_or_insert_default()
+            .oauth
+            .get_or_insert_default();
+        oauth.issuer = issuer.unwrap_or(std::mem::take(&mut oauth.issuer));
+        oauth.client_id = client_id.unwrap_or(std::mem::take(&mut oauth.client_id));
+        oauth.client_secret = client_secret.or(oauth.client_secret.take());
+    }
+
+    if let Some(secret) = var("BOARD_SESSION_SECRET") {
+        board.auth.get_or_insert_default().session_secret = Some(secret);
+    }
+}
+
 pub fn load_from_str(raw: &str) -> Result<WorkerConfig, ConfigError> {
     load_from_str_with_env(raw, |k| std::env::var(k).ok())
 }
@@ -840,9 +1061,10 @@ pub fn load_from_str_with_env<F>(raw: &str, lookup: F) -> Result<WorkerConfig, C
 where
     F: Fn(&str) -> Option<String>,
 {
-    let expanded = expand_env_with(raw, lookup)?;
+    let expanded = expand_env_with(raw, &lookup)?;
     reject_database_url(&expanded)?;
-    let cfg: WorkerConfig = serde_yaml::from_str(&expanded)?;
+    let mut cfg: WorkerConfig = serde_yaml::from_str(&expanded)?;
+    apply_board_env(&mut cfg.board, lookup);
     cfg.validate()
         .map_err(|errs| ConfigError::Invalid(errs.join("; ")))?;
     Ok(cfg)
@@ -860,10 +1082,7 @@ pub fn load_from_path(path: Option<&Path>) -> Result<WorkerConfig, ConfigError> 
                 let content = std::fs::read_to_string(default_path)?;
                 load_from_str(&content)
             } else {
-                let cfg = WorkerConfig::default();
-                cfg.validate()
-                    .map_err(|errs| ConfigError::Invalid(errs.join("; ")))?;
-                Ok(cfg)
+                load_from_str("{}")
             }
         }
     }
@@ -881,6 +1100,108 @@ database:
 "#;
         let err = load_from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("DATABASE_URL"), "{err}");
+    }
+
+    #[test]
+    fn board_login_comes_from_the_environment() {
+        let load = |yaml: &str, env: &[(&str, &str)]| {
+            load_from_str_with_env(yaml, |name| {
+                let found = env.iter().find(|(key, _)| *key == name)?;
+                Some(found.1.to_string())
+            })
+        };
+        let user = ("BOARD_USERNAME", "ops");
+        // Characters that would break YAML are fine
+        let cfg = load("{}", &[user, ("BOARD_PASSWORD", "a: #\"'${x}")]).unwrap();
+        let login = cfg.board.auth.as_ref().unwrap().password.as_ref().unwrap();
+        assert_eq!(
+            (login.username.as_str(), login.password.as_str()),
+            ("ops", "a: #\"'${x}")
+        );
+        let board = "worker: { role: board }";
+        assert!(load(board, &[])
+            .unwrap()
+            .validate_start(Mode::Prod)
+            .is_err());
+        let both = [user, ("BOARD_PASSWORD", "p")];
+        assert!(load(board, &both)
+            .unwrap()
+            .validate_start(Mode::Prod)
+            .is_ok());
+        // Half a login is a mistake, not an open board
+        for half in [
+            user,
+            ("BOARD_PASSWORD", "p"),
+            ("BOARD_OAUTH_CLIENT_ID", "c"),
+        ] {
+            assert!(load("{}", &[half]).is_err(), "{half:?}");
+        }
+        assert!(load("{}", &[user, ("BOARD_PASSWORD", "")]).is_err());
+
+        let oauth = [
+            ("BOARD_OAUTH_ISSUER", "https://auth.example.com"),
+            ("BOARD_OAUTH_CLIENT_ID", "c"),
+        ];
+        let err = load("{}", &oauth).unwrap_err().to_string();
+        assert!(err.contains("BOARD_PUBLIC_URL"), "{err}");
+        let url = "board: { public_url: https://jobs.example.com/x }";
+        let auth = load(url, &oauth).unwrap().board.auth.unwrap();
+        assert_eq!(auth.oauth.unwrap().scopes[0], "openid");
+        let short = "board: { auth: { session_secret: short } }";
+        assert!(load(short, &[]).is_err());
+    }
+
+    #[test]
+    fn only_localhost_may_do_without_https() {
+        for good in [
+            "https://a.example",
+            "http://localhost:8080",
+            "http://127.0.0.1/x",
+        ] {
+            assert!(is_https_or_localhost(good), "{good}");
+        }
+        for bad in [
+            "http://a.example",
+            "http://localhost.a.example",
+            "ftp://localhost",
+            "x",
+        ] {
+            assert!(!is_https_or_localhost(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn role_decides_who_serves_the_board() {
+        let load = |yaml: &str| load_from_str_with_env(yaml, |_| None).unwrap();
+        let all = load("worker: { role: all }");
+        assert_eq!(all.worker.role, WorkerConfig::default().worker.role);
+        assert!(all.board_enabled(Mode::Dev) && !all.board_enabled(Mode::Prod));
+        let board = load("worker: { role: board }");
+        assert!(board.board_enabled(Mode::Prod) && !board.worker.role.runs_jobs());
+        // A shared config can enable the board: the worker role still does not serve it
+        let worker = load("worker: { role: worker }\nboard: { enabled: true }");
+        assert!(!worker.board_enabled(Mode::Dev) && worker.worker.role.runs_jobs());
+        assert!(worker.validate_start(Mode::Prod).is_ok());
+
+        let off = load("worker: { role: board }\nboard: { enabled: false }");
+        assert!(off.validate_start(Mode::Dev).is_err());
+    }
+
+    #[test]
+    fn production_board_requires_auth() {
+        let load = |yaml: &str| load_from_str_with_env(yaml, |_| None).unwrap();
+        for open in [
+            "board: { enabled: true }",
+            "board: { enabled: true, auth: {} }",
+            "worker: { role: board }",
+        ] {
+            let cfg = load(open);
+            assert!(cfg.validate_start(Mode::Dev).is_ok(), "{open}");
+            assert!(cfg.validate_start(Mode::Prod).is_err(), "{open}");
+        }
+        let guarded = load("board: { enabled: true, auth: { bearer_token: t } }");
+        assert!(guarded.validate_start(Mode::Prod).is_ok());
+        assert!(load("{}").validate_start(Mode::Prod).is_ok());
     }
 
     #[test]

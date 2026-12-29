@@ -2,6 +2,10 @@
 language: rust
 layer: application
 
+dependsOn:
+  - graphpg-ui
+  - worker-ui
+
 fileGroups:
   sources:
     - src/**/*
@@ -13,16 +17,19 @@ fileGroups:
 tasks:
   dev:
     command: cargo run --locked --bin graphpg-worker -- --mode dev
+    deps: [worker-ui:build]
     preset: server
     options:
       runFromWorkspaceRoot: true
   build:
     command: cargo build --locked -p graphpg-worker
+    deps: [worker-ui:build]
     inputs: ["@globs(sources)"]
     outputs: [/target/debug/graphpg-worker]
   test:
     # needs PostgreSQL: TEST_DATABASE_URL, or `docker compose up -d` in the repository root
     command: cargo test --locked -p graphpg-worker
+    deps: [worker-ui:build]
     inputs: ["@globs(sources)"]
     options:
       cache: false

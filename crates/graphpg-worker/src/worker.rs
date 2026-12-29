@@ -1,5 +1,6 @@
 //! Apalis worker monitor, queue workers, cron catch-up, retention cleanup, and HTTP lifecycle.
 
+use crate::api::schedule_job_key;
 use crate::config::{normalize_cron, CatchUp, Mode, QueueConfig, RetryConfig, WorkerConfig};
 use crate::db;
 use crate::executor::{
@@ -95,6 +96,8 @@ struct CronJobContext {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("configuration error: {0}")]
+    Config(String),
     #[error("database setup error: {0}")]
     Db(#[from] db::DbError),
     #[error("failed to bind HTTP listener on `{addr}`: {source}")]
@@ -209,7 +212,7 @@ async fn enqueue_schedule_slot(
     slot: DateTime<Utc>,
     run_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let key = format!("cron:{}:{}", ctx.schedule_name, slot.to_rfc3339());
+    let key = schedule_job_key(&ctx.schedule_name, slot);
     db::enqueue_job(
         &ctx.pool,
         &ctx.schema,
@@ -319,7 +322,8 @@ async fn supervise(
     }
 }
 
-/// Runs all queue workers, cron schedulers, retention loop, and Axum board server until `shutdown` resolves.
+/// Runs what the role asks for (queue workers, cron schedulers and the retention loop; the board)
+/// and the HTTP server until `shutdown` resolves.
 pub async fn run_with_shutdown<F>(
     pool: PgPool,
     config: WorkerConfig,
@@ -330,6 +334,8 @@ pub async fn run_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    config.validate_start(mode).map_err(RuntimeError::Config)?;
+    let runs_jobs = config.worker.role.runs_jobs();
     db::setup_database(&pool, &config.worker.schema, config.worker.install).await?;
 
     let metrics = Arc::new(WorkerMetrics::new());
@@ -350,6 +356,9 @@ where
     for (queue_name, qcfg) in &queues {
         let storage = make_storage(&pool, queue_name, qcfg, &config);
         board_storages.push((queue_name.clone(), storage.clone()));
+        if !runs_jobs {
+            continue;
+        }
 
         let worker = QueueWorker {
             name: format!("graphpg-worker-{queue_name}-{instance}"),
@@ -370,7 +379,7 @@ where
     }
 
     let now = Utc::now();
-    for (sched_name, scfg) in &config.worker.schedules {
+    for (sched_name, scfg) in config.worker.schedules.iter().filter(|_| runs_jobs) {
         let target = config
             .worker
             .targets
@@ -459,14 +468,14 @@ where
             source,
         })?;
     let bound_addr = listener.local_addr()?;
-    tracing::info!(addr = %bound_addr, board_enabled, "HTTP server listening");
+    tracing::info!(addr = %bound_addr, role = config.worker.role.as_str(), board_enabled, "HTTP server listening");
 
     tokio::spawn(async move {
         shutdown.await;
         let _ = tx.send(true);
     });
 
-    if config.worker.retention.enabled {
+    if runs_jobs && config.worker.retention.enabled {
         let retention_pool = pool.clone();
         let retention_schema = config.worker.schema.clone();
         let retention_cfg = config.worker.retention.clone();

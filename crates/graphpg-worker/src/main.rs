@@ -2,7 +2,7 @@
 
 use apalis_board::axum::sse::{TracingBroadcaster, TracingSubscriber};
 use clap::{Parser, Subcommand};
-use graphpg_worker::config::{load_from_path, LogFormat, Mode, WorkerConfig};
+use graphpg_worker::config::{load_from_path, LogFormat, Mode, Role, WorkerConfig};
 use graphpg_worker::db;
 use graphpg_worker::schema;
 use graphpg_worker::worker::run_with_shutdown;
@@ -25,9 +25,14 @@ struct Cli {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
-    /// Runtime mode: `dev` enables apalis-board by default, `prod` keeps it off unless configured.
+    /// Runtime mode: `dev` enables the board by default, `prod` keeps it off unless configured.
     #[arg(long, value_enum, default_value_t = Mode::Dev, global = true)]
     mode: Mode,
+
+    /// What this process does, instead of `worker.role`: `all`, `board` (UI and API only) or
+    /// `worker` (jobs and schedules only).
+    #[arg(long, value_enum, global = true)]
+    role: Option<Role>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -48,7 +53,7 @@ async fn main() -> ExitCode {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
-    let config = match load_from_path(cli.config.as_deref()) {
+    let mut config = match load_from_path(cli.config.as_deref()) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("configuration error: {err}");
@@ -56,12 +61,20 @@ async fn main() -> ExitCode {
         }
     };
 
+    if let Some(role) = cli.role {
+        config.worker.role = role;
+    }
+
     match cli.command {
         Some(Command::Sql) => {
             print!("{}", db::render_facade_sql(&config.worker.schema));
             return ExitCode::SUCCESS;
         }
         Some(Command::Check) => {
+            if let Err(err) = config.validate_start(cli.mode) {
+                eprintln!("configuration error: {err}");
+                return ExitCode::FAILURE;
+            }
             println!("configuration OK");
             return ExitCode::SUCCESS;
         }
