@@ -1,12 +1,15 @@
 //! Apalis worker monitor, queue workers, cron catch-up, retention cleanup, and HTTP lifecycle.
 
+use crate::api::schedule_job_key;
 use crate::config::{normalize_cron, CatchUp, Mode, QueueConfig, RetryConfig, WorkerConfig};
 use crate::db;
 use crate::executor::{
     compute_backoff_delay, ExecutionError, JobEnvelope, JobExecutor, PauseCache,
 };
+use crate::logs::{self, LogReceiver};
 use crate::metrics::WorkerMetrics;
 use crate::server::{build_router, WorkerHealth};
+use apalis::layers::tracing::{DefaultMakeSpan, TraceLayer};
 use apalis::prelude::*;
 use apalis_board::axum::sse::TracingBroadcaster;
 use apalis_cron::{CronScheduler, Tick};
@@ -36,6 +39,8 @@ struct QueueRetry {
 }
 
 /// Delay before a failed worker starts again, doubled on each failure up to the maximum.
+/// How long the end of the process waits for the last logs to be stored.
+const LOG_STORE_GRACE: Duration = Duration::from_secs(5);
 const RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -71,7 +76,7 @@ impl QueueWorker {
                 })
                 .concurrency(this.config.concurrency)
                 .timeout(this.config.timeout.0)
-                .enable_tracing()
+                .layer(job_tracing())
                 .catch_panic()
         };
         match self.config.rate_limit.clone() {
@@ -95,6 +100,8 @@ struct CronJobContext {
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("configuration error: {0}")]
+    Config(String),
     #[error("database setup error: {0}")]
     Db(#[from] db::DbError),
     #[error("failed to bind HTTP listener on `{addr}`: {source}")]
@@ -122,6 +129,11 @@ pub fn make_storage(
         .heartbeat_interval(worker_cfg.worker.heartbeat_interval.0)
         .missed_heartbeats(worker_cfg.worker.missed_heartbeats);
     PostgresStorage::new(pool).with_config(pg_cfg)
+}
+
+/// Traces of jobs whose events carry the job's id at the default log level too.
+fn job_tracing() -> TraceLayer {
+    TraceLayer::new().make_span_with(DefaultMakeSpan::new().level(tracing::Level::INFO))
 }
 
 fn with_pubsub_and_poll(
@@ -209,7 +221,7 @@ async fn enqueue_schedule_slot(
     slot: DateTime<Utc>,
     run_at: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
-    let key = format!("cron:{}:{}", ctx.schedule_name, slot.to_rfc3339());
+    let key = schedule_job_key(&ctx.schedule_name, slot);
     db::enqueue_job(
         &ctx.pool,
         &ctx.schema,
@@ -319,7 +331,8 @@ async fn supervise(
     }
 }
 
-/// Runs all queue workers, cron schedulers, retention loop, and Axum board server until `shutdown` resolves.
+/// Runs what the role asks for (queue workers, cron schedulers and the retention loop; the board)
+/// and the HTTP server until `shutdown` resolves.
 pub async fn run_with_shutdown<F>(
     pool: PgPool,
     config: WorkerConfig,
@@ -330,6 +343,23 @@ pub async fn run_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    run_with_logs(pool, config, mode, broadcaster, None, shutdown).await
+}
+
+/// [`run_with_shutdown`], storing the `logs` of this process in PostgreSQL.
+pub async fn run_with_logs<F>(
+    pool: PgPool,
+    config: WorkerConfig,
+    mode: Mode,
+    broadcaster: Option<Arc<Mutex<TracingBroadcaster>>>,
+    logs: Option<LogReceiver>,
+    shutdown: F,
+) -> Result<(), RuntimeError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.validate_start(mode).map_err(RuntimeError::Config)?;
+    let runs_jobs = config.worker.role.runs_jobs();
     db::setup_database(&pool, &config.worker.schema, config.worker.install).await?;
 
     let metrics = Arc::new(WorkerMetrics::new());
@@ -346,10 +376,24 @@ where
     let grace = config.worker.shutdown_grace.0;
     let (tx, rx) = watch::channel(false);
     let mut workers = JoinSet::new();
+    // Ends after the workers, whose last events it stores
+    let (logs_tx, logs_rx) = watch::channel(false);
+    let log_store = logs.map(|logs| {
+        tokio::spawn(logs::run(
+            pool.clone(),
+            config.worker.schema.clone(),
+            config.telemetry.logs.store.clone(),
+            logs,
+            logs_rx,
+        ))
+    });
 
     for (queue_name, qcfg) in &queues {
         let storage = make_storage(&pool, queue_name, qcfg, &config);
         board_storages.push((queue_name.clone(), storage.clone()));
+        if !runs_jobs {
+            continue;
+        }
 
         let worker = QueueWorker {
             name: format!("graphpg-worker-{queue_name}-{instance}"),
@@ -370,7 +414,7 @@ where
     }
 
     let now = Utc::now();
-    for (sched_name, scfg) in &config.worker.schedules {
+    for (sched_name, scfg) in config.worker.schedules.iter().filter(|_| runs_jobs) {
         let target = config
             .worker
             .targets
@@ -459,14 +503,14 @@ where
             source,
         })?;
     let bound_addr = listener.local_addr()?;
-    tracing::info!(addr = %bound_addr, board_enabled, "HTTP server listening");
+    tracing::info!(addr = %bound_addr, role = config.worker.role.as_str(), board_enabled, "HTTP server listening");
 
     tokio::spawn(async move {
         shutdown.await;
         let _ = tx.send(true);
     });
 
-    if config.worker.retention.enabled {
+    if runs_jobs && config.worker.retention.enabled {
         let retention_pool = pool.clone();
         let retention_schema = config.worker.schema.clone();
         let retention_cfg = config.worker.retention.clone();
@@ -521,6 +565,10 @@ where
     };
 
     let (server_res, workers_res) = tokio::join!(server_fut, workers_fut);
+    let _ = logs_tx.send(true);
+    if let Some(log_store) = log_store {
+        let _ = tokio::time::timeout(LOG_STORE_GRACE, log_store).await;
+    }
     server_res?;
     workers_res.map_err(RuntimeError::Monitor)?;
     Ok(())

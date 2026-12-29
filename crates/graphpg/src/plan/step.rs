@@ -864,9 +864,27 @@ pub struct WriteNode {
     pub after: Vec<usize>,
 }
 
+impl WriteNode {
+    /// Nodes that must be written before this one.
+    pub fn dependencies(&self) -> impl Iterator<Item = usize> + '_ {
+        let kept: &[usize] = match &self.kind {
+            WriteNodeKind::DeleteOthers { keep, .. } => keep,
+            _ => &[],
+        };
+        self.refs
+            .iter()
+            .map(|r| r.node)
+            .chain(self.after.iter().copied())
+            .chain(kept.iter().copied())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum WriteNodeKind {
     Insert,
+    /// A nested `create` with `onConflict`: inserted, or the row with the same unique key
+    /// updated or left alone. `OnConflict::update` is always set.
+    Upsert(OnConflict),
     /// An existing row a relation connects to, found by key (read only).
     Lookup {
         key: Vec<WhereCondition>,
@@ -920,6 +938,13 @@ pub enum WriteNodeKind {
     Sync {
         rows: Vec<Vec<ColumnValue>>,
         key: Vec<(String, Option<String>)>,
+    },
+    /// `deleteOthers`: rows related to the parent (whose key their `refs` columns equal) are
+    /// deleted, except the rows of nodes `keep`. Junction rows for a many-to-many relation.
+    DeleteOthers {
+        keep: Vec<usize>,
+        /// `(column, sql cast, column of the kept row)` telling the kept rows apart.
+        columns: Vec<(String, Option<String>, String)>,
     },
     /// Rows related to another row, whose key columns their `refs` columns equal, are
     /// detached from it: children get NULL foreign keys, junction rows are deleted.

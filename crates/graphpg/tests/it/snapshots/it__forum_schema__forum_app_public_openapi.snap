@@ -15992,6 +15992,42 @@ expression: openapi
         "additionalProperties": false,
         "description": "Identifies a `Forum` by `id`."
       },
+      "Input.ForumOnConflict": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "PRIMARY_KEY"
+            ],
+            "description": "The unique key rows are matched by; every inserted row must set its fields."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "UPDATE",
+              "NOTHING"
+            ]
+          },
+          "update": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "ID",
+                "NAME",
+                "ARCHIVED_AT"
+              ]
+            },
+            "description": "Fields updated from the proposed row. Default: the fields it sets, apart from the key and the primary key."
+          }
+        },
+        "additionalProperties": false,
+        "description": "What an insert does when a row has the same unique key as an existing `Forum`."
+      },
       "Input.ForumToOneInput": {
         "type": "object",
         "properties": {
@@ -16016,6 +16052,17 @@ expression: openapi
               }
             ],
             "description": "A new `Forum`, created first."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.ForumOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when it has the same unique key as an existing `Forum`: update that row, or leave it, and relate to it."
           },
           "connectOrCreate": {
             "anyOf": [
@@ -16056,6 +16103,17 @@ expression: openapi
               }
             ],
             "description": "A new `Forum`, created first."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.ForumOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when it has the same unique key as an existing `Forum`: update that row, or leave it, and relate to it."
           },
           "connectOrCreate": {
             "anyOf": [
@@ -16120,6 +16178,46 @@ expression: openapi
         "additionalProperties": false,
         "description": "Identifies a `Message` by `id`."
       },
+      "Input.MessageOnConflict": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "PRIMARY_KEY"
+            ],
+            "description": "The unique key rows are matched by; every inserted row must set its fields."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "UPDATE",
+              "NOTHING"
+            ]
+          },
+          "update": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "ID",
+                "FORUM_ID",
+                "AUTHOR_ID",
+                "BODY",
+                "FEATURED",
+                "CREATED_AT",
+                "ARCHIVED_AT"
+              ]
+            },
+            "description": "Fields updated from the proposed row. Default: the fields it sets, apart from the key and the primary key."
+          }
+        },
+        "additionalProperties": false,
+        "description": "What an insert does when a row has the same unique key as an existing `Message`."
+      },
       "Input.MessageToManyInput": {
         "type": "object",
         "properties": {
@@ -16132,6 +16230,17 @@ expression: openapi
               "$ref": "#/components/schemas/Input.CreateMessageInput"
             },
             "description": "New `Message` rows, created after it."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.MessageOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when a row has the same unique key as an existing `Message`: update that row, or leave it, and relate to it."
           },
           "connect": {
             "type": [
@@ -16152,6 +16261,13 @@ expression: openapi
               "$ref": "#/components/schemas/Input.MessageConnectOrCreateInput"
             },
             "description": "Existing `Message` rows, or new ones for keys no row has."
+          },
+          "deleteOthers": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Leave only the rows this input creates, connects or updates related: its other `Message` children are deleted, other linked rows are unlinked."
           }
         },
         "additionalProperties": false,
@@ -16169,6 +16285,17 @@ expression: openapi
               "$ref": "#/components/schemas/Input.CreateMessageInput"
             },
             "description": "New `Message` rows, related to it."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.MessageOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when a row has the same unique key as an existing `Message`: update that row, or leave it, and relate to it."
           },
           "connect": {
             "type": [
@@ -16210,6 +16337,13 @@ expression: openapi
             },
             "description": "Existing `Message` rows to relate to it, or new ones for keys no row has."
           },
+          "deleteOthers": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Leave only the rows this input creates, connects or updates related: its other `Message` children are deleted, other linked rows are unlinked."
+          },
           "update": {
             "type": [
               "array",
@@ -16238,7 +16372,7 @@ expression: openapi
             "items": {
               "$ref": "#/components/schemas/Input.CreateMessageInput"
             },
-            "description": "The related `Message` rows, exactly (its own children only, one `MERGE`): rows whose key matches a child update it, the others are created, and children none matches are deleted. Every row sets the same fields."
+            "description": "The related `Message` rows, exactly (its own children only, one `MERGE`): rows whose primary or unique key matches a child update it, the others are created, and children none matches are deleted. Every row sets the same fields."
           }
         },
         "additionalProperties": false,
@@ -16419,6 +16553,44 @@ expression: openapi
         "additionalProperties": false,
         "description": "Identifies a `User` by `id`, or by `username`."
       },
+      "Input.UserOnConflict": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "enum": [
+              "PRIMARY_KEY",
+              "USERNAME"
+            ],
+            "description": "The unique key rows are matched by; every inserted row must set its fields."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "UPDATE",
+              "NOTHING"
+            ]
+          },
+          "update": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "ID",
+                "USERNAME",
+                "GRAVATAR_URL",
+                "CREATED_AT"
+              ]
+            },
+            "description": "Fields updated from the proposed row. Default: the fields it sets, apart from the key and the primary key."
+          }
+        },
+        "additionalProperties": false,
+        "description": "What an insert does when a row has the same unique key as an existing `User`."
+      },
       "Input.UserToOneInput": {
         "type": "object",
         "properties": {
@@ -16443,6 +16615,17 @@ expression: openapi
               }
             ],
             "description": "A new `User`, created first."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.UserOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when it has the same unique key as an existing `User`: update that row, or leave it, and relate to it."
           },
           "connectOrCreate": {
             "anyOf": [
@@ -16483,6 +16666,17 @@ expression: openapi
               }
             ],
             "description": "A new `User`, created first."
+          },
+          "onConflict": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Input.UserOnConflict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What `create` does when it has the same unique key as an existing `User`: update that row, or leave it, and relate to it."
           },
           "connectOrCreate": {
             "anyOf": [

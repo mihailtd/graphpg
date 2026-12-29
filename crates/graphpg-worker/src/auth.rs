@@ -1,4 +1,4 @@
-//! OIDC / JWKS JWT verification for `apalis-board` and operational endpoints.
+//! OIDC / JWKS JWT verification for the board and its API.
 
 use crate::config::{is_https_or_localhost, OidcBoardAuth, RequiredClaim};
 use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
@@ -191,6 +191,19 @@ impl OidcVerifier {
     }
 
     async fn discover(&self) -> Result<String, String> {
+        let meta = self.metadata().await?;
+        let jwks = meta
+            .get("jwks_uri")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`{}` announces no `jwks_uri`", self.issuer))?;
+        if !is_https_or_localhost(jwks) {
+            return Err(format!("discovered `jwks_uri` `{jwks}` must use https://"));
+        }
+        Ok(jwks.to_string())
+    }
+
+    /// The issuer's published metadata (OpenID Connect Discovery or RFC 8414).
+    pub(crate) async fn metadata(&self) -> Result<Value, String> {
         let issuer_trimmed = self.issuer.trim_end_matches('/');
         let parsed = reqwest::Url::parse(&self.issuer)
             .map_err(|e| format!("invalid issuer URL `{}`: {e}", self.issuer))?;
@@ -213,14 +226,7 @@ impl OidcVerifier {
             if meta.get("issuer").and_then(Value::as_str) != Some(self.issuer.as_str()) {
                 return Err(format!("`{url}` issuer does not match `{}`", self.issuer));
             }
-            let jwks = meta
-                .get("jwks_uri")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("`{url}` missing `jwks_uri`"))?;
-            if !is_https_or_localhost(jwks) {
-                return Err(format!("discovered `jwks_uri` `{jwks}` must use https://"));
-            }
-            return Ok(jwks.to_string());
+            return Ok(meta);
         }
         Err(format!(
             "failed OIDC discovery for `{}`: {}",

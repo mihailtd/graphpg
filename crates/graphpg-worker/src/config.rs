@@ -1,5 +1,6 @@
 //! Configuration loading and validation for `graphpg-worker`.
 
+use crate::jq::Program;
 use chrono_tz::Tz;
 use clap::ValueEnum;
 use cron::Schedule;
@@ -10,7 +11,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
 
-/// Runtime mode controlling defaults such as whether `apalis-board` is exposed.
+/// Runtime mode controlling defaults such as whether the board is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Mode {
     Dev,
@@ -119,6 +120,34 @@ fn default_pool_size() -> u32 {
     20
 }
 
+/// What a `graphpg-worker` process does. Processes with different roles share one database, which
+/// is all they need to work together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Runs jobs and schedules, and serves the board when `board.enabled`.
+    #[default]
+    All,
+    /// Serves the board only: runs no jobs and no schedules.
+    Board,
+    /// Runs jobs and schedules only: never serves the board.
+    Worker,
+}
+
+impl Role {
+    pub fn runs_jobs(self) -> bool {
+        self != Self::Board
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Board => "board",
+            Self::Worker => "worker",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallMode {
@@ -175,6 +204,8 @@ fn default_retention_interval() -> HumanDuration {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSection {
+    #[serde(default)]
+    pub role: Role,
     #[serde(default = "default_schema")]
     pub schema: String,
     #[serde(default)]
@@ -201,6 +232,9 @@ pub struct WorkerSection {
     pub queues: BTreeMap<String, QueueConfig>,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetConfig>,
+    /// The GraphQL APIs that `graphql` steps of workflows call, by name.
+    #[serde(default)]
+    pub graphql: BTreeMap<String, GraphqlEndpoint>,
     #[serde(default)]
     pub schedules: BTreeMap<String, ScheduleConfig>,
 }
@@ -208,6 +242,7 @@ pub struct WorkerSection {
 impl Default for WorkerSection {
     fn default() -> Self {
         Self {
+            role: Role::default(),
             schema: default_schema(),
             install: InstallMode::Auto,
             shutdown_grace: default_shutdown_grace(),
@@ -221,7 +256,23 @@ impl Default for WorkerSection {
             pause_recheck_interval: default_pause_recheck_interval(),
             queues: BTreeMap::new(),
             targets: BTreeMap::new(),
+            graphql: BTreeMap::new(),
             schedules: BTreeMap::new(),
+        }
+    }
+}
+
+impl WorkerSection {
+    /// The endpoint called `name`, or the only one there is.
+    pub fn graphql_endpoint(&self, name: Option<&str>) -> Result<&GraphqlEndpoint, String> {
+        let mut endpoints = self.graphql.values();
+        match (name, endpoints.next(), endpoints.next()) {
+            (Some(name), ..) => self
+                .graphql
+                .get(name)
+                .ok_or_else(|| format!("`{name}` is not defined in worker.graphql")),
+            (None, Some(only), None) => Ok(only),
+            _ => Err("name one of worker.graphql".into()),
         }
     }
 }
@@ -368,12 +419,198 @@ pub enum TargetConfig {
         #[serde(default)]
         pass_payload: bool,
     },
+    /// Steps that run one after the other, each with the results of those before.
+    Workflow {
+        queue: String,
+        #[serde(default)]
+        description: Option<String>,
+        steps: Vec<StepConfig>,
+        /// Whether the results of the steps stay in the database once the run succeeds.
+        #[serde(default = "default_true")]
+        keep_outputs: bool,
+    },
+}
+
+/// A step of a workflow. Its expressions are jq, on `{payload, steps, job}`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StepConfig {
+    pub name: String,
+    /// Skips the step (its result is `null`) unless this is neither `false` nor `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(flatten)]
+    pub action: StepAction,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StepAction {
+    /// Makes JSON of a text.
+    Parse { from: String, format: ParseFormat },
+    /// Makes a value of the earlier results.
+    Map { expression: String },
+    /// Runs a query or mutation at a GraphQL endpoint, such as graphpg.
+    Graphql {
+        /// Name in `worker.graphql`; not needed when there is only one.
+        #[serde(default)]
+        endpoint: Option<String>,
+        query: String,
+        #[serde(default)]
+        variables: Option<String>,
+    },
+    Http {
+        #[serde(default)]
+        method: HttpMethod,
+        /// `{name}` in the path is replaced by that of `params`.
+        url: String,
+        /// An object; what the path does not use goes to the query string.
+        #[serde(default)]
+        params: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        timeout: Option<HumanDuration>,
+    },
+    Sql {
+        statement: String,
+        /// Bound as `$1` (jsonb).
+        #[serde(default)]
+        params: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(default)]
+        statement_timeout: Option<HumanDuration>,
+        /// Whether the result is the list of rows the statement returns, instead of their number.
+        #[serde(default)]
+        rows: bool,
+    },
+    /// Adds a job for each payload.
+    Enqueue { target: String, payloads: String },
+}
+
+impl StepAction {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Parse { .. } => "parse",
+            Self::Map { .. } => "map",
+            Self::Graphql { .. } => "graphql",
+            Self::Http { .. } => "http",
+            Self::Sql { .. } => "sql",
+            Self::Enqueue { .. } => "enqueue",
+        }
+    }
+
+    /// Whether the step does more than compute a value.
+    pub fn has_effects(&self) -> bool {
+        !matches!(self, Self::Parse { .. } | Self::Map { .. })
+    }
+
+    /// The jq expressions, with the names of their fields.
+    pub fn expressions(&self) -> Vec<(&'static str, &str)> {
+        match self {
+            Self::Parse { from, .. } => vec![("from", from)],
+            Self::Map { expression } => vec![("expression", expression)],
+            Self::Graphql { variables, .. } => variables
+                .iter()
+                .map(|v| ("variables", v.as_str()))
+                .collect(),
+            Self::Http { params, body, .. } => params
+                .iter()
+                .map(|v| ("params", v.as_str()))
+                .chain(body.iter().map(|v| ("body", v.as_str())))
+                .collect(),
+            Self::Sql { params, .. } => params.iter().map(|v| ("params", v.as_str())).collect(),
+            Self::Enqueue { payloads, .. } => vec![("payloads", payloads)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum HttpMethod {
+    Get,
+    #[default]
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ParseFormat {
+    Json {},
+    Csv {
+        #[serde(default = "default_csv_delimiter")]
+        delimiter: char,
+        /// Whether the first line has the names: rows are objects, otherwise lists.
+        #[serde(default = "default_true")]
+        header: bool,
+    },
+    /// Rows split at separators, one inside the other: lists of lists.
+    Delimited {
+        /// Any line ending when missing.
+        #[serde(default)]
+        row_separator: Option<String>,
+        separators: Vec<String>,
+        /// An object of the rows by their first field, instead of a list.
+        #[serde(default)]
+        key_by_first: bool,
+    },
+    FixedWidth {
+        columns: Vec<FixedWidthColumn>,
+    },
+    Xml {
+        /// Elements that are always a list, also when there is one.
+        #[serde(default)]
+        lists: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedWidthColumn {
+    pub name: String,
+    /// Position of the first character, from 1.
+    pub start: usize,
+    pub length: usize,
+}
+
+fn default_csv_delimiter() -> char {
+    ','
+}
+
+/// A GraphQL API that workflows call.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphqlEndpoint {
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_queue_timeout")]
+    pub timeout: HumanDuration,
 }
 
 impl TargetConfig {
     pub fn queue(&self) -> &str {
         match self {
-            Self::Http { queue, .. } | Self::Sql { queue, .. } => queue,
+            Self::Http { queue, .. } | Self::Sql { queue, .. } | Self::Workflow { queue, .. } => {
+                queue
+            }
         }
     }
 }
@@ -413,6 +650,9 @@ pub struct BoardConfig {
     pub enabled: Option<bool>,
     #[serde(default = "default_board_listen")]
     pub listen: String,
+    /// The board's address in a browser, such as `https://jobs.example.com`.
+    #[serde(default)]
+    pub public_url: Option<String>,
     #[serde(default)]
     pub auth: Option<BoardAuthConfig>,
 }
@@ -422,6 +662,7 @@ impl Default for BoardConfig {
         Self {
             enabled: None,
             listen: default_board_listen(),
+            public_url: None,
             auth: None,
         }
     }
@@ -431,7 +672,7 @@ fn default_board_listen() -> String {
     "127.0.0.1:8081".into()
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardAuthConfig {
     #[serde(default)]
@@ -440,6 +681,75 @@ pub struct BoardAuthConfig {
     pub trusted_header: Option<TrustedHeaderAuth>,
     #[serde(default)]
     pub oidc: Option<OidcBoardAuth>,
+    /// Signing in on the board's own page with a username and a password.
+    #[serde(default)]
+    pub password: Option<PasswordLogin>,
+    /// Signing in with an OAuth 2.0 / OpenID Connect provider.
+    #[serde(default)]
+    pub oauth: Option<OAuthLogin>,
+    /// Signs the sessions of `password` and `oauth`. Random at each start when not set.
+    #[serde(default)]
+    pub session_secret: Option<String>,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl: HumanDuration,
+}
+
+impl Default for BoardAuthConfig {
+    fn default() -> Self {
+        Self {
+            bearer_token: None,
+            trusted_header: None,
+            oidc: None,
+            password: None,
+            oauth: None,
+            session_secret: None,
+            session_ttl: default_session_ttl(),
+        }
+    }
+}
+
+impl BoardAuthConfig {
+    /// Whether anything at all is needed to use the board.
+    pub fn is_configured(&self) -> bool {
+        self.bearer_token.is_some()
+            || self.trusted_header.is_some()
+            || self.oidc.is_some()
+            || self.password.is_some()
+            || self.oauth.is_some()
+    }
+}
+
+fn default_session_ttl() -> HumanDuration {
+    HumanDuration(Duration::from_secs(12 * 3600))
+}
+
+// The fields may be missing in YAML, as each can come from the environment; `validate` wants them.
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasswordLogin {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OAuthLogin {
+    pub issuer: String,
+    pub client_id: String,
+    /// Not needed for a public client: PKCE is always used.
+    pub client_secret: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+impl Default for OAuthLogin {
+    fn default() -> Self {
+        Self {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: None,
+            scopes: ["openid", "profile", "email"].map(String::from).to_vec(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -514,6 +824,38 @@ pub struct LogsConfig {
     pub level: String,
     #[serde(default)]
     pub format: LogFormat,
+    #[serde(default)]
+    pub store: LogStoreConfig,
+}
+
+/// The copy of the logs in PostgreSQL, which the board shows for all processes. Short-term only.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogStoreConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_log_retention")]
+    pub retention: HumanDuration,
+    /// Size of the table on disk over which the oldest hours are dropped.
+    #[serde(default = "default_log_max_size_mb")]
+    pub max_size_mb: u32,
+}
+
+impl Default for LogStoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention: default_log_retention(),
+            max_size_mb: default_log_max_size_mb(),
+        }
+    }
+}
+
+fn default_log_retention() -> HumanDuration {
+    HumanDuration(Duration::from_secs(7 * 86_400))
+}
+fn default_log_max_size_mb() -> u32 {
+    500
 }
 
 impl Default for LogsConfig {
@@ -521,6 +863,7 @@ impl Default for LogsConfig {
         Self {
             level: default_log_level(),
             format: LogFormat::Text,
+            store: LogStoreConfig::default(),
         }
     }
 }
@@ -556,7 +899,32 @@ fn default_metrics_path() -> String {
 
 impl WorkerConfig {
     pub fn board_enabled(&self, mode: Mode) -> bool {
-        self.board.enabled.unwrap_or(mode == Mode::Dev)
+        match self.worker.role {
+            Role::All => self.board.enabled.unwrap_or(mode == Mode::Dev),
+            Role::Board => true,
+            Role::Worker => false,
+        }
+    }
+
+    /// Checks what depends on how the process is started (`--mode`, `--role`): a board that is
+    /// wanted and turned off, and a production board anyone could use.
+    pub fn validate_start(&self, mode: Mode) -> Result<(), String> {
+        if self.worker.role == Role::Board && self.board.enabled == Some(false) {
+            return Err("role `board` serves only the board, but board.enabled is false".into());
+        }
+        let has_auth = self
+            .board
+            .auth
+            .as_ref()
+            .is_some_and(BoardAuthConfig::is_configured);
+        if mode == Mode::Prod && self.board_enabled(mode) && !has_auth {
+            return Err(
+                "the board needs a login in --mode prod: set BOARD_USERNAME and BOARD_PASSWORD, \
+                 or configure board.auth (password, oauth, bearer_token, trusted_header or oidc)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Returns configured queues, falling back to a single `"default"` queue when none are listed.
@@ -567,6 +935,89 @@ impl WorkerConfig {
             map
         } else {
             self.worker.queues.clone()
+        }
+    }
+
+    fn validate_steps(&self, workflow: &str, steps: &[StepConfig], errors: &mut Vec<String>) {
+        if steps.is_empty() {
+            errors.push(format!("worker.targets.{workflow}.steps cannot be empty"));
+        }
+        let mut names = std::collections::HashSet::new();
+        for step in steps {
+            let mut fail = |message: String| {
+                errors.push(format!(
+                    "worker.targets.{workflow}.steps.{}{message}",
+                    step.name
+                ));
+            };
+            if !is_valid_pg_ident(&step.name) {
+                fail(" must have a name of letters, digits and `_`".into());
+            }
+            if !names.insert(&step.name) {
+                fail(" is there twice".into());
+            }
+            let when = step.when.iter().map(|code| ("when", code.as_str()));
+            for (field, code) in when.chain(step.action.expressions()) {
+                if let Err(err) = Program::compile(code) {
+                    fail(format!(".{field}: {err}"));
+                }
+            }
+            match &step.action {
+                StepAction::Parse { format, .. } => match format {
+                    ParseFormat::Csv { delimiter, .. } if !delimiter.is_ascii() => {
+                        fail(".format.delimiter must be an ASCII character".into());
+                    }
+                    ParseFormat::Delimited {
+                        separators,
+                        row_separator,
+                        ..
+                    } if separators.is_empty()
+                        || separators.iter().chain(row_separator).any(String::is_empty) =>
+                    {
+                        fail(".format.separators must have values, none of them empty".into());
+                    }
+                    ParseFormat::FixedWidth { columns }
+                        if columns.is_empty()
+                            || columns.iter().any(|c| c.start == 0 || c.length == 0) =>
+                    {
+                        fail(
+                            ".format.columns must have columns with start and length from 1".into(),
+                        );
+                    }
+                    _ => {}
+                },
+                StepAction::Graphql { endpoint, .. } => {
+                    if let Err(err) = self.worker.graphql_endpoint(endpoint.as_deref()) {
+                        fail(format!(".endpoint: {err}"));
+                    }
+                }
+                StepAction::Http { url, .. } => {
+                    let host = url
+                        .split_once("://")
+                        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(rest));
+                    if !is_http_url(url) || host.is_none_or(|host| host.contains(['{', '}'])) {
+                        fail(".url must start with http:// or https:// and a fixed host".into());
+                    }
+                }
+                StepAction::Sql {
+                    statement, role, ..
+                } => {
+                    if statement.trim().is_empty() {
+                        fail(".statement cannot be empty".into());
+                    }
+                    if role.as_deref().is_some_and(|r| !is_valid_pg_ident(r)) {
+                        fail(".role is not a valid PostgreSQL identifier".into());
+                    }
+                }
+                StepAction::Enqueue { target, .. } => {
+                    if !self.worker.targets.contains_key(target) {
+                        fail(format!(
+                            ".target `{target}` is not defined in worker.targets"
+                        ));
+                    }
+                }
+                StepAction::Map { .. } => {}
+            }
         }
     }
 
@@ -666,6 +1117,18 @@ impl WorkerConfig {
                         errors.push(format!("worker.targets.{name}.statement cannot be empty"));
                     }
                 }
+                TargetConfig::Workflow { steps, .. } => {
+                    self.validate_steps(name, steps, &mut errors);
+                }
+            }
+        }
+
+        for (name, endpoint) in &self.worker.graphql {
+            if !is_http_url(&endpoint.url) {
+                errors.push(format!(
+                    "worker.graphql.{name}.url `{}` must start with http:// or https://",
+                    endpoint.url
+                ));
             }
         }
 
@@ -691,7 +1154,57 @@ impl WorkerConfig {
             }
         }
 
+        if let Some(url) = &self.board.public_url {
+            if !is_https_or_localhost(url) || url.contains(['?', '#']) {
+                errors.push(format!(
+                    "board.public_url `{url}` must be an https:// address (except localhost/127.0.0.1)"
+                ));
+            }
+        }
+
         if let Some(auth) = &self.board.auth {
+            if let Some(login) = &auth.password {
+                if login.username.is_empty() || login.password.is_empty() {
+                    errors.push(
+                        "board.auth.password needs a username and a password (BOARD_USERNAME, BOARD_PASSWORD)"
+                            .into(),
+                    );
+                }
+                if login.username.contains(':') {
+                    errors.push("board.auth.password.username cannot contain `:`".into());
+                }
+            }
+            if let Some(oauth) = &auth.oauth {
+                if oauth.issuer.is_empty() || oauth.client_id.is_empty() {
+                    errors.push(
+                        "board.auth.oauth needs an issuer and a client_id (BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID)"
+                            .into(),
+                    );
+                } else if !is_https_or_localhost(&oauth.issuer) {
+                    errors.push(format!(
+                        "board.auth.oauth.issuer `{}` must use https:// (except localhost/127.0.0.1)",
+                        oauth.issuer
+                    ));
+                }
+                if self.board.public_url.is_none() {
+                    errors.push(
+                        "board.auth.oauth needs board.public_url (BOARD_PUBLIC_URL), the address the provider sends people back to"
+                            .into(),
+                    );
+                }
+                if !oauth.scopes.iter().any(|scope| scope == "openid") {
+                    errors.push("board.auth.oauth.scopes must contain `openid`".into());
+                }
+            }
+            if auth.session_secret.as_ref().is_some_and(|s| s.len() < 32) {
+                errors.push(
+                    "board.auth.session_secret must have at least 32 characters (`openssl rand -hex 32`)"
+                        .into(),
+                );
+            }
+            if auth.session_ttl.0 < Duration::from_secs(60) {
+                errors.push("board.auth.session_ttl must be at least 1m".into());
+            }
             if let Some(token) = &auth.bearer_token {
                 if token.trim().is_empty() {
                     errors.push("board.auth.bearer_token cannot be empty".into());
@@ -730,6 +1243,15 @@ impl WorkerConfig {
             }
         }
 
+        let store = &self.telemetry.logs.store;
+        let hours = store.retention.0.as_secs() / 3600;
+        if !(1..=30 * 24).contains(&hours) {
+            errors.push("telemetry.logs.store.retention must be between 1h and 30d".into());
+        }
+        if store.max_size_mb < 10 {
+            errors.push("telemetry.logs.store.max_size_mb must be at least 10".into());
+        }
+
         if !self.telemetry.metrics.path.starts_with('/') {
             errors.push("telemetry.metrics.path must start with '/'".into());
         }
@@ -762,10 +1284,19 @@ pub fn normalize_cron(expr: &str) -> String {
     }
 }
 
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 pub fn is_https_or_localhost(url: &str) -> bool {
-    url.starts_with("https://")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://127.0.0.1")
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => true,
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
+        _ => false,
+    }
 }
 
 pub fn is_valid_pg_ident(ident: &str) -> bool {
@@ -832,6 +1363,43 @@ fn reject_database_url(raw_yaml: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Applies the `BOARD_*` variables, which win over the file. Unlike `${VAR}` in the file, their
+/// values may hold any character, as they never pass through YAML. Empty ones count as not set.
+fn apply_board_env(board: &mut BoardConfig, lookup: impl Fn(&str) -> Option<String>) {
+    let var = |name: &str| lookup(name).filter(|value| !value.is_empty());
+    if let Some(url) = var("BOARD_PUBLIC_URL") {
+        board.public_url = Some(url);
+    }
+
+    let (username, password) = (var("BOARD_USERNAME"), var("BOARD_PASSWORD"));
+    if username.is_some() || password.is_some() {
+        let login = board
+            .auth
+            .get_or_insert_default()
+            .password
+            .get_or_insert_default();
+        login.username = username.unwrap_or(std::mem::take(&mut login.username));
+        login.password = password.unwrap_or(std::mem::take(&mut login.password));
+    }
+
+    let (issuer, client_id) = (var("BOARD_OAUTH_ISSUER"), var("BOARD_OAUTH_CLIENT_ID"));
+    let client_secret = var("BOARD_OAUTH_CLIENT_SECRET");
+    if issuer.is_some() || client_id.is_some() || client_secret.is_some() {
+        let oauth = board
+            .auth
+            .get_or_insert_default()
+            .oauth
+            .get_or_insert_default();
+        oauth.issuer = issuer.unwrap_or(std::mem::take(&mut oauth.issuer));
+        oauth.client_id = client_id.unwrap_or(std::mem::take(&mut oauth.client_id));
+        oauth.client_secret = client_secret.or(oauth.client_secret.take());
+    }
+
+    if let Some(secret) = var("BOARD_SESSION_SECRET") {
+        board.auth.get_or_insert_default().session_secret = Some(secret);
+    }
+}
+
 pub fn load_from_str(raw: &str) -> Result<WorkerConfig, ConfigError> {
     load_from_str_with_env(raw, |k| std::env::var(k).ok())
 }
@@ -840,9 +1408,10 @@ pub fn load_from_str_with_env<F>(raw: &str, lookup: F) -> Result<WorkerConfig, C
 where
     F: Fn(&str) -> Option<String>,
 {
-    let expanded = expand_env_with(raw, lookup)?;
+    let expanded = expand_env_with(raw, &lookup)?;
     reject_database_url(&expanded)?;
-    let cfg: WorkerConfig = serde_yaml::from_str(&expanded)?;
+    let mut cfg: WorkerConfig = serde_yaml::from_str(&expanded)?;
+    apply_board_env(&mut cfg.board, lookup);
     cfg.validate()
         .map_err(|errs| ConfigError::Invalid(errs.join("; ")))?;
     Ok(cfg)
@@ -860,10 +1429,7 @@ pub fn load_from_path(path: Option<&Path>) -> Result<WorkerConfig, ConfigError> 
                 let content = std::fs::read_to_string(default_path)?;
                 load_from_str(&content)
             } else {
-                let cfg = WorkerConfig::default();
-                cfg.validate()
-                    .map_err(|errs| ConfigError::Invalid(errs.join("; ")))?;
-                Ok(cfg)
+                load_from_str("{}")
             }
         }
     }
@@ -881,6 +1447,167 @@ database:
 "#;
         let err = load_from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("DATABASE_URL"), "{err}");
+    }
+
+    #[test]
+    fn workflows_are_checked() {
+        let load = |step: &str| {
+            let yaml = format!(
+                "worker:\n  graphql: {{ api: {{ url: 'http://graphpg:8080/graphql' }} }}\n  targets:\n    w:\n      kind: workflow\n      queue: default\n      steps:\n        - {step}\n"
+            );
+            load_from_str(&yaml).map_err(|err| err.to_string())
+        };
+        for good in [
+            "{ name: a, kind: map, expression: '.payload', when: '.payload.x' }",
+            "{ name: a, kind: parse, from: '.payload', format: { type: csv, delimiter: ';' } }",
+            "{ name: a, kind: parse, from: '.payload', format: { type: json } }",
+            "{ name: a, kind: graphql, query: '{ a }' }",
+            "{ name: a, kind: http, method: GET, url: 'https://api.test/{id}', params: '{id: 1}' }",
+            "{ name: a, kind: sql, statement: 'SELECT 1', rows: true }",
+            "{ name: a, kind: enqueue, target: w, payloads: '[]' }",
+        ] {
+            let config = load(good).unwrap_or_else(|err| panic!("{good}: {err}"));
+            assert_eq!(config.worker.targets["w"].queue(), "default");
+        }
+        for (bad, message) in [
+            ("{ name: a, kind: map, expression: '.payload |' }", "jq"),
+            ("{ name: a, kind: map, expression: 'nope' }", "nope"),
+            ("{ name: a, kind: map, expression: '.', when: 'nope' }", "when"),
+            ("{ name: a, kind: map, expression: '.', extra: 1 }", "extra"),
+            ("{ name: a-b, kind: map, expression: '.' }", "name"),
+            ("{ name: a, kind: graphql, endpoint: other, query: '{ a }' }", "other"),
+            ("{ name: a, kind: http, url: 'https://{host}/' }", "host"),
+            ("{ name: a, kind: enqueue, target: x, payloads: '[]' }", "`x`"),
+            (
+                "{ name: a, kind: parse, from: '.', format: { type: delimited, separators: [''] } }",
+                "separators",
+            ),
+            (
+                "{ name: a, kind: map, expression: '.' }\n        - { name: a, kind: map, expression: '.' }",
+                "twice",
+            ),
+        ] {
+            let err = load(bad).unwrap_err();
+            assert!(err.contains(message), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn log_store_has_limits() {
+        let load =
+            |store: &str| load_from_str(&format!("telemetry: {{ logs: {{ store: {store} }} }}"));
+        let store = load("{ retention: 12h }").unwrap().telemetry.logs.store;
+        assert!(store.enabled);
+        assert_eq!(store.max_size_mb, 500);
+        for bad in [
+            "{ retention: 5m }",
+            "{ retention: 90d }",
+            "{ max_size_mb: 1 }",
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn board_login_comes_from_the_environment() {
+        let load = |yaml: &str, env: &[(&str, &str)]| {
+            load_from_str_with_env(yaml, |name| {
+                let found = env.iter().find(|(key, _)| *key == name)?;
+                Some(found.1.to_string())
+            })
+        };
+        let user = ("BOARD_USERNAME", "ops");
+        // Characters that would break YAML are fine
+        let cfg = load("{}", &[user, ("BOARD_PASSWORD", "a: #\"'${x}")]).unwrap();
+        let login = cfg.board.auth.as_ref().unwrap().password.as_ref().unwrap();
+        assert_eq!(
+            (login.username.as_str(), login.password.as_str()),
+            ("ops", "a: #\"'${x}")
+        );
+        let board = "worker: { role: board }";
+        assert!(load(board, &[])
+            .unwrap()
+            .validate_start(Mode::Prod)
+            .is_err());
+        let both = [user, ("BOARD_PASSWORD", "p")];
+        assert!(load(board, &both)
+            .unwrap()
+            .validate_start(Mode::Prod)
+            .is_ok());
+        // Half a login is a mistake, not an open board
+        for half in [
+            user,
+            ("BOARD_PASSWORD", "p"),
+            ("BOARD_OAUTH_CLIENT_ID", "c"),
+        ] {
+            assert!(load("{}", &[half]).is_err(), "{half:?}");
+        }
+        assert!(load("{}", &[user, ("BOARD_PASSWORD", "")]).is_err());
+
+        let oauth = [
+            ("BOARD_OAUTH_ISSUER", "https://auth.example.com"),
+            ("BOARD_OAUTH_CLIENT_ID", "c"),
+        ];
+        let err = load("{}", &oauth).unwrap_err().to_string();
+        assert!(err.contains("BOARD_PUBLIC_URL"), "{err}");
+        let url = "board: { public_url: https://jobs.example.com/x }";
+        let auth = load(url, &oauth).unwrap().board.auth.unwrap();
+        assert_eq!(auth.oauth.unwrap().scopes[0], "openid");
+        let short = "board: { auth: { session_secret: short } }";
+        assert!(load(short, &[]).is_err());
+    }
+
+    #[test]
+    fn only_localhost_may_do_without_https() {
+        for good in [
+            "https://a.example",
+            "http://localhost:8080",
+            "http://127.0.0.1/x",
+        ] {
+            assert!(is_https_or_localhost(good), "{good}");
+        }
+        for bad in [
+            "http://a.example",
+            "http://localhost.a.example",
+            "ftp://localhost",
+            "x",
+        ] {
+            assert!(!is_https_or_localhost(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn role_decides_who_serves_the_board() {
+        let load = |yaml: &str| load_from_str_with_env(yaml, |_| None).unwrap();
+        let all = load("worker: { role: all }");
+        assert_eq!(all.worker.role, WorkerConfig::default().worker.role);
+        assert!(all.board_enabled(Mode::Dev) && !all.board_enabled(Mode::Prod));
+        let board = load("worker: { role: board }");
+        assert!(board.board_enabled(Mode::Prod) && !board.worker.role.runs_jobs());
+        // A shared config can enable the board: the worker role still does not serve it
+        let worker = load("worker: { role: worker }\nboard: { enabled: true }");
+        assert!(!worker.board_enabled(Mode::Dev) && worker.worker.role.runs_jobs());
+        assert!(worker.validate_start(Mode::Prod).is_ok());
+
+        let off = load("worker: { role: board }\nboard: { enabled: false }");
+        assert!(off.validate_start(Mode::Dev).is_err());
+    }
+
+    #[test]
+    fn production_board_requires_auth() {
+        let load = |yaml: &str| load_from_str_with_env(yaml, |_| None).unwrap();
+        for open in [
+            "board: { enabled: true }",
+            "board: { enabled: true, auth: {} }",
+            "worker: { role: board }",
+        ] {
+            let cfg = load(open);
+            assert!(cfg.validate_start(Mode::Dev).is_ok(), "{open}");
+            assert!(cfg.validate_start(Mode::Prod).is_err(), "{open}");
+        }
+        let guarded = load("board: { enabled: true, auth: { bearer_token: t } }");
+        assert!(guarded.validate_start(Mode::Prod).is_ok());
+        assert!(load("{}").validate_start(Mode::Prod).is_ok());
     }
 
     #[test]

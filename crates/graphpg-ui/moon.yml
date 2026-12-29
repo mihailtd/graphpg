@@ -4,6 +4,7 @@ layer: library
 
 dependsOn:
   - graphiql-ui
+  - worker-ui
 
 fileGroups:
   sources:
@@ -15,25 +16,27 @@ fileGroups:
 
 tasks:
   build:
-    command: cargo build --locked -p graphpg-ui
+    command: cargo build --locked -p graphpg-ui --all-features
     deps:
       - graphiql-ui:build
+      - worker-ui:build
     inputs:
       - "@globs(sources)"
       - assets/**/*
   test:
-    command: cargo test --locked -p graphpg-ui
+    command: cargo test --locked -p graphpg-ui --all-features
     deps:
       - graphiql-ui:build
+      - worker-ui:build
     inputs:
       - "@globs(sources)"
       - assets/**/*
   typecheck:
-    command: cargo check --locked -p graphpg-ui --all-targets
+    command: cargo check --locked -p graphpg-ui --all-features --all-targets
     inputs:
       - "@globs(sources)"
   lint:
-    command: cargo clippy --locked -p graphpg-ui --all-targets -- -D warnings
+    command: cargo clippy --locked -p graphpg-ui --all-features --all-targets -- -D warnings
     inputs:
       - "@globs(sources)"
   format:

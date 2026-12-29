@@ -3,11 +3,12 @@ name = "graphpg-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The web UIs of graphpg (GraphiQL, Scalar), embedded in the binary"
+description = "The web UIs of graphpg (GraphiQL, Scalar, the worker board), embedded in the binaries"
 
 [features]
 default = ["graphiql", "scalar"]
 graphiql = ["dep:rust-embed", "dep:flate2"]
+worker = ["dep:rust-embed", "dep:flate2"]
 scalar = ["dep:scalar_api_reference", "dep:serde_json"]
 
 [dependencies]

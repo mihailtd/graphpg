@@ -4,6 +4,7 @@ projects:
   graphpg-worker: crates/graphpg-worker
   graphpg-ui: crates/graphpg-ui
   graphiql-ui: packages/graphiql-ui
+  worker-ui: packages/worker-ui
   website: packages/website
   e2e: e2e
 

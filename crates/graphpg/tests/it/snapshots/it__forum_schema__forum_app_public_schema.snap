@@ -1447,16 +1447,22 @@ input MessageKeyInput {
 input MessageToManyInput {
   """New `Message` rows, created after it."""
   create: [CreateMessageInput!]
+  """What `create` does when a row has the same unique key as an existing `Message`: update that row, or leave it, and relate to it."""
+  onConflict: MessageOnConflict
   """Existing `Message` rows."""
   connect: [MessageKeyInput!]
   """Existing `Message` rows, or new ones for keys no row has."""
   connectOrCreate: [MessageConnectOrCreateInput!]
+  """Leave only the rows this input creates, connects or updates related: its other `Message` children are deleted, other linked rows are unlinked."""
+  deleteOthers: Boolean
 }
 
 """`Message` rows to relate to, or detach from, the updated row."""
 input MessageToManyUpdateInput {
   """New `Message` rows, related to it."""
   create: [CreateMessageInput!]
+  """What `create` does when a row has the same unique key as an existing `Message`: update that row, or leave it, and relate to it."""
+  onConflict: MessageOnConflict
   """Existing `Message` rows to relate to it."""
   connect: [MessageKeyInput!]
   """Related `Message` rows to detach (a child's foreign key becomes NULL; a link is removed)."""
@@ -1465,11 +1471,13 @@ input MessageToManyUpdateInput {
   set: [MessageKeyInput!]
   """Existing `Message` rows to relate to it, or new ones for keys no row has."""
   connectOrCreate: [MessageConnectOrCreateInput!]
+  """Leave only the rows this input creates, connects or updates related: its other `Message` children are deleted, other linked rows are unlinked."""
+  deleteOthers: Boolean
   """Changes to related `Message` rows (its own children only, not linked rows)."""
   update: [MessageUpdateByKeyInput!]
   """Related `Message` rows to delete (its own children only)."""
   delete: [MessageKeyInput!]
-  """The related `Message` rows, exactly (its own children only, one `MERGE`): rows whose key matches a child update it, the others are created, and children none matches are deleted. Every row sets the same fields."""
+  """The related `Message` rows, exactly (its own children only, one `MERGE`): rows whose primary or unique key matches a child update it, the others are created, and children none matches are deleted. Every row sets the same fields."""
   sync: [CreateMessageInput!]
 }
 
@@ -1491,6 +1499,8 @@ input UserToOneInput {
   connect: UserKeyInput
   """A new `User`, created first."""
   create: CreateUserInput
+  """What `create` does when it has the same unique key as an existing `User`: update that row, or leave it, and relate to it."""
+  onConflict: UserOnConflict
   """An existing `User`, or a new one if none has the key."""
   connectOrCreate: UserConnectOrCreateInput
 }
@@ -1501,6 +1511,8 @@ input UserToOneUpdateInput {
   connect: UserKeyInput
   """A new `User`, created first."""
   create: CreateUserInput
+  """What `create` does when it has the same unique key as an existing `User`: update that row, or leave it, and relate to it."""
+  onConflict: UserOnConflict
   """An existing `User`, or a new one if none has the key."""
   connectOrCreate: UserConnectOrCreateInput
   """Changes to the `User` it refers to (which stays the same)."""
@@ -1526,6 +1538,8 @@ input ForumToOneInput {
   connect: ForumKeyInput
   """A new `Forum`, created first."""
   create: CreateForumInput
+  """What `create` does when it has the same unique key as an existing `Forum`: update that row, or leave it, and relate to it."""
+  onConflict: ForumOnConflict
   """An existing `Forum`, or a new one if none has the key."""
   connectOrCreate: ForumConnectOrCreateInput
 }
@@ -1536,6 +1550,8 @@ input ForumToOneUpdateInput {
   connect: ForumKeyInput
   """A new `Forum`, created first."""
   create: CreateForumInput
+  """What `create` does when it has the same unique key as an existing `Forum`: update that row, or leave it, and relate to it."""
+  onConflict: ForumOnConflict
   """An existing `Forum`, or a new one if none has the key."""
   connectOrCreate: ForumConnectOrCreateInput
   """Changes to the `Forum` it refers to (which stays the same)."""

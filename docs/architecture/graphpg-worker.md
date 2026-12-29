@@ -192,6 +192,8 @@ worker:
 
 ## 5. `apalis-board` Web Dashboard & SSO / Auth Model
 
+> **Since 1.7:** the page is graphpg's own (`packages/worker-ui`, embedded through `crates/graphpg-ui`), with its API in `crates/graphpg-worker/src/api.rs`; only the JSON API and log stream of `apalis-board` remain. One image runs as `all`, `board` or `worker` ([roles](../worker.md#several-containers-role)). The auth model below is unchanged.
+
 `apalis-board` (`apalis-board-api` + `apalis-board-web`) provides an embedded Celery Flower–style web console for inspecting queues, searching jobs, replaying dead letters, and streaming live worker logs.
 
 ### Network & Deployment Posture

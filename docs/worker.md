@@ -2,7 +2,7 @@
 
 `graphpg-worker` is a companion Rust binary for durable background jobs, delayed workflows, cron schedules and operational monitoring, backed by **PostgreSQL alone**. No Redis, Valkey, RabbitMQ or Node.js runtime is required.
 
-It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron` and the embedded `apalis-board` dashboard), sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
+It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`) and has a web UI of its own, sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
 
 - [Event triggers vs. graphpg-worker](#event-triggers-vs-graphpg-worker)
 - [Quick start](#quick-start)
@@ -11,7 +11,9 @@ It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgre
 - [Delivery, retries and rolling deploys](#delivery-retries-and-rolling-deploys)
 - [Cron schedules and backfill](#cron-schedules-and-backfill)
 - [Dynamic pausing and dead-letter replay](#dynamic-pausing-and-dead-letter-replay)
-- [Operations dashboard and SSO (`apalis-board`)](#operations-dashboard-and-sso-apalis-board)
+- [Workflows](#workflows)
+- [Several containers: `role`](#several-containers-role)
+- [Worker UI and SSO](#worker-ui-and-sso)
 - [Observability and CLI](#observability-and-cli)
 - [Configuration reference](#configuration-reference)
 
@@ -22,12 +24,12 @@ graphpg includes built-in [event triggers](events.md) (`events:` in `graphpg.yam
 | | Built-in `events:` | `graphpg-worker` |
 | :--- | :--- | :--- |
 | Primary trigger | Row changes (`AFTER INSERT / UPDATE / DELETE`) and cron | Explicit `graphpg_worker.enqueue()` calls, bulk batches, delayed steps and cron |
-| Execution model | Inline inside `graphpg` (HTTP webhook targets) | Dedicated binary / deployment (`http` and `sql` targets) |
+| Execution model | Inline inside `graphpg` (HTTP webhook targets) | Dedicated binary / deployment (`http` and `sql` targets, and [workflows](#workflows) of several steps) |
 | Named queues | Shared delivery pool | Per-queue concurrency, timeouts, retry curves and rate limits |
 | Idempotency & debouncing | Unique `(trigger_name, scheduled_for)` on crons | `job_key_mode`: `dedupe`, `replace` (debounce), `preserve_run_at` (coalesce) |
 | Cancel / reschedule | Direct SQL on `graphpg_events.event` | `cancel(queue, key)` and `reschedule(queue, key, run_at)` in SQL |
 | Dynamic pausing | — | Pause and resume per target, per queue, or per job flag without restarts |
-| Operations UI | SQL queries | Embedded `apalis-board` web UI, live SSE logs, JSON/OIDC API |
+| Operations UI | SQL queries | Embedded web UI (queues, jobs, schedules, workflows, replay, pause, logs of all containers), JSON/OIDC API |
 
 ## Quick start
 
@@ -203,20 +205,232 @@ Operators can pause delivery at three granularities without editing YAML or rest
 
 Paused jobs are snoozed by `pause_recheck_interval` (default `30s`) without consuming their `max_attempts` budget. Pauses are cached in memory for 2 seconds and invalidated immediately on HTTP API calls.
 
-## Operations dashboard and SSO (`apalis-board`)
+## Workflows
 
-`graphpg-worker` embeds `apalis-board` (the queue inspection SPA, JSON endpoints under `/api/v1/*`, and live SSE log stream at `/api/v1/events`) alongside operational endpoints under `/api/v1/graphpg`:
+A workflow is a target made of steps, each of which gets the results of those before it: read a message, look something up, reshape the data, save it. A run is a job, so everything on this page works for it as well: queues, retries, pauses, schedules, idempotency keys and the UI.
 
+```yaml
+worker:
+  queues:
+    imports: { concurrency: 4, timeout: 60s }
+
+  graphql:                      # the GraphQL APIs that steps call
+    graphpg:
+      url: http://graphpg:4000/graphql
+      headers: { authorization: "Bearer ${GRAPHPG_TOKEN}" }
+
+  targets:
+    import_purchase:
+      kind: workflow
+      queue: imports
+      description: Saves a purchase message with its customer and products
+      steps:
+        - name: message
+          kind: parse
+          from: .payload.text
+          format: { type: delimited, separators: ["|"], key_by_first: true }
+
+        - name: purchase
+          kind: map
+          expression: |
+            .steps.message as $m | {
+              reference: $m.ORD[0][1],
+              customer: {
+                create: { code: $m.CUS[0][1], name: $m.CUS[0][2] },
+                onConflict: { key: "CODE" }
+              },
+              purchaseLine: {
+                create: [$m.LIN[] | {
+                  position: (.[1] | tonumber),
+                  quantity: (.[3] | tonumber),
+                  product: { create: { sku: .[2] }, onConflict: { key: "SKU" } }
+                }],
+                onConflict: { key: "PRIMARY_KEY" },
+                deleteOthers: true
+              }
+            }
+
+        - name: save
+          kind: graphql
+          query: |
+            mutation ($input: CreatePurchaseInput!) {
+              createPurchase(input: $input, onConflict: { key: REFERENCE }) { purchase { id } }
+            }
+          variables: "{ input: .steps.purchase }"
+```
+
+It turns this message into one [nested upsert](graphql-api.md#nested-upserts), which can be sent any number of times:
+
+```text
+ORD|P-1001
+CUS|C-7|Ann Example
+LIN|1|SKU-1|5
+LIN|2|SKU-2|120
+```
+
+Start a run like any job, in the same transaction as your own changes if you like, or over HTTP. The answer comes once the message is stored in PostgreSQL, so a sender may then forget it:
+
+```sql
+SELECT graphpg_worker.enqueue('imports', 'import_purchase', jsonb_build_object('text', $1));
+```
+
+```bash
+curl https://jobs.example.com/api/v1/graphpg/workflows/import_purchase/run \
+  -H "authorization: Bearer $BOARD_BEARER_TOKEN" -H 'content-type: application/json' \
+  -d '{"payload": {"text": "ORD|P-1001"}, "key": "message-1"}'
+```
+
+Runs with the same `key` are one run.
+
+### Steps
+
+| `kind` | Does | Fields | Result |
+| :--- | :--- | :--- | :--- |
+| `parse` | reads a text | `from`, `format` | the text as JSON |
+| `map` | reshapes data | `expression` | the value of the expression |
+| `graphql` | runs a query or mutation of graphpg or another GraphQL API | `query`, `variables`, `endpoint` (when `worker.graphql` has several) | `data` of the answer |
+| `http` | calls an HTTP API | `method` (`POST`), `url`, `params`, `headers`, `body`, `timeout` (`30s`) | `{ status, body }` |
+| `sql` | runs a statement on the worker's database | `statement`, `params` (bound as `$1`, jsonb), `role`, `statement_timeout`, `rows` | `{ affected }`, or the list of rows with `rows: true` |
+| `enqueue` | adds a job for each item of a list | `target`, `payloads` | `{ jobs }` |
+
+`from`, `expression`, `variables`, `params`, `body`, `payloads` and `when` are [jq](https://jqlang.org/manual/) expressions, run inside the worker by [jaq](https://github.com/01mf02/jaq). Their input is:
+
+```json
+{ "payload": {}, "steps": { "message": {}, "purchase": {} }, "job": { "id": "…", "workflow": "import_purchase", "attempt": 1 } }
+```
+
+- An expression has exactly one result. Put several in a list: `[.payload.items[] | .id]`.
+- `when: .payload.items | length > 0` skips a step unless the expression is neither `false` nor `null`. The result of a skipped step is `null`.
+- `params` of `http` fills `{name}` in the path of the `url`, and what is left goes to the query string. Values are encoded.
+- For many records in one file, let one workflow parse it and `enqueue` a job for each group of records. Some hundred records in one mutation are much faster than one each.
+- The expressions cannot read environment variables, and `graphpg-worker check` finds syntax errors in them.
+
+### Formats
+
+| `format.type` | Reads | Options |
+| :--- | :--- | :--- |
+| `json` | JSON | |
+| `csv` | CSV; every row is an object, or a list with `header: false` | `delimiter` (`,`), `header` (`true`) |
+| `delimited` | rows split at separators, one inside the other, such as `["\|", "^"]`: lists of lists, with the row's name at index 0 | `separators`, `row_separator` (any line ending), `key_by_first`: an object of the rows by their first field |
+| `fixed_width` | lines with columns at fixed positions | `columns: [{ name, start, length }]`, `start` from 1 |
+| `xml` | XML: an element is an object with its children, `@attribute` and `#text`, or just its text; repeated elements are a list | `lists`: elements that are a list even when there is one |
+
+All values but those of `json` are texts: use `tonumber` in a `map` step.
+
+### Failures and repeats
+
+- A failed run follows the `retry` of its queue. Errors that would only happen again fail at once: a wrong expression or format, a refused request (`4xx`), invalid input for graphpg, a violated constraint. The database or an API being unavailable, `5xx`, `408` and `429` are tried again.
+- **A run continues where it failed.** Requests and statements that succeeded are not repeated; `parse` and `map` steps run again. So you can correct an expression in the configuration, restart the worker and replay the failed runs.
+- **A step can still happen twice**, when the worker stops between the request and storing its result. Make requests repeatable: `onConflict` in mutations, and the `idempotency-key` header (the same for every attempt) that `http` steps send. `sql` steps store their result in the transaction of the statement, and `enqueue` never adds a job twice.
+- The `timeout` of the queue is for all steps together.
+- A result, and an answer over HTTP, can have up to 10 MB.
+
+### What is stored
+
+The payload and the result of every step are in PostgreSQL, and everyone who may use the board can read them. They are deleted with the job ([retention](#configuration-reference)); with `keep_outputs: false`, the results are deleted as soon as the run succeeds. Errors in jobs and logs name the step and what went wrong. Their details, which can quote your data, are only stored with the step.
+
+Every run of a workflow uses the `headers` of its GraphQL endpoint, so graphpg sees one user for all of them. Give it a role with just the permissions the workflows need.
+
+## Several containers: `role`
+
+One image does everything, or splits the work. `worker.role` in the configuration, or `--role` on the command line (which wins), says what a process does:
+
+| Role | UI and API | Jobs and schedules | Use it for |
+| :--- | :--- | :--- | :--- |
+| `all` (default) | when `board.enabled` | yes | one container that does everything |
+| `board` | yes | no | the container people open in a browser |
+| `worker` | no | yes | more capacity: run as many as you need |
+
+The processes only share PostgreSQL. They never call each other: without the board, jobs and schedules keep running. Give every container the same configuration file:
+
+```yaml
+# compose.yaml
+services:
+  board:
+    image: ghcr.io/mihailtd/graphpg-worker:latest
+    command: ["--mode", "prod", "--role", "board"]
+    ports: ["8081:8081"]
+  worker:
+    image: ghcr.io/mihailtd/graphpg-worker:latest
+    command: ["--mode", "prod", "--role", "worker"]
+    deploy: { replicas: 3 }
+```
+
+(Both need `DATABASE_URL` and `graphpg-worker.yaml`, as in the [quick start](#quick-start), and `board.listen: 0.0.0.0:8081` to be reachable from outside the container.)
+
+What to know when you add workers:
+
+- **Every job goes to one worker**, and [each schedule slot adds one job](#cron-schedules-and-backfill). A job whose worker crashes runs again, so targets should tolerate repeats.
+- **`concurrency` and `rate_limit` are per process.** Three workers with `max: 10, per: 1s` make up to 30 calls a second.
+- **Each process opens up to `database.pool_size` connections** (default 20). Lower it, or raise `max_connections` in PostgreSQL, before you run many.
+- **A pause reaches every worker within 2 seconds.** Jobs already running finish.
+- **A worker for some queues only** has a configuration file with just those queues and their targets.
+
+## Worker UI and SSO
+
+The UI is at `/` of `board.listen`: queues, jobs with their payload and error, schedules with their last and next run, targets, and workers. It replays failed jobs, and pauses and resumes queues and targets. *Logs* shows those of [all containers](#logs-of-all-containers), and *Stepped* the [workflows](#workflows) with their runs and the result of every step.
+
+Schedules are read from the configuration file and cannot be edited in the UI. All URLs of the page are relative, so a proxy can serve it below a path such as `/jobs/`.
+
+The UI uses these endpoints below `/api/v1/graphpg`, which scripts can use too:
+
+- `GET /api/v1/graphpg/overview` — queues with their job counts, workers and pauses; targets; paused flags
+- `GET /api/v1/graphpg/jobs?queue=&status=&before=&limit=50` — newest first; `next` in the answer is the `before` of the next page
+- `GET /api/v1/graphpg/jobs/{id}`, `GET /api/v1/graphpg/schedules`, `GET /api/v1/graphpg/workers`
+- `GET /api/v1/graphpg/workflows`, `GET /api/v1/graphpg/workflows/{workflow}/runs?before=`, `POST /api/v1/graphpg/workflows/{workflow}/run` with `{ "payload": …, "key": … }`
+- `GET /api/v1/graphpg/logs?level=&job=&search=&before=&limit=200` — `level=warn` includes errors
 - `POST /api/v1/graphpg/jobs/{id}/replay`
 - `POST /api/v1/graphpg/queues/{queue}/replay?limit=100`
 - `GET /api/v1/graphpg/targets/paused`, `POST /api/v1/graphpg/targets/{target}/pause`, `POST /api/v1/graphpg/targets/{target}/resume`
 - `GET /api/v1/graphpg/queues/paused`, `POST /api/v1/graphpg/queues/{queue}/pause`, `POST /api/v1/graphpg/queues/{queue}/resume`
 - `GET /api/v1/graphpg/flags/paused`, `POST /api/v1/graphpg/flags/{flag}/pause`, `POST /api/v1/graphpg/flags/{flag}/resume`
 
+The JSON API of [`apalis-board`](https://github.com/apalis-dev/apalis-board) is served under `/api/v1/*` as well, with the live log stream at `/api/v1/events`.
+
 ### Security and fail-closed startup
 
 - In `--mode dev`, `board.enabled` defaults to `true`.
-- In `--mode prod`, `board.enabled` defaults to `false`. Enabling `board.enabled: true` in `--mode prod` **refuses to start** unless `board.auth` configures at least one authentication mechanism (`bearer_token`, `trusted_header`, or `oidc`).
+- In `--mode prod`, `board.enabled` defaults to `false`. Enabling it, or the role `board`, **refuses to start** without a login: at least one of `password`, `oauth`, `bearer_token`, `trusted_header` or `oidc` below `board.auth`.
+- With `password` or `oauth`, the page itself is public and shows the sign-in form; it holds no data. All of `/api/` needs a session. With the other methods, the page is protected as well.
+
+#### Username and password
+
+Two environment variables are enough:
+
+```bash
+BOARD_USERNAME=ops
+BOARD_PASSWORD=<a long random password>
+```
+
+People sign in on the page; scripts can use HTTP Basic authentication (`curl -u ops:... https://jobs.example.com/api/v1/graphpg/overview`). After a wrong password, further attempts are slowed down to about four a second for everyone together. Serve the board over HTTPS, as the password is sent to it.
+
+#### Single sign-on with OAuth / OpenID Connect
+
+The board signs people in itself, without a proxy such as `oauth2-proxy` (authorization code flow with PKCE). It works with any OpenID Connect provider that has a discovery document and signs ID tokens with an asymmetric key: ZITADEL (tested), Keycloak, Auth0, Entra ID and others.
+
+```bash
+BOARD_PUBLIC_URL=https://jobs.example.com        # where people open the board
+BOARD_OAUTH_ISSUER=https://auth.example.com
+BOARD_OAUTH_CLIENT_ID=...
+BOARD_OAUTH_CLIENT_SECRET=...                    # leave out for a public client (PKCE only)
+```
+
+At the provider, register a web application with the redirect URI `<BOARD_PUBLIC_URL>/auth/callback`. In ZITADEL: *Project → New application → Web*, method *PKCE* (no secret) or *Code*.
+
+> **Everyone who can sign in to that client can use the board**, including its buttons: there are no roles yet. Limit who that is at the provider, in ZITADEL with *Check authorization on authentication* in the project's settings. Do not use a provider where anyone can make an account, such as Google, without such a limit.
+
+#### Sessions
+
+- A session is a signed cookie that lasts `board.auth.session_ttl` (12 hours). Signing out removes it from the browser, but does not sign out at the provider. Someone removed at the provider keeps access until their session ends.
+- Without `BOARD_SESSION_SECRET`, a restart signs everyone out. Set it (`openssl rand -hex 32`) to keep sessions, and to the same value when several `board` containers run behind one address.
+- To end all sessions at once, change the secret or the password.
+- Scripts that use a session cookie must send the header `x-graphpg-board: 1` with requests that change something.
+
+The same settings exist in the [configuration file](#configuration-reference) (`board.public_url`, `board.auth.password`, `board.auth.oauth`); the variables win. Prefer the variables for secrets: `${VAR}` in the file breaks when a value has characters that mean something in YAML.
+
+#### Other methods
+
+- **`board.auth.bearer_token`** and **`board.auth.trusted_header`** are for scripts, and for a proxy that signs people in. With `trusted_header`, only that proxy may reach `board.listen`: anyone else could send the header.
 - **`board.auth.oidc`** validates asymmetric Bearer JWTs (`RS*`, `PS*`, `ES256/384`, `EdDSA`) via OIDC discovery + JWKS caching, checks `issuer` and `audience`, and optionally enforces `required_claim` (supporting scalar strings, arrays, dot-paths, and role maps such as ZITADEL's `urn:zitadel:iam:org:project:roles`), returning `401` for invalid tokens and `403` when the claim does not match.
 
 ## Observability and CLI
@@ -232,10 +446,30 @@ Health probes and metrics are served outside `board.auth` so Kubernetes and Prom
   - `graphpg_worker_queue_depth{queue, state}` gauge from `apalis.jobs`
   - `graphpg_worker_active_workers` gauge from `apalis.workers`: workers with a heartbeat within `heartbeat_interval * missed_heartbeats`
 
+### Logs of all containers
+
+Every process writes its logs to its output, as before, and also to the table `graphpg_worker.logs`, which the *Logs* page shows. This is for a quick look at the last days. For more, send the containers' output to a log system ([observability](observability.md)).
+
+```yaml
+telemetry:
+  logs:
+    level: info
+    store:
+      enabled: true             # default
+      retention: 7d             # 1h to 30d
+      max_size_mb: 500          # over this size, the oldest hours go first
+```
+
+PostgreSQL has no indexes that expire rows. The table has one partition for each hour instead, and once a minute a worker drops those that are too old or too much. That takes no `DELETE`, no `VACUUM` and no extension.
+
+- Logs are written in batches, once a second. If PostgreSQL is slow or away, up to 10,000 entries wait in memory and further ones are only in the output. Jobs never wait for logs.
+- They hold job ids, targets, times and errors, not payloads. An error of a `sql` or `http` target can quote a value.
+- Use the same `store` settings in all containers: each of them applies its own.
+
 CLI commands:
 
-- `graphpg-worker [--config path] [--mode dev|prod]` — start the worker runtime and HTTP server.
-- `graphpg-worker check` — load, expand `${VAR}` / `${VAR:-default}` placeholders, validate YAML configuration, and exit.
+- `graphpg-worker [--config path] [--mode dev|prod] [--role all|board|worker]` — start the worker runtime and HTTP server.
+- `graphpg-worker check` — load, expand `${VAR}` / `${VAR:-default}` placeholders, validate YAML configuration, and exit. Pass `--mode` and `--role` to check them too.
 - `graphpg-worker sql` — print the SQL façade DDL for `worker.install: manual` migration pipelines.
 - `graphpg-worker schema` — print the Draft 2020-12 JSON Schema for editor YAML validation.
 
@@ -248,6 +482,7 @@ database:
   pool_size: 20
 
 worker:
+  role: all                     # all | board (UI and API only) | worker (jobs and schedules only)
   schema: graphpg_worker        # schema holding enqueue/cancel/replay/pause functions & tables
   install: auto                 # auto | manual (`graphpg-worker sql`)
   shutdown_grace: 30s
@@ -296,6 +531,22 @@ worker:
       statement: "SELECT app.run_job($1)"
       statement_timeout: 15s    # optional SET LOCAL statement_timeout
       pass_payload: true        # binds payload as $1 (jsonb)
+    <workflow>:                 # see Workflows
+      kind: workflow
+      queue: <queue>
+      description: What it does
+      keep_outputs: true        # false deletes the results of the steps once a run succeeds
+      steps:
+        - name: <step>          # letters, digits and _
+          kind: map             # parse | map | graphql | http | sql | enqueue
+          when: .payload.ready  # optional
+          expression: .payload
+
+  graphql:                      # for graphql steps
+    <endpoint>:
+      url: http://graphpg:4000/graphql
+      headers: { authorization: "Bearer ${GRAPHPG_TOKEN}" }
+      timeout: 30s
 
   schedules:
     <name>:
@@ -308,7 +559,18 @@ worker:
 board:
   enabled: true                 # defaults to true in dev, false in prod
   listen: 127.0.0.1:8081
-  auth:
+  public_url: https://jobs.example.com   # needed for oauth; BOARD_PUBLIC_URL
+  auth:                         # any of these; several can be combined
+    password:                   # BOARD_USERNAME, BOARD_PASSWORD
+      username: ops
+      password: ${BOARD_LOGIN_PASSWORD}
+    oauth:                      # BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID, BOARD_OAUTH_CLIENT_SECRET
+      issuer: https://auth.example.com
+      client_id: "123456"
+      client_secret: ${OAUTH_SECRET}     # not for public clients
+      scopes: [openid, profile, email]
+    session_secret: ${SESSION_SECRET}    # at least 32 characters; BOARD_SESSION_SECRET
+    session_ttl: 12h
     bearer_token: ${BOARD_BEARER_TOKEN}
     trusted_header:
       name: x-forwarded-groups
@@ -325,6 +587,10 @@ telemetry:
   logs:
     level: info
     format: text                # text | json
+    store:                      # copy in PostgreSQL, for the Logs page
+      enabled: true
+      retention: 7d
+      max_size_mb: 500
   metrics:
     enabled: true
     path: /metrics
@@ -335,9 +601,12 @@ telemetry:
 ### Do I need Redis or RabbitMQ to run `graphpg-worker`?
 No. `graphpg-worker` stores queues, locks, retries, dead letters, paused flags, and cron schedule state in PostgreSQL alone via `apalis-postgres`, using `FOR UPDATE SKIP LOCKED` and `LISTEN`/`NOTIFY` alongside a configurable polling interval.
 
-### When should I use `events:` vs `graphpg-worker`?
-Use `events:` for lightweight `AFTER INSERT/UPDATE/DELETE` webhooks dispatched inline by the `graphpg` server. Use `graphpg-worker` when you want process isolation from the API server, named per-queue concurrency and rate limits, SQL function targets (`kind: sql`), debouncing/coalescing (`job_key_mode`), dynamic target/queue/flag pausing, or the embedded `apalis-board` dashboard.
+### How does `worker.install: manual` work with a restricted role?
+Run the output of `graphpg-worker sql` as the owner, again after every upgrade. The worker's role needs `USAGE` on the schemas `apalis` and `graphpg_worker`, and there `SELECT, INSERT, UPDATE, DELETE` on all tables, `USAGE` on all sequences and `EXECUTE` on all functions. It needs no right to create tables: `maintain_logs`, which adds and drops the partitions of the logs, runs as its owner.
 
-### Is `apalis-board` safe to expose in production?
-In `--mode prod`, `board.enabled` defaults to `false`. If you enable it in production, `graphpg-worker` refuses to start unless `board.auth` configures `bearer_token`, `trusted_header`, or asymmetric `oidc` JWT validation (with optional `required_claim` role enforcement).
+### When should I use `events:` vs `graphpg-worker`?
+Use `events:` for lightweight `AFTER INSERT/UPDATE/DELETE` webhooks dispatched inline by the `graphpg` server. Use `graphpg-worker` when you want process isolation from the API server, named per-queue concurrency and rate limits, SQL function targets (`kind: sql`), debouncing/coalescing (`job_key_mode`), dynamic target/queue/flag pausing, or the worker UI.
+
+### Is the worker UI safe to expose in production?
+In `--mode prod`, `board.enabled` defaults to `false`. If you enable it in production, `graphpg-worker` refuses to start without a login: a username and password, single sign-on with an OAuth / OpenID Connect provider, or a token or proxy header ([details](#security-and-fail-closed-startup)). Serve it over HTTPS.
 

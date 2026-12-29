@@ -1,22 +1,24 @@
-//! Axum HTTP server for `/health`, `/ready`, `/metrics`, `apalis-board`, and operational APIs.
+//! Axum HTTP server for `/health`, `/ready`, `/metrics`, the board (UI and APIs).
 
+use crate::api;
 use crate::auth::{OidcError, OidcVerifier};
 use crate::config::{BoardAuthConfig, WorkerConfig};
 use crate::db;
 use crate::executor::{JobEnvelope, PauseCache};
+use crate::login::{CallbackQuery, Login, PasswordError};
+use crate::logs;
 use crate::metrics::WorkerMetrics;
 use apalis_board::axum::framework::{ApiBuilder, RegisterRoute};
 use apalis_board::axum::sse::TracingBroadcaster;
-use apalis_board::axum::ui::ServeUI;
 use apalis_postgres::PostgresStorage;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use std::collections::BTreeSet;
@@ -60,17 +62,24 @@ struct ServerDeps {
     pool: PgPool,
     metrics: Arc<WorkerMetrics>,
     schema: String,
+    config: Arc<WorkerConfig>,
     pause_cache: Option<Arc<PauseCache>>,
     health: Arc<WorkerHealth>,
     /// How long after its last heartbeat a worker counts as dead.
     dead_after: Duration,
 }
 
-#[derive(Clone)]
 struct BoardAuthState {
     config: BoardAuthConfig,
     oidc: Option<Arc<OidcVerifier>>,
+    login: Option<Login>,
 }
+
+/// Sent by the board's page with every request. Other sites cannot add it (browsers ask first, and
+/// the answer is no), so they cannot act in the name of someone who is signed in.
+const PAGE_HEADER: HeaderName = HeaderName::from_static("x-graphpg-board");
+const NO_STORE: (HeaderName, HeaderValue) =
+    (header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
 #[derive(Debug, Deserialize, Default)]
 struct ReplayQueueQuery {
@@ -82,7 +91,7 @@ struct PauseBody {
     reason: Option<String>,
 }
 
-/// Builds the Axum router serving health probes, Prometheus metrics, and optionally `apalis-board` + ops APIs.
+/// Builds the Axum router serving health probes, Prometheus metrics, and optionally the board.
 #[allow(clippy::too_many_arguments)]
 pub fn build_router(
     pool: PgPool,
@@ -98,6 +107,7 @@ pub fn build_router(
         pool,
         metrics,
         schema: config.worker.schema.clone(),
+        config: Arc::new(config.clone()),
         pause_cache,
         health: worker_health,
         dead_after: config
@@ -128,6 +138,15 @@ pub fn build_router(
         }
 
         let ops_router = Router::new()
+            .route("/overview", get(overview_handler))
+            .route("/jobs", get(jobs_handler))
+            .route("/jobs/{id}", get(job_handler))
+            .route("/schedules", get(schedules_handler))
+            .route("/workers", get(workers_handler))
+            .route("/logs", get(logs_handler))
+            .route("/workflows", get(workflows_handler))
+            .route("/workflows/{workflow}/runs", get(workflow_runs_handler))
+            .route("/workflows/{workflow}/run", post(run_workflow_handler))
             .route("/jobs/{id}/replay", post(replay_job_handler))
             .route("/queues/{queue}/replay", post(replay_queue_handler))
             .route("/targets/paused", get(list_paused_targets_handler))
@@ -143,19 +162,31 @@ pub fn build_router(
 
         let mut board_router = Router::new()
             .nest("/api/v1/graphpg", ops_router)
-            .nest("/api/v1", api_router)
-            .fallback_service(ServeUI::new());
+            .nest("/api/v1", api_router);
+        let mut page_router = Router::new().merge(graphpg_ui::worker_router());
 
-        if let Some(auth) = config.board.auth.clone() {
-            if auth.bearer_token.is_some() || auth.trusted_header.is_some() || auth.oidc.is_some() {
+        match config.board.auth.clone().filter(|a| a.is_configured()) {
+            Some(auth) => {
                 let oidc = auth.oidc.clone().map(|c| Arc::new(OidcVerifier::new(c)));
-                let auth_state = Arc::new(BoardAuthState { config: auth, oidc });
-                board_router = board_router.layer(middleware::from_fn_with_state(
-                    auth_state,
-                    board_auth_middleware,
-                ));
+                let state = Arc::new(BoardAuthState {
+                    config: auth,
+                    oidc,
+                    login: Login::new(&config.board),
+                });
+                let protect = middleware::from_fn_with_state(state.clone(), board_auth_middleware);
+                board_router = board_router.layer(protect.clone());
+                page_router = if state.login.is_some() {
+                    // The page holds no data, and people need it to sign in
+                    page_router.merge(login_router(state))
+                } else {
+                    page_router
+                        .route("/auth/session", get(open_session_handler))
+                        .layer(protect)
+                };
             }
+            None => page_router = page_router.route("/auth/session", get(open_session_handler)),
         }
+        board_router = board_router.merge(page_router);
 
         router = router.merge(board_router);
     }
@@ -203,6 +234,88 @@ async fn metrics_handler(State(deps): State<ServerDeps>) -> Response {
         )
         .body(Body::from(body))
         .expect("valid metrics response")
+}
+
+/// `body` as JSON, or a 500 with the database's error.
+fn json_or_error<T: Serialize>(body: Result<T, sqlx::Error>) -> Response {
+    match body {
+        Ok(body) => Json(body).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn overview_handler(State(deps): State<ServerDeps>) -> Response {
+    json_or_error(api::overview(&deps.pool, &deps.config, deps.dead_after).await)
+}
+
+async fn jobs_handler(
+    Query(query): Query<api::JobsQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    json_or_error(api::jobs(&deps.pool, &query).await)
+}
+
+async fn job_handler(Path(id): Path<String>, State(deps): State<ServerDeps>) -> Response {
+    match api::job_by_id(&deps.pool, &deps.schema, &id).await {
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "job not found" })),
+        )
+            .into_response(),
+        job => json_or_error(job),
+    }
+}
+
+async fn schedules_handler(State(deps): State<ServerDeps>) -> Response {
+    json_or_error(api::schedules(&deps.pool, &deps.config).await)
+}
+
+async fn workers_handler(State(deps): State<ServerDeps>) -> Response {
+    json_or_error(api::workers(&deps.pool, deps.dead_after).await)
+}
+
+async fn logs_handler(
+    Query(query): Query<logs::LogsQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    json_or_error(logs::list(&deps.pool, &deps.schema, &query).await)
+}
+
+async fn workflows_handler(State(deps): State<ServerDeps>) -> Response {
+    json_or_error(api::workflows(&deps.pool, &deps.config).await)
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct BeforeQuery {
+    before: Option<String>,
+}
+
+async fn workflow_runs_handler(
+    Path(workflow): Path<String>,
+    Query(query): Query<BeforeQuery>,
+    State(deps): State<ServerDeps>,
+) -> Response {
+    let before = query.before.as_deref();
+    json_or_error(api::workflow_runs(&deps.pool, &deps.schema, &workflow, before).await)
+}
+
+async fn run_workflow_handler(
+    Path(workflow): Path<String>,
+    State(deps): State<ServerDeps>,
+    Json(run): Json<api::RunWorkflow>,
+) -> Response {
+    match api::run_workflow(&deps.pool, &deps.config, &workflow, &run).await {
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workflow not found" })),
+        )
+            .into_response(),
+        id => json_or_error(id.map(|id| json!({ "id": id }))),
+    }
 }
 
 async fn replay_job_handler(
@@ -402,12 +515,129 @@ async fn resume_flag_handler(
     }
 }
 
+fn login_router(state: Arc<BoardAuthState>) -> Router {
+    Router::new()
+        .route("/auth/session", get(session_handler))
+        .route("/auth/login", post(login_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/auth/oauth", get(oauth_start_handler))
+        .route("/auth/callback", get(oauth_callback_handler))
+        .with_state(state)
+}
+
+/// For boards without a login of their own: whoever gets this answer may use the board.
+async fn open_session_handler() -> impl IntoResponse {
+    ([NO_STORE], Json(json!({ "signed_in": true })))
+}
+
+/// Whether the browser may use the board, and how to sign in.
+async fn session_handler(
+    State(auth): State<Arc<BoardAuthState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let login = auth.login.as_ref();
+    let body = json!({
+        "signed_in": authorize(&auth, &Method::GET, &headers).await.is_ok(),
+        "user": login.and_then(|l| l.session_user(&headers)),
+        "password": login.is_some_and(Login::has_password),
+        "oauth": login.is_some_and(Login::has_oauth),
+    });
+    ([NO_STORE], Json(body))
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+async fn login_handler(
+    State(auth): State<Arc<BoardAuthState>>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    let Some(login) = &auth.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match login.check_password(&body.username, &body.password).await {
+        Ok(()) => {
+            tracing::info!(user = %body.username, "signed in to the board");
+            let cookie = login.start_session(&body.username, &headers);
+            let headers = [NO_STORE, (header::SET_COOKIE, cookie)];
+            (headers, Json(json!({ "signed_in": true }))).into_response()
+        }
+        Err(PasswordError::Wrong) => {
+            // Without the name that was tried: people type their password there by accident
+            tracing::warn!("a sign-in to the board had a wrong username or password");
+            let body = json!({ "error": "Wrong username or password." });
+            (StatusCode::UNAUTHORIZED, [NO_STORE], Json(body)).into_response()
+        }
+        Err(PasswordError::Busy) => {
+            let body = json!({ "error": "Too many attempts. Try again in a few seconds." });
+            (StatusCode::TOO_MANY_REQUESTS, [NO_STORE], Json(body)).into_response()
+        }
+    }
+}
+
+async fn logout_handler(State(auth): State<Arc<BoardAuthState>>, headers: HeaderMap) -> Response {
+    let Some(login) = &auth.login else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cookie = login.end_session(&headers);
+    let headers = [NO_STORE, (header::SET_COOKIE, cookie)];
+    (headers, Json(json!({ "signed_in": false }))).into_response()
+}
+
+async fn oauth_start_handler(
+    State(auth): State<Arc<BoardAuthState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(login) = auth.login.as_ref().filter(|l| l.has_oauth()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match login.start_oauth(&headers).await {
+        Ok((url, cookie)) => {
+            let headers = [NO_STORE, (header::SET_COOKIE, cookie)];
+            (headers, Redirect::to(&url)).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, "could not start a sign-in with the OAuth provider");
+            let page = format!("{}?signin={}", login.page_url(), err.code());
+            ([NO_STORE], Redirect::to(&page)).into_response()
+        }
+    }
+}
+
+async fn oauth_callback_handler(
+    State(auth): State<Arc<BoardAuthState>>,
+    Query(query): Query<CallbackQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(login) = auth.login.as_ref().filter(|l| l.has_oauth()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = (header::SET_COOKIE, login.end_oauth(&headers));
+    match login.finish_oauth(&query, &headers).await {
+        Ok(user) => {
+            tracing::info!(%user, "signed in to the board with OAuth");
+            let session = (header::SET_COOKIE, login.start_session(&user, &headers));
+            let headers = AppendHeaders([NO_STORE, done, session]);
+            (headers, Redirect::to(&login.page_url())).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(error = ?err, "a sign-in with the OAuth provider failed");
+            let page = format!("{}?signin={}", login.page_url(), err.code());
+            (AppendHeaders([NO_STORE, done]), Redirect::to(&page)).into_response()
+        }
+    }
+}
+
 async fn board_auth_middleware(
     State(auth): State<Arc<BoardAuthState>>,
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    match authorize(&auth, req.headers()).await {
+    match authorize(&auth, req.method(), req.headers()).await {
         Ok(()) => next.run(req).await,
         Err(AuthFailure::Forbidden(msg)) => Response::builder()
             .status(StatusCode::FORBIDDEN)
@@ -417,6 +647,7 @@ async fn board_auth_middleware(
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .body(Body::from(msg))
             .expect("valid 503 response"),
+        Err(AuthFailure::Busy) => StatusCode::TOO_MANY_REQUESTS.into_response(),
         Err(AuthFailure::Unauthorized) => Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))
@@ -426,12 +657,17 @@ async fn board_auth_middleware(
 }
 
 enum AuthFailure {
+    Busy,
     Unauthorized,
     Forbidden(String),
     Unavailable(String),
 }
 
-async fn authorize(auth: &BoardAuthState, headers: &HeaderMap) -> Result<(), AuthFailure> {
+async fn authorize(
+    auth: &BoardAuthState,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Result<(), AuthFailure> {
     if let Some(expected) = &auth.config.bearer_token {
         if let Some(token) = bearer_token(headers) {
             if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
@@ -451,6 +687,24 @@ async fn authorize(auth: &BoardAuthState, headers: &HeaderMap) -> Result<(), Aut
                     return Ok(());
                 }
             }
+        }
+    }
+
+    if let Some(login) = &auth.login {
+        if login.session_user(headers).is_some() {
+            // The browser sends the cookie whoever asked for the request
+            if method.is_safe() || headers.contains_key(PAGE_HEADER) {
+                return Ok(());
+            }
+            return Err(AuthFailure::Forbidden(format!(
+                "requests with a session need the header {PAGE_HEADER}"
+            )));
+        }
+        match login.check_basic(headers).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(PasswordError::Busy)) => return Err(AuthFailure::Busy),
+            Some(Err(PasswordError::Wrong)) => return Err(AuthFailure::Unauthorized),
+            None => {}
         }
     }
 

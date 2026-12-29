@@ -195,6 +195,42 @@ Create and update inputs carry the row's relations, detected from its foreign ke
 
 `create<Type>(input:, onConflict:)` may nest relations too. After the upsert, the row is looked up by its conflict key, so rows nested under it get its key whether it was inserted, updated, or left alone (`action: NOTHING`, or `action: SELECT` on PostgreSQL 19+ using `ON CONFLICT DO SELECT`). Rows it refers to (to-one `create`) are written before the upsert, so they are created even when the conflicting row is left alone.
 
+### Nested upserts
+
+A nested `create` takes an `onConflict` beside it, the same as a top-level create: a row with the same unique key as an existing one updates it (or leaves it, with `action: NOTHING`) and is related to the parent either way. It works on every kind of relation and at any depth, so one mutation can write a whole document, and sending it again changes nothing:
+
+```graphql
+mutation {
+  createReport(
+    input: {
+      number: "R-1", status: "final"
+      sender: { create: { code: "lab-7", name: "Lab 7" }, onConflict: { key: CODE } }    # to-one
+      results: {                                                                         # one-to-many
+        create: [{ code: "GLU", value: "5.4" }, { code: "HGB", value: "13.9" }]
+        onConflict: { key: REPORT_ID_AND_CODE }
+        deleteOthers: true
+      }
+      labels: { create: [{ label: "urgent" }], onConflict: { key: LABEL } }              # many-to-many
+    }
+    onConflict: { key: SENDER_ID_AND_NUMBER }
+  ) { report { id } }
+}
+```
+
+| You want | Write |
+| :--- | :--- |
+| A new row | `create` |
+| An existing row | `connect` |
+| An existing row, or a new one; an existing row keeps its values | `connectOrCreate`, or `create` with `onConflict: { key, action: NOTHING }` when the row nests others |
+| An existing row brought up to date, or a new one | `create` with `onConflict: { key }` |
+| Exactly these rows | add `deleteOthers: true` |
+
+- The foreign key columns of `key` can come from the relation instead of a field: `REPORT_ID_AND_CODE` above takes the report's id, and `SENDER_ID_AND_NUMBER` the sender's.
+- `update: [...]` names the fields an existing row takes, by default those the input sets. The link to the parent is always written: an existing child of another parent **moves** to this one, unless `key` includes the foreign key.
+- A many-to-many row already linked stays linked, once.
+- Rows of one relation level are written in one statement. When a request holds the same row twice, the last one wins (for nested rows; the top-level `inputs` of a bulk upsert must differ in their key).
+- **`deleteOthers: true`** deletes the parent's other children, after the listed rows are written; for many-to-many it removes the other links and leaves the rows. With nothing listed it removes them all. It needs `delete` on the table, and does not combine with `set` or `sync`.
+
 ### More nested writes
 
 Beyond `create` and `connect`, relation inputs take:
@@ -202,7 +238,7 @@ Beyond `create` and `connect`, relation inputs take:
 - **`connectOrCreate: { where, create }`** (to-one, to-many and many-to-many): the row with the key, or else a new one. On PostgreSQL 19+, when `where` matches a unique key and `create` sets those same values, it compiles to an atomic `INSERT ... ON CONFLICT (<key>) DO SELECT RETURNING ...` (race-free under concurrency with zero dead tuples); otherwise it uses a 2-CTE `WITH _found AS (SELECT ...), _new AS (INSERT ... WHERE NOT EXISTS (SELECT 1 FROM _found) RETURNING ...)`. For a child, a found row is moved to the parent. The `create` input's own relations are not written.
 - In updates, **`update: [{ where, data }]`** and **`delete: [key]`** change or delete the row's own children — only rows whose foreign key holds the row's key, else the mutation fails (`matches no ... row related to it`). Rows linked through a junction table are linked, not owned: use `disconnect` or `set` for them.
 - In updates, a to-one relation's **`update: { ... }`** changes the row it refers to (the foreign key stays the same).
-- In updates, **`sync: [Create<Child>Input!]`** makes the children exactly the rows listed, in one `MERGE` (PostgreSQL 17+): rows whose key matches a child update it, rows without a key are inserted, and children no row matches are deleted (`WHEN NOT MATCHED BY SOURCE AND <child of this row> THEN DELETE`). Every row sets the same fields, apart from the key.
+- In updates, **`sync: [Create<Child>Input!]`** makes the children exactly the rows listed, in one `MERGE` (PostgreSQL 17+): rows whose key matches a child update it (the primary key if a row sets it, else the first unique key every row sets, the parent's foreign key counting as set), other rows are inserted, and children no row matches are deleted (`WHEN NOT MATCHED BY SOURCE AND <child of this row> THEN DELETE`). Every row sets the same fields, apart from the key.
 
 ### Errors
 

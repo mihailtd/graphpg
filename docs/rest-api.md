@@ -285,10 +285,10 @@ The body of a `POST`, `PATCH` or `PUT` has the shape of the GraphQL input, relat
 
 | Relation | Create | Update (single row) also |
 | :--- | :--- | :--- |
-| To-one | `{"create": {…}}`, `{"connect": <key>}`, `{"connectOrCreate": {"where": <key>, "create": {…}}}` | `{"update": {…}}`, `{"disconnect": true}` |
-| To-many, many-to-many | `{"create": [{…}], "connect": [<key>], "connectOrCreate": [{…}]}` | `"disconnect": [<key>]`, `"set": [<key>]` (exactly these), `"update": [{"where": <key>, "data": {…}}]`, `"delete": [<key>]` (its own children), `"sync": [{…}]` |
+| To-one | `{"create": {…}}` (upserted with `"onConflict": {"key": …}` beside it), `{"connect": <key>}`, `{"connectOrCreate": {"where": <key>, "create": {…}}}` | `{"update": {…}}`, `{"disconnect": true}` |
+| To-many, many-to-many | `{"create": [{…}], "connect": [<key>], "connectOrCreate": [{…}]}`, `"onConflict": {"key": …}` to upsert the created rows, `"deleteOthers": true` to leave only these | `"disconnect": [<key>]`, `"set": [<key>]` (exactly these), `"update": [{"where": <key>, "data": {…}}]`, `"delete": [<key>]` (its own children), `"sync": [{…}]` |
 
-`<key>` is `{"id": …}` (or another unique key). `sync` makes the children exactly the rows listed, in one `MERGE`: a row whose key matches updates its child, a row with a new key is inserted, and the children no row matches are deleted. Everything is validated against the GraphQL input types (an unknown member at any depth is a 400 naming its path, like `body.messages.creat`), and the OpenAPI document describes every shape as `Input.<Type>` components. A failure anywhere rolls back the lot: a constraint of a nested row keeps its typed code (`USERNAME_TAKEN`) and names the input path (`input.messages.create[1].body`), and an `If-Match` that no longer matches (`412`) refuses the whole nested update.
+`<key>` is `{"id": …}` (or another unique key). `sync` makes the children exactly the rows listed, in one `MERGE`: a row whose primary or unique key matches updates its child, a row with a new key is inserted, and the children no row matches are deleted. Everything is validated against the GraphQL input types (an unknown member at any depth is a 400 naming its path, like `body.messages.creat`), and the OpenAPI document describes every shape as `Input.<Type>` components. A failure anywhere rolls back the lot: a constraint of a nested row keeps its typed code (`USERNAME_TAKEN`) and names the input path (`input.messages.create[1].body`), and an `If-Match` that no longer matches (`412`) refuses the whole nested update.
 
 ## Errors
 

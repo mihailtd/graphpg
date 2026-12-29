@@ -131,7 +131,7 @@ jobs:
       # The JavaScript build only: the Rust crates are compiled by the steps below, with the cache
       # restored (`graphpg-ui:build` would also compile them here, before the cache exists)
       - name: Build UI assets
-        run: moon run graphiql-ui:build
+        run: moon run graphiql-ui:build worker-ui:build
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -322,6 +322,11 @@ jobs:
           for i in $(seq 1 30); do curl -sf localhost:8081/ready && break; sleep 1; done
           curl -sf localhost:8081/health | grep -q '"status":"ok"'
           curl -sf localhost:8081/metrics | grep -q 'graphpg_worker_build_info'
+          # The board is part of the image: its page names a script, which is served
+          script=$(curl -sf localhost:8081/ | grep -o 'ui/worker\.[A-Z0-9]*\.js')
+          test -n "$script"
+          curl -sf -o /dev/null "localhost:8081/$script"
+          curl -sf localhost:8081/api/v1/graphpg/overview | grep -q '"role":"all"'
           docker stop --time 5 graphpg-worker
           status=$(docker inspect graphpg-worker --format '{{.State.ExitCode}}')
           docker rm graphpg-worker >/dev/null
