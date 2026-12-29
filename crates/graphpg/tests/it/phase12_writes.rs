@@ -1087,6 +1087,23 @@ fn document(p: &str, status: &str, results: &str, label: &str, extra: &str) -> S
     )
 }
 
+/// `value` with its lists ordered by natural key: without `orderBy` they come in any order.
+fn by_natural_key(mut value: serde_json::Value) -> serde_json::Value {
+    fn sort(value: &mut serde_json::Value) {
+        if let Some(rows) = value.as_array_mut() {
+            rows.iter_mut().for_each(sort);
+            rows.sort_by_key(|row| {
+                let mut keys = ["code", "number", "label", "barcode"].iter();
+                keys.find_map(|key| row[key].as_str().map(str::to_string))
+            });
+        } else if let Some(fields) = value.as_object_mut() {
+            fields.values_mut().for_each(sort);
+        }
+    }
+    sort(&mut value);
+    value
+}
+
 fn note(body: &str) -> String {
     format!(
         r#"resultNotes: {{ create: [{{ line: 1, body: "{body}" }}], onConflict: {{ key: RESULT_ID_AND_LINE }} }}"#
@@ -1144,7 +1161,7 @@ async fn test_nested_upsert_of_a_document_can_be_repeated() {
     let data = env
         .run_rolled_back(&[&first, &same, &changed, &exact, &none])
         .await;
-    let report = |i: usize| data[i]["createReport"]["report"].clone();
+    let report = |i: usize| by_natural_key(data[i]["createReport"]["report"].clone());
     assert_eq!(
         report(0),
         json!({ "number": "1", "status": "new", "sender": { "code": "doc", "name": "new" },
@@ -1207,6 +1224,7 @@ async fn test_nested_upsert_actions_and_moves() {
                 sender { reports { number status labels { label } } } } }"#,
         ])
         .await;
+    let data: Vec<_> = data.into_iter().map(by_natural_key).collect();
     assert_eq!(
         data[1]["createReport"]["report"],
         json!({ "number": "2", "sender": { "name": "one" },
@@ -1267,9 +1285,11 @@ async fn test_sync_matches_children_by_unique_key() {
         .try_run(r#"mutation { createReport(input: { number: "1", sender: { create: { code: "sync" } },
             results: { create: [{ code: "A" }, { code: "B" }] } }) { report { senderId results { id code } } } }"#)
         .await
+        .map(by_natural_key)
         .unwrap();
     let sender = before["createReport"]["report"]["senderId"].to_string();
-    let after = env.try_run(&sync.replace("SENDER", &sender)).await.unwrap();
+    let after = env.try_run(&sync.replace("SENDER", &sender)).await;
+    let after = after.map(by_natural_key).unwrap();
     env.client.batch_execute("ROLLBACK").await.unwrap();
     let after = &after["updateReportBySenderIdAndNumber"]["report"]["results"];
     assert_eq!(after.as_array().unwrap().len(), 2);
