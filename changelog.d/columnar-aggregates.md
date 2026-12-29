@@ -1,3 +1,0 @@
-- **Faster aggregates where the database has columnar data:** a single grouping is now a plain `GROUP BY`, which TimescaleDB's columnstore and ParadeDB's index answer by themselves (4 to 5 ms instead of 55 to 70 ms over 2 million rows in our tests). On a columnstore, each grouping and the totals are queries of their own. Nothing to configure.
-- **ParadeDB:** BM25 searches have `highlight`, and `typos: 1` or `2` to match misspelled words.
-- Fixed: `aggregates(filter:)` with only `distinctCount` selected failed with a database error on root connections.
