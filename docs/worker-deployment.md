@@ -51,7 +51,7 @@ Health probes and metrics are served outside `board.auth` so Kubernetes and Prom
   - `graphpg_worker_build_info{version}`
   - `graphpg_worker_jobs_total{queue, target, outcome}` (`completed` | `retry` | `dead` | `snoozed`)
   - `graphpg_worker_job_duration_seconds{queue, target}` histogram
-  - `graphpg_worker_queue_depth{queue, state}` gauge from `apalis.jobs`
+  - `graphpg_worker_queue_depth{queue, state}` gauge from `apalis.jobs`; `Waiting` are workflows that wait at a step (since the next release after 1.7.0, before that they counted as `Failed`)
   - `graphpg_worker_active_workers` gauge from `apalis.workers`: workers with a heartbeat within `heartbeat_interval * missed_heartbeats`
 
 The *Logs* page of the UI shows the logs of all containers, kept in PostgreSQL for 7 days ([configuration](worker-ui.md#logs-of-all-containers)).

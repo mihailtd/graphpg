@@ -1,4 +1,4 @@
-//! Delivery of events as webhooks (see `docs/events.md`).
+//! Delivery of events as webhooks, or as jobs of `graphpg-worker` (see `docs/events.md`).
 //!
 //! - **Claiming** is safe across instances: a batch of due events is claimed with a lease
 //!   (`UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED)`), committed at once, so no
@@ -15,7 +15,7 @@
 //!   due event, and at least every `delivery.poll`. Old events are deleted after `retention`.
 use crate::catalog::DatabaseCatalog;
 use crate::compiler::{quote_ident, SqlCompiler};
-use crate::config::models::{EventTriggersConfig, WebhookConfig};
+use crate::config::models::{EventTriggersConfig, WebhookConfig, WorkerJobConfig};
 use crate::planner::QueryPlanner;
 use crate::server::ServerState;
 use base64::Engine;
@@ -213,7 +213,7 @@ impl Worker {
         .to_string())
     }
 
-    /// Sends `event` to its webhook, and says what became of it.
+    /// Sends `event` to its webhook, or adds its job, and says what became of it.
     pub async fn deliver(&self, event: &Event) -> Outcome {
         let Some(hook) = self.config.webhook(&event.trigger) else {
             return Outcome::Unknown;
@@ -229,10 +229,41 @@ impl Worker {
             Ok(body) => body,
             Err(error) => return failed(error),
         };
-        match send(&self.http, &hook, &event.id.to_string(), body).await {
+        let sent = match self.config.worker_job(&event.trigger) {
+            Some(job) => self.add_job(job, &event.id, body).await,
+            None => send(&self.http, &hook, &event.id.to_string(), body).await,
+        };
+        match sent {
             Ok(()) => Outcome::Delivered,
             Err(error) => failed(error),
         }
+    }
+
+    /// Adds the job of `event` to `graphpg-worker`. An event delivered again adds no second one:
+    /// its id is the job's idempotency key.
+    async fn add_job(
+        &self,
+        job: &WorkerJobConfig,
+        event: &uuid::Uuid,
+        body: String,
+    ) -> Result<(), String> {
+        let client = self.state.pool.get().await.map_err(|e| e.to_string())?;
+        client
+            .execute(
+                &format!(
+                    "SELECT {}.enqueue($1::text, $2::text, $3::text::jsonb, p_idempotency_key => $4::text)",
+                    quote_ident(&job.schema)
+                ),
+                &[&job.queue, &job.target, &body, &format!("event:{event}")],
+            )
+            .await
+            .map_err(|e| {
+                let why = e
+                    .as_db_error()
+                    .map_or_else(|| e.to_string(), |db| db.message().to_string());
+                format!("adding the job: {why}")
+            })?;
+        Ok(())
     }
 
     /// Records the outcome of a delivery.

@@ -86,11 +86,13 @@ If the enclosing transaction rolls back, the job is never visible to any worker.
 
 ## Event triggers vs. graphpg-worker
 
-graphpg includes built-in [event triggers](events.md) (`events:` in `graphpg.yaml`) alongside `graphpg-worker`. They solve adjacent problems:
+graphpg includes built-in [event triggers](events.md) (`events:` in `graphpg.yaml`) alongside `graphpg-worker`. They solve adjacent problems, and work together: a change of a row can start a workflow, set [in the workflow](worker-workflows.md#start-when-rows-change) or [in `graphpg.yaml`](events.md#start-a-workflow).
+
+With Row-Level Security, policies decide which changes a user can make, and so what they can start. The workflow then gets the whole row: [what that means](worker-workflows.md#row-level-security).
 
 | | Built-in `events:` | `graphpg-worker` |
 | :--- | :--- | :--- |
-| Primary trigger | Row changes (`AFTER INSERT / UPDATE / DELETE`) and cron | Explicit `graphpg_worker.enqueue()` calls, bulk batches, delayed steps and cron |
+| Primary trigger | Row changes (`AFTER INSERT / UPDATE / DELETE`) and cron | `graphpg_worker.enqueue()` calls, row changes (workflows), bulk batches, delayed steps and cron |
 | Execution model | Inline inside `graphpg` (HTTP webhook targets) | Dedicated binary / deployment (`http` and `sql` targets, and [workflows](worker-workflows.md) of several steps) |
 | Named queues | Shared delivery pool | Per-queue concurrency, timeouts, retry curves and rate limits |
 | Idempotency & debouncing | Unique `(trigger_name, scheduled_for)` on crons | `job_key_mode`: `dedupe`, `replace` (debounce), `preserve_run_at` (coalesce) |

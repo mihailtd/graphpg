@@ -118,6 +118,26 @@ fn workflow_schema() -> Value {
                     "catch_up": { "type": "string", "enum": ["latest", "none"], "default": "latest" }
                 }
             },
+            "on_change": {
+                "type": "object",
+                "description": "Runs the workflow for each row of a table that changes, with the change as its payload",
+                "additionalProperties": false,
+                "required": ["table"],
+                "properties": {
+                    "table": { "type": "string", "description": "`schema.table`, or `table`" },
+                    "operations": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "enum": ["insert", "update", "delete"] },
+                        "description": "Default: all"
+                    },
+                    "columns": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Updates count only when one of these columns changes"
+                    }
+                }
+            },
             "steps": { "type": "array", "minItems": 1, "items": step_schema() },
             "keep_outputs": { "type": "boolean", "default": true },
             "layout": {

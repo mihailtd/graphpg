@@ -683,7 +683,7 @@ impl OpenApiGenerator {
         config: &Config,
         schemas: &mut serde_json::Map<String, Value>,
     ) -> serde_json::Map<String, Value> {
-        use crate::config::models::EventOperation;
+        use crate::config::models::{EventOperation, EventTriggerConfig};
         let mut webhooks = serde_json::Map::new();
         for table in tables {
             let Some(events) = config
@@ -718,7 +718,8 @@ impl OpenApiGenerator {
         }
         // Event triggers (`events.triggers`): what is really sent, one webhook per trigger
         if config.events.enabled {
-            for (trigger, t) in &config.events.triggers {
+            let webhooks_only = |(_, t): &(_, &EventTriggerConfig)| t.worker.is_none();
+            for (trigger, t) in config.events.triggers.iter().filter(webhooks_only) {
                 let bare = t.table.rsplit('.').next().unwrap_or(&t.table);
                 let Some(table) = tables.iter().find(|tb| {
                     tb.name == bare

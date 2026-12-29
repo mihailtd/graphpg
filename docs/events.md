@@ -1,6 +1,6 @@
 # Event triggers
 
-graphpg calls your HTTP endpoints when rows change (**event triggers**) and on a schedule (**scheduled events**). It's the transactional outbox pattern, built from PostgreSQL alone: no message broker, no logical replication slot, no extension.
+graphpg calls your HTTP endpoints, or starts a [workflow](#start-a-workflow), when rows change (**event triggers**), and calls endpoints on a schedule (**scheduled events**). It's the transactional outbox pattern, built from PostgreSQL alone: no message broker, no logical replication slot, no extension.
 
 > Need named queues, debounced/coalesced job keys, bulk enqueueing, direct SQL function targets, dynamic target/flag pausing or a web UI? Use the companion [`graphpg-worker`](worker.md) binary.
 
@@ -9,6 +9,8 @@ graphpg calls your HTTP endpoints when rows change (**event triggers**) and on a
 - [Change events](#change-events)
 - [Scheduled events](#scheduled-events)
 - [Delivery](#delivery)
+- [Row-Level Security](#row-level-security)
+- [Start a workflow](#start-a-workflow)
 - [Verifying requests](#verifying-requests)
 - [Operating it](#operating-it)
 - [Configuration reference](#configuration-reference)
@@ -89,6 +91,45 @@ At startup, graphpg creates the schema `graphpg_events` (its table and functions
 | Concurrency | `delivery.concurrency` requests in flight per instance (4), in batches of `delivery.batch` (50). |
 | Rolling deploys | An event naming a trigger this instance doesn't know is left for an instance that does, without counting an attempt. |
 
+## Row-Level Security
+
+Policies decide which changes a user can make, and so which events they can raise: a write that a policy refuses raises none. **They do not filter the event.** It has the whole row, `old` and `new`, also columns that the user may not read, because the receiver is a system of yours and not the user. Do not pass the event on to users as it is.
+
+Nor does the event say who made the change. When the receiver needs that, keep it in a column, for example with a default of `current_setting('request.jwt.claims', true)::jsonb ->> 'sub'`.
+
+The role that API requests run as (`auth.roles`) needs no rights on `graphpg_events`, and should have none: with `INSERT` there, its users could make events up.
+
+> Up to 1.7.0 that role did need `USAGE` on the schema and `INSERT` on `graphpg_events.event`: without them, its writes to a table with an event trigger failed. After the next release, take them back with `REVOKE`. With `install: manual`, run the output of `graphpg events sql` first.
+
+## Start a workflow
+
+> New after 1.7.0: in the next release.
+
+With `worker` instead of `url`, each event adds a job of [`graphpg-worker`](worker.md), such as a run of a [workflow](worker-workflows.md). That happens inside PostgreSQL: there is no request, no secret and no address.
+
+```yaml
+events:
+  triggers:
+    order_changed:
+      table: orders
+      operations: [insert]
+      worker: { queue: orders, target: order_approval }   # schema: graphpg_worker
+```
+
+- The payload of the run is the [event](#change-events): steps read `.payload.new.id`.
+- An event starts one run, also when it is delivered again: its `id` is the job's key.
+- When the job cannot be added, for example while the worker is not installed yet, `retry` applies as for webhooks.
+- The worker's functions have to be in the database that graphpg serves. Its role needs what [adding jobs](worker-deployment.md#installing-with-a-restricted-role) needs.
+
+Or let the workflow itself say what starts it, with [`on_change`](worker-workflows.md#start-when-rows-change). Which one?
+
+| | `on_change` of the workflow | `worker` of an event trigger |
+| :--- | :--- | :--- |
+| Set in | The worker's editor or YAML | `graphpg.yaml` |
+| Names of fields | Those of the columns | Those of the API, as configured in `graphpg.yaml` |
+| Run added | In the transaction of the change | Right after it, with retries |
+| Rights | The worker's role owns the table | graphpg's role can create triggers on the table |
+
 ## Verifying requests
 
 Requests follow the [Standard Webhooks](https://www.standardwebhooks.com/) specification, so its libraries verify them in most languages:
@@ -133,7 +174,7 @@ events:
       table: orders             # or schema.table
       operations: [insert, update, delete]   # default: all
       columns: [status]         # updates: only when one of these changes
-      url: https://…
+      url: https://…            # or worker: { queue, target, schema }
       headers: { x-team: billing }
       secret: ${SECRET}         # whsec_<base64>, or any text
       timeout: 10s

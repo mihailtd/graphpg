@@ -3,15 +3,15 @@ import { post } from "./api.js";
 import { href } from "./router.js";
 import { readValue, writeValue } from "./values.js";
 
-/** `inputs`: what the workflow asks for. */
-export function RunButton({ name, inputs = [] }) {
+/** `inputs`: what the workflow asks for. `example`: a payload to begin with, when it asks for none. */
+export function RunButton({ name, inputs = [], example = {} }) {
   const [open, setOpen] = useState(false);
   return (
     <>
       <button type="button" className="primary" onClick={() => setOpen(true)}>
         Run
       </button>
-      {open && <RunDialog name={name} inputs={inputs} onClose={() => setOpen(false)} />}
+      {open && <RunDialog name={name} inputs={inputs} example={example} onClose={() => setOpen(false)} />}
     </>
   );
 }
@@ -61,10 +61,10 @@ function payloadOf(inputs, values) {
   return payload;
 }
 
-function RunDialog({ name, inputs, onClose }) {
+function RunDialog({ name, inputs, example, onClose }) {
   const dialog = useRef(null);
   const heading = useId();
-  const [text, setText] = useState("{}");
+  const [text, setText] = useState(() => JSON.stringify(example, null, 2));
   const [values, setValues] = useState(() =>
     Object.fromEntries(
       inputs.map((input) => [input.name, writeValue(input.default ?? (input.type === "boolean" ? false : undefined))]),

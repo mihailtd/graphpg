@@ -429,3 +429,104 @@ fn bad_configuration_is_reported() {
 fn _outcome_is_public(o: Outcome) -> Outcome {
     o
 }
+
+/// An API user, held to their rows by Row-Level Security, writes; a workflow gets the event.
+#[tokio::test]
+async fn an_event_adds_a_job_once_and_its_writer_needs_no_rights_on_events() {
+    let events = "  triggers:\n    order_changed:\n      table: orders\n      operations: [insert]\n      retry: { max_attempts: 3, backoff: 1ms, max_backoff: 1ms }\n      worker: { queue: orders, target: order_approval, schema: evt_job_worker }\n";
+    let (state, config) = setup("evt_job", events, "").await;
+    let db = client().await;
+    // `enqueue` as `graphpg-worker` installs it, on a table of the test's own
+    db.batch_execute(
+        "DROP SCHEMA IF EXISTS evt_job_worker CASCADE;
+         DO $$ BEGIN CREATE ROLE evt_job_user NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
+         GRANT USAGE ON SCHEMA evt_job TO evt_job_user;
+         GRANT INSERT ON evt_job.orders TO evt_job_user;
+         ALTER TABLE evt_job.orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON evt_job.orders TO evt_job_user WITH CHECK (note = 'mine');",
+    )
+    .await
+    .unwrap();
+    let write = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.batch_execute("SET ROLE evt_job_user").await.unwrap();
+            let result = db.batch_execute(sql).await;
+            db.batch_execute("RESET ROLE").await.unwrap();
+            result
+        }
+    };
+    write("INSERT INTO evt_job.orders VALUES (1, 'new', 5, 'mine')")
+        .await
+        .expect("a writer without rights on the event table");
+    assert!(
+        write("INSERT INTO evt_job.orders VALUES (2, 'new', 5, 'not mine')")
+            .await
+            .is_err(),
+        "the policy refuses the row"
+    );
+    assert!(
+        write("INSERT INTO evt_job_events.event (trigger_name, op) VALUES ('order_changed', 'insert')")
+            .await
+            .is_err(),
+        "events cannot be made up"
+    );
+
+    // Tried again while the worker is not installed
+    let worker = Worker::new(state, config.events.clone());
+    assert_eq!(worker.run_batch().await.unwrap(), 1);
+    let rows = statuses("evt_job").await;
+    assert_eq!(rows, [("order_changed".into(), "pending".into(), 1)]);
+
+    db.batch_execute(
+        "CREATE SCHEMA evt_job_worker;
+         CREATE TABLE evt_job_worker.jobs (queue text, target text, payload jsonb, key text UNIQUE);
+         CREATE FUNCTION evt_job_worker.enqueue(
+             p_queue text, p_target text, p_payload jsonb DEFAULT '{}', p_run_at timestamptz DEFAULT now(),
+             p_idempotency_key text DEFAULT NULL, p_priority integer DEFAULT 0, p_max_attempts integer DEFAULT 10,
+             p_job_key_mode text DEFAULT 'dedupe', p_flags text[] DEFAULT ARRAY[]::text[]) RETURNS text
+         LANGUAGE sql AS $$
+             INSERT INTO evt_job_worker.jobs VALUES (p_queue, p_target, p_payload, p_idempotency_key)
+             ON CONFLICT DO NOTHING RETURNING key $$;
+         UPDATE evt_job_events.event SET deliver_at = now()",
+    )
+    .await
+    .unwrap();
+    drain(&worker).await;
+    // Delivered, but the instance ended before it recorded that
+    db.batch_execute("UPDATE evt_job_events.event SET status = 'pending', deliver_at = now()")
+        .await
+        .unwrap();
+    drain(&worker).await;
+    let jobs = db
+        .query(
+            "SELECT queue, target, payload FROM evt_job_worker.jobs",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].get::<_, String>(0), "orders");
+    assert_eq!(jobs[0].get::<_, String>(1), "order_approval");
+    let payload: Value = jobs[0].get(2);
+    assert_eq!(payload["op"], "insert");
+    assert_eq!(payload["new"]["id"], "1");
+    assert_eq!(payload["new"]["comment"], "mine", "shaped as in REST");
+    assert!(statuses("evt_job").await.iter().all(|r| r.1 == "delivered"));
+}
+
+#[test]
+fn a_trigger_calls_a_webhook_or_adds_a_job() {
+    let problems = |target: &str| {
+        let yaml = format!("events:\n  triggers:\n    t:\n      table: orders\n{target}");
+        Config::from_yaml(&yaml).err().map(|e| e.to_string())
+    };
+    let worker = "      worker: { queue: q, target: t }\n";
+    let url = "      url: https://example.com\n";
+    assert_eq!(problems(worker), None);
+    assert_eq!(problems(url), None);
+    assert!(problems("").unwrap().contains("set `url`, or `worker`"));
+    assert!(problems(&format!("{worker}{url}"))
+        .unwrap()
+        .contains("not together with `worker`"));
+}

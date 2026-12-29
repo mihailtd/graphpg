@@ -1,6 +1,7 @@
 //! Prometheus metrics for `graphpg-worker`.
 
-use sqlx::{PgPool, Row};
+use crate::api::shown_status;
+use sqlx::{AssertSqlSafe, PgPool, Row};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -84,7 +85,12 @@ impl WorkerMetrics {
         }
     }
 
-    pub async fn render_prometheus(&self, pool: &PgPool, dead_after: Duration) -> String {
+    pub async fn render_prometheus(
+        &self,
+        pool: &PgPool,
+        schema: &str,
+        dead_after: Duration,
+    ) -> String {
         let mut out = String::new();
         out.push_str("# HELP graphpg_worker_build_info Build metadata.\n");
         out.push_str("# TYPE graphpg_worker_build_info gauge\n");
@@ -139,12 +145,11 @@ impl WorkerMetrics {
             }
         }
 
-        if let Ok(rows) = sqlx::query(
-            "SELECT job_type, status, COUNT(*)::bigint AS total FROM apalis.jobs GROUP BY job_type, status",
-        )
-        .fetch_all(pool)
-        .await
-        {
+        let depth = format!(
+            "SELECT job_type, {} AS status, COUNT(*)::bigint AS total FROM apalis.jobs GROUP BY 1, 2",
+            shown_status(schema, "jobs")
+        );
+        if let Ok(rows) = sqlx::query(AssertSqlSafe(depth)).fetch_all(pool).await {
             out.push_str("# HELP graphpg_worker_queue_depth Number of jobs in apalis.jobs by queue and state.\n");
             out.push_str("# TYPE graphpg_worker_queue_depth gauge\n");
             for row in rows {

@@ -244,7 +244,7 @@ async fn ready(State(deps): State<ServerDeps>) -> impl IntoResponse {
 async fn metrics_handler(State(deps): State<ServerDeps>) -> Response {
     let body = deps
         .metrics
-        .render_prometheus(&deps.pool, deps.dead_after)
+        .render_prometheus(&deps.pool, &deps.config.worker.schema, deps.dead_after)
         .await;
     Response::builder()
         .status(StatusCode::OK)

@@ -3,6 +3,7 @@ import { ReactFlowProvider, useReactFlow } from "@xyflow/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, useLoaded } from "./api.js";
 import { Canvas } from "./canvas.jsx";
+import { examplePayload, findTable } from "./changes.js";
 import { Json, Page } from "./components.jsx";
 import { StepForm, WorkflowForm } from "./forms.jsx";
 import { ancestors, arrange, connect, newId, rename, toGraph, toLayout, toSteps } from "./graph.js";
@@ -216,16 +217,22 @@ function Editor({ name, saved, copyOf, options, run }) {
 
   const node = nodes.find((node) => node.id === selected);
   const before = useMemo(() => (node ? ancestors(node.id, edges) : new Set()), [node, edges]);
+  const table = meta.on_change && findTable(options.tables ?? [], meta.on_change.table);
   // What its expressions can use, with the values of the last run
   const data = useMemo(() => {
     const outputs = Object.fromEntries((run?.steps ?? []).map((step) => [step.name, step.output]));
     const steps = nodes.filter((node) => before.has(node.id)).map((node) => node.data.step.name);
+    const inputs = Object.fromEntries((meta.inputs ?? []).map((i) => [i.name, i.default ?? null]));
+    // The columns that the table has, whatever the last run was about
+    const change = table && examplePayload(meta.on_change, table);
+    const last = change && run?.payload?.table?.name === table.name ? run.payload : {};
+    const row = (name) => change[name] && { ...change[name], ...last[name] };
     return {
-      payload: { ...Object.fromEntries((meta.inputs ?? []).map((i) => [i.name, i.default ?? null])), ...run?.payload },
+      payload: change ? { ...change, ...last, old: row("old"), new: row("new") } : { ...inputs, ...run?.payload },
       steps: Object.fromEntries(steps.map((name) => [name, outputs[name] ?? null])),
       job: { id: "", workflow: name, attempt: 1 },
     };
-  }, [nodes, before, meta.inputs, run, name]);
+  }, [nodes, before, meta.inputs, meta.on_change, table, run, name]);
   const after = useMemo(
     () => new Set(node ? nodes.filter((other) => ancestors(other.id, edges).has(node.id)).map((n) => n.id) : []),
     [node, nodes, edges],
@@ -294,7 +301,9 @@ function Editor({ name, saved, copyOf, options, run }) {
               Discard changes
             </button>
           )}
-          {name && !changed && <RunButton name={name} inputs={meta.inputs} />}
+          {name && !changed && (
+            <RunButton name={name} inputs={meta.inputs} example={table && examplePayload(meta.on_change, table)} />
+          )}
           <a className="button" href={href(name ? `workflows/${encodeURIComponent(name)}` : "workflows")}>
             Close
           </a>

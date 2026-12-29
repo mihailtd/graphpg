@@ -6,6 +6,8 @@
 //! changed (`WHEN (OLD IS DISTINCT FROM NEW)`) and, with `columns`, when one of them changed.
 //! The trigger functions are generic: a trigger passes the name of the event trigger it serves.
 //! Rows are stored as they are (`to_jsonb`) and shaped at delivery.
+//! The functions run with their owner's rights: who may write to a table needs none on the event
+//! table, which would let them make events up.
 use crate::catalog::{DatabaseCatalog, RelationKind, TableMetadata};
 use crate::compiler::quote_ident;
 use crate::config::models::{EventOperation, EventTriggersConfig};
@@ -160,7 +162,8 @@ CREATE INDEX IF NOT EXISTS event_due ON {s}.event (deliver_at, id) WHERE status 
 CREATE INDEX IF NOT EXISTS event_done ON {s}.event (created_at) WHERE status <> 'pending';
 CREATE UNIQUE INDEX IF NOT EXISTS event_slot ON {s}.event (trigger_name, scheduled_for) WHERE scheduled_for IS NOT NULL;
 
-CREATE OR REPLACE FUNCTION {s}.capture_insert() RETURNS trigger LANGUAGE plpgsql AS $graphpg$
+CREATE OR REPLACE FUNCTION {s}.capture_insert() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
 BEGIN
     INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, new)
     SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'insert', to_jsonb(r) FROM new_rows r;
@@ -168,7 +171,8 @@ BEGIN
     RETURN NULL;
 END $graphpg$;
 
-CREATE OR REPLACE FUNCTION {s}.capture_delete() RETURNS trigger LANGUAGE plpgsql AS $graphpg$
+CREATE OR REPLACE FUNCTION {s}.capture_delete() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
 BEGIN
     INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old)
     SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'delete', to_jsonb(r) FROM old_rows r;
@@ -176,7 +180,8 @@ BEGIN
     RETURN NULL;
 END $graphpg$;
 
-CREATE OR REPLACE FUNCTION {s}.capture_update() RETURNS trigger LANGUAGE plpgsql AS $graphpg$
+CREATE OR REPLACE FUNCTION {s}.capture_update() RETURNS trigger LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
 BEGIN
     INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old, new)
     VALUES (TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'update', to_jsonb(OLD), to_jsonb(NEW));

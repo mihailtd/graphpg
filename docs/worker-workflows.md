@@ -9,6 +9,7 @@ A workflow is a target made of steps, each of which gets the results of those be
 - [A workflow in the configuration file](#a-workflow-in-the-configuration-file)
 - [In the UI or as code](#in-the-ui-or-as-code)
 - [Inputs and schedule](#inputs-and-schedule)
+- [Start when rows change](#start-when-rows-change)
 - [Order, branches and waiting](#order-branches-and-waiting)
 - [Steps](#steps)
 - [Connections](#connections)
@@ -189,6 +190,59 @@ The file has what is below the name of a workflow in `worker.targets`, without `
 ```
 
 Steps get them as `.payload.email`, to pass on as GraphQL variables for example. A run with a missing or wrong input is refused over HTTP, and fails at once when it was added with SQL.
+
+## Start when rows change
+
+> New after 1.7.0: in the next release.
+
+A workflow can run for each row of a table that is added, changed or deleted. As in graphpg, the database is the source of truth: the worker reads its tables, columns and types, and there is nothing to declare twice.
+
+![The settings of a workflow: the table orders, when a row is added or changed, and its columns with their types](../packages/website/src/public/worker/on-change.webp)
+
+In the editor, open *Workflow settings* and turn on *Runs when rows of a table change*. Or in YAML:
+
+```yaml
+      on_change:
+        table: public.orders              # or orders, when only one is called so
+        operations: [insert, update]      # default: insert, update, delete
+        columns: [status]                 # updates count only when one of these changes
+```
+
+Steps get the change as their payload. `old` is `null` for an insert, `new` for a delete:
+
+```json
+{
+  "id": "0d9f…", "createdAt": "2026-12-29T09:12:37Z", "op": "update",
+  "table": { "schema": "public", "name": "orders" },
+  "old": { "id": 1, "status": "new", "customer_id": 7 },
+  "new": { "id": 1, "status": "paid", "customer_id": 7 }
+}
+```
+
+- **Typed by the database.** The editor completes `.payload.new.` with the columns, and shows a problem when the table, a column or a field such as `.payload.new.statsu` does not exist. The fields have the names of the columns.
+- **In the transaction of the change.** Saving the workflow puts triggers on the table, and they add the run. A change that is rolled back starts nothing, and a committed one always does.
+- **One run for each row.** An import of 10,000 rows adds 10,000 runs; the queue's `concurrency` decides how many go on at once.
+- **Beware of loops.** A workflow that writes to its own table starts itself again. Name the `columns` that matter, and write to others.
+- **Which containers look at the tables.** The editor reads them all when it is opened. Workers only check, when they start and every 30 seconds, that the triggers of the workflows are there, so a table that a migration made again gets them back. Runs need no such look.
+- **Rights.** The role of the worker has to own the tables, or be a member of the role that does, and `worker.install` has to be `auto`. Without that, use an [event trigger of graphpg](events.md#start-a-workflow) or [`enqueue`](worker-jobs.md) in a trigger of your own.
+- **Same workflows everywhere.** Workers that share a `worker.schema` need the same workflows in their configuration files: a worker that starts removes triggers of workflows it does not know.
+
+### Row-Level Security
+
+Policies decide **which changes can happen**, not what the workflow gets to see:
+
+| | Does Row-Level Security apply? |
+| :--- | :--- |
+| Whether the change happens | **Yes.** A user can only start the workflow with rows that their policies let them write. A refused write starts nothing. |
+| What is in the payload | **No.** It is the whole row, also columns that the user may not read. |
+| What the steps do | **No.** They run as the worker, or as the identity of their connection. |
+| Who can start it | Users need no rights on the worker's tables, and so cannot make runs up. |
+
+So when a workflow acts for a user:
+
+- Do not send `.payload.new` on as it is. Pick the fields: `{ id: .payload.new.id, status: .payload.new.status }`.
+- Limit what steps read to that user, with a filter such as `patientId: { eq: $patient }` and `.payload.new.patient_id`.
+- Payloads and results are [stored](#what-is-stored), and shown to everybody who can open the [UI](worker-ui.md).
 
 ## Order, branches and waiting
 

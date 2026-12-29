@@ -64,6 +64,7 @@ worker:
       inputs:                   # optional: checks the payload, and is the form in the UI
         - { name: id, type: number, required: true }   # string | number | boolean | json; default, description
       schedule: { cron: "0 6 * * *", timezone: UTC, payload: {}, catch_up: latest }   # optional
+      on_change: { table: orders, operations: [insert, update], columns: [status] }     # optional: runs when rows change
       steps:
         - name: <step>          # letters, digits and _
           kind: map             # parse | map | graphql | http | s3 | email | sql | enqueue | if | delay | wait

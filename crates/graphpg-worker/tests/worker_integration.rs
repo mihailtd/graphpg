@@ -2957,6 +2957,84 @@ async fn logs_of_a_worker_are_shared() {
     assert_eq!(messages, expected);
 }
 
+/// A run that waits is no error: only `INFO` tells about it.
+#[tokio::test]
+async fn waiting_is_not_logged_as_a_failure() {
+    let _guard = LOGS.lock().await;
+    let pool = connect_and_setup().await;
+    let (layer, receiver) = logs::channel();
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+    // As in `logs_of_a_worker_are_shared`
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+
+    let queue = unique("q_wait_logs");
+    let yaml = format!(
+        r#"
+worker:
+  poll_interval: 100ms
+  queues: {{ {queue}: {{}} }}
+  targets:
+    sleeper: {{ kind: workflow, queue: {queue}, steps: [ {{ name: nap, kind: wait, signal: '"{queue}"', timeout: 1h }} ] }}
+"#
+    );
+    let config = graphpg_worker::config::load_from_str(&yaml).expect("config");
+    let id = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "sleeper",
+        &json!({}),
+        Utc::now(),
+        None,
+        0,
+        1,
+    )
+    .await
+    .expect("enqueue");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = run_with_logs(
+        pool.clone(),
+        config,
+        Mode::Dev,
+        None,
+        Some(receiver),
+        async move {
+            let _ = stopped.await;
+        },
+    );
+    let check = async {
+        let query = logs::LogsQuery {
+            job: Some(id.clone()),
+            ..Default::default()
+        };
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = logs::list(&pool, "graphpg_worker", &query)
+                .await
+                .expect("logs")
+                .logs;
+            if found.iter().any(|log| log.message == "job put off") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = stop.send(());
+        found
+    };
+    let (outcome, found) = tokio::join!(worker, check);
+    outcome.expect("worker stops cleanly");
+    assert!(
+        found.iter().any(|log| log.message == "job put off"),
+        "{found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|log| ["WARN", "ERROR"].contains(&log.level.as_str())),
+        "{found:?}"
+    );
+}
+
 #[tokio::test]
 async fn expired_and_too_many_logs_are_dropped() {
     let _guard = LOGS.lock().await;
@@ -3540,6 +3618,21 @@ steps:
     let other = worker.run(&name, json!({"order": unique("other")})).await;
     worker.job(&id, is_waiting).await;
     worker.job(&other, is_waiting).await;
+    let overview = get_json(format!("{}/overview", worker.base)).await;
+    let counts = overview["queues"].as_array().unwrap().iter();
+    let counts = counts
+        .into_iter()
+        .find(|q| q["name"] == queue.as_str())
+        .unwrap();
+    assert_eq!(counts["jobs"], json!({ "Waiting": 2 }), "not retrying");
+    for (status, count) in [("Waiting", 2), ("Failed", 0)] {
+        let page = get_json(format!(
+            "{}/jobs?queue={queue}&status={status}",
+            worker.base
+        ))
+        .await;
+        assert_eq!(page["jobs"].as_array().unwrap().len(), count, "{page}");
+    }
     assert_eq!(signal(order.clone(), json!({"ok": true})).await, 1);
     let job = worker.finished(&id).await;
     assert_eq!(job["status"], "Done", "{job}");
@@ -3981,4 +4074,198 @@ steps:
         "{job}"
     );
     worker.stop().await;
+}
+
+/// The database says what tables there are; saving a workflow puts triggers on its table.
+#[tokio::test]
+async fn changes_of_rows_start_workflows() {
+    let queue = unique("q_change");
+    let worker = EditableWorker::start(&format!("  queues: {{ {queue}: {{}} }}")).await;
+    let (schema, name) = (unique("shop"), unique("changed"));
+    let run_sql = async |sql: String| {
+        let sql = sql.replace("shop.", &format!("{schema}."));
+        let mut conn = worker.pool.acquire().await.unwrap();
+        let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *conn)
+            .await;
+        let _ = sqlx::query("RESET ROLE").execute(&mut *conn).await;
+        result
+    };
+    let user = unique("shop_user");
+    run_sql(format!(
+        "CREATE SCHEMA {schema};
+         CREATE TYPE shop.state AS ENUM ('new', 'paid');
+         CREATE TABLE shop.orders (id bigint PRIMARY KEY, state shop.state NOT NULL, owner text, secret text DEFAULT 's')
+             PARTITION BY RANGE (id);
+         CREATE TABLE shop.orders_1 PARTITION OF shop.orders FOR VALUES FROM (0) TO (100);
+         CREATE ROLE {user} NOLOGIN;
+         GRANT USAGE ON SCHEMA {schema} TO {user};
+         GRANT INSERT ON shop.orders TO {user};
+         ALTER TABLE shop.orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON shop.orders TO {user} WITH CHECK (owner = 'me')"
+    ))
+    .await
+    .expect("tables");
+
+    // What the editor offers
+    let options = get_json(format!("{}/editor", worker.base)).await;
+    let tables = options["tables"].as_array().unwrap().iter();
+    let tables: Vec<&Value> = tables.filter(|t| t["schema"] == schema.as_str()).collect();
+    assert_eq!(tables.len(), 1, "no partitions: {tables:?}");
+    let columns = tables[0]["columns"].as_array().unwrap();
+    assert_eq!(columns[0]["type"], "bigint");
+    assert_eq!(columns[0]["key"], true);
+    assert_eq!(columns[1]["values"], json!(["new", "paid"]));
+
+    let definition = |operations: &str, expression: &str| {
+        format!(
+            "queue: {queue}\non_change: {{ table: {schema}.orders, {operations} }}\nsteps: [ {{ name: a, kind: map, expression: '{expression}' }} ]"
+        )
+    };
+    let problems = async |yaml: String| {
+        let definition: Value = serde_yaml::from_str(&yaml).unwrap();
+        let body = json!({ "definition": definition });
+        let (_, answer) = worker.send("POST", "editor/check", body).await;
+        answer.to_string()
+    };
+    let wrong = problems(definition(
+        "columns: [nope]",
+        ".payload.new.stat, .payload.email",
+    ))
+    .await;
+    for part in [
+        "has no column `nope`",
+        "`payload.new.stat`",
+        "`payload.email`",
+    ] {
+        assert!(wrong.contains(part), "{part}: {wrong}");
+    }
+    let wrong = problems("queue: x\non_change: { table: no_such_table }\nsteps: []".into()).await;
+    assert!(wrong.contains("there is no table"), "{wrong}");
+
+    let runs = async |count: usize| {
+        let mut jobs = Vec::new();
+        for _ in 0..100 {
+            let page = get_json(format!("{}/jobs?queue={queue}", worker.base)).await;
+            jobs = page["jobs"].as_array().unwrap().clone();
+            if jobs.len() >= count && jobs.iter().all(|job| job["status"] == "Done") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(jobs.len(), count, "{jobs:?}");
+        jobs[0]["id"].as_str().unwrap().to_string()
+    };
+    let read = "[.payload.op, .payload.table.name, .payload.old.state, .payload.new.state]";
+    worker
+        .save(
+            &name,
+            &definition("operations: [insert, update], columns: [state]", read),
+        )
+        .await;
+
+    // A user with no rights on jobs, held to their rows by a policy; and a change undone
+    let insert = |owner: &str, id: u32| {
+        format!("SET ROLE {user}; INSERT INTO shop.orders VALUES ({id}, 'new', '{owner}')")
+    };
+    run_sql(insert("me", 1)).await.expect("may write");
+    assert!(run_sql(insert("other", 2)).await.is_err());
+    run_sql("BEGIN; INSERT INTO shop.orders VALUES (3, 'new'); ROLLBACK".into())
+        .await
+        .unwrap();
+    let job = worker.finished(&runs(1).await).await;
+    assert_eq!(
+        step(&job, "a")["output"],
+        json!(["insert", "orders", null, "new"])
+    );
+    assert_eq!(job["payload"]["new"]["secret"], "s", "the whole row");
+
+    // Only `state` counts; also through a partition
+    run_sql("UPDATE shop.orders SET owner = 'x'; UPDATE shop.orders_1 SET state = 'paid'".into())
+        .await
+        .unwrap();
+    let job = worker.finished(&runs(2).await).await;
+    assert_eq!(
+        step(&job, "a")["output"],
+        json!(["update", "orders", "new", "paid"])
+    );
+
+    // Another version has other triggers, and a deleted workflow none
+    worker
+        .save(&name, &definition("operations: [delete]", read))
+        .await;
+    run_sql("UPDATE shop.orders SET state = 'new'; DELETE FROM shop.orders".into())
+        .await
+        .unwrap();
+    let job = worker.finished(&runs(3).await).await;
+    assert_eq!(
+        step(&job, "a")["output"],
+        json!(["delete", "orders", "new", null])
+    );
+    worker
+        .send("DELETE", &format!("workflows/{name}"), json!({}))
+        .await;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass($1) AND NOT tgisinternal",
+    )
+    .bind(format!("{schema}.orders"))
+    .fetch_one(&worker.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    run_sql(format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {user}"))
+        .await
+        .unwrap();
+    worker.stop().await;
+}
+
+/// A table made, or made again, while the worker runs gets the triggers of the workflows there are.
+#[tokio::test]
+async fn triggers_come_back_with_their_table() {
+    let pool = connect_and_setup().await;
+    let (table, queue) = (unique("made_later"), unique("q_later"));
+    let schema = unique("later_worker");
+    let yaml = format!(
+        "worker:\n  schema: {schema}\n  queues: {{ {queue}: {{}} }}\n  targets:\n    later: {{ kind: workflow, queue: {queue}, on_change: {{ table: {table} }}, steps: [ {{ name: a, kind: map, expression: .payload.op }} ] }}"
+    );
+    let config = graphpg_worker::config::load_from_str(&yaml).expect("config");
+    setup_database(&pool, &schema, config.worker.install)
+        .await
+        .expect("setup");
+    let sync = |config: graphpg_worker::config::WorkerConfig, all| {
+        let pool = pool.clone();
+        async move {
+            graphpg_worker::changes::sync(&pool, &config, all)
+                .await
+                .unwrap()
+        }
+    };
+    let run = async |sql: String| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let count = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass($1)")
+            .bind(&table)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert!(sync(config.clone(), true).await["later"].contains("there is no table"));
+    run(format!("CREATE TABLE {table} (id int)")).await;
+    assert!(sync(config.clone(), false).await.is_empty());
+    assert_eq!(count().await, 3);
+    run(format!("DROP TABLE {table}; CREATE TABLE {table} (id int)")).await;
+    assert!(sync(config.clone(), false).await.is_empty());
+    assert_eq!(count().await, 3);
+    // Gone from the configuration: dropped when a worker starts
+    let mut without = config;
+    without.worker.targets.clear();
+    sync(without.clone(), false).await;
+    assert_eq!(count().await, 3);
+    sync(without, true).await;
+    assert_eq!(count().await, 0);
+    run(format!("DROP TABLE {table}; DROP SCHEMA {schema} CASCADE")).await;
 }

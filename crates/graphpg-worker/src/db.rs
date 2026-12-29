@@ -487,6 +487,39 @@ BEGIN
 END;
 $$;
 
+-- Of the triggers that workflows with `on_change` have. Runs with the rights of its owner: who
+-- writes to such a table needs none on jobs.
+CREATE OR REPLACE FUNCTION {s}.capture_change() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_change jsonb := jsonb_build_object(
+        'createdAt', now(),
+        'table', jsonb_build_object('schema', TG_ARGV[3], 'name', TG_ARGV[4]),
+        'op', lower(TG_OP),
+        'old', NULL,
+        'new', NULL
+    );
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM {s}.enqueue(TG_ARGV[1], TG_ARGV[0],
+            v_change || jsonb_build_object('id', gen_random_uuid(), 'new', to_jsonb(r)),
+            p_max_attempts => TG_ARGV[2]::integer) FROM new_rows r;
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM {s}.enqueue(TG_ARGV[1], TG_ARGV[0],
+            v_change || jsonb_build_object('id', gen_random_uuid(), 'old', to_jsonb(r)),
+            p_max_attempts => TG_ARGV[2]::integer) FROM old_rows r;
+    ELSE
+        PERFORM {s}.enqueue(TG_ARGV[1], TG_ARGV[0],
+            v_change || jsonb_build_object('id', gen_random_uuid(), 'old', to_jsonb(OLD), 'new', to_jsonb(NEW)),
+            p_max_attempts => TG_ARGV[2]::integer);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION {s}.reschedule(
     p_queue text,
     p_idempotency_key text,

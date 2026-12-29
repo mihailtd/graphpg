@@ -38,6 +38,11 @@ function queueColumns(reload) {
       "num",
     ],
     ["Running", (q) => <Count value={q.jobs.Running} to={href("jobs", { queue: q.name, status: "Running" })} />, "num"],
+    [
+      "At a step",
+      (q) => <Count value={q.jobs.Waiting} to={href("jobs", { queue: q.name, status: "Waiting" })} />,
+      "num",
+    ],
     ["Done", (q) => <Count value={q.jobs.Done} to={href("jobs", { queue: q.name, status: "Done" })} />, "num"],
     ["Retrying", (q) => <Count value={q.jobs.Failed} to={href("jobs", { queue: q.name, status: "Failed" })} />, "num"],
     ["Failed", (q) => <Count value={q.jobs.Killed} to={href("jobs", { queue: q.name, status: "Killed" })} />, "num"],
@@ -91,6 +96,11 @@ export function Overview() {
           label="Running"
           value={sum(queues, (q) => q.jobs.Running ?? 0)}
           to={href("jobs", { status: "Running" })}
+        />
+        <Stat
+          label="Waiting at a step"
+          value={sum(queues, (q) => q.jobs.Waiting ?? 0)}
+          to={href("jobs", { status: "Waiting" })}
         />
         <Stat
           label="Retrying"
@@ -202,6 +212,7 @@ const STATUSES = [
   ["Pending", "Waiting or scheduled"],
   ["Queued", "Picked up"],
   ["Running", "Running"],
+  ["Waiting", "Waiting at a step"],
   ["Done", "Done"],
   ["Failed", "Retrying"],
   ["Killed", "Failed or cancelled"],

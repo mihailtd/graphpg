@@ -1,5 +1,6 @@
 // The forms of the editor: one for each kind of step, and one for the workflow.
 import { useId, useState } from "react";
+import { findTable, OPERATIONS, tableName } from "./changes.js";
 import { Code } from "./code.jsx";
 import { EXITS } from "./graph.js";
 import { operations, useSchema, variablesOf, writeOperation } from "./graphql.js";
@@ -29,12 +30,14 @@ const Text = ({ id, value, onChange, ...props }) => (
   <input id={id} value={value ?? ""} onChange={(event) => onChange(event.target.value)} spellCheck={false} {...props} />
 );
 
-function Select({ id, value, onChange, options }) {
+function Select({ id, value, onChange, options, missing = "not configured" }) {
   const all = options.map((option) => (Array.isArray(option) ? option : [option, option]));
   return (
     <select id={id} value={value ?? all[0]?.[0] ?? ""} onChange={(event) => onChange(event.target.value)}>
       {value !== undefined && value !== "" && !all.some(([key]) => key === value) && (
-        <option value={value}>{value} (not configured)</option>
+        <option value={value}>
+          {value} ({missing})
+        </option>
       )}
       {all.map(([key, label]) => (
         <option key={key} value={key}>
@@ -514,6 +517,87 @@ const INPUT_TYPES = [
   ["json", "Any JSON"],
 ];
 
+/** The table whose changes start the workflow: those that the database has. */
+function ChangeFields({ change, tables, problem, onChange }) {
+  const table = change && findTable(tables, change.table);
+  const operations = change?.operations ?? OPERATIONS.map(([name]) => name);
+  const toggle = (list, name, on) => (on ? [...list, name] : list.filter((other) => other !== name));
+  const setOperations = (operations) => {
+    const next = { ...change, operations };
+    if (!operations.includes("update")) delete next.columns;
+    onChange(next);
+  };
+  return (
+    <>
+      <Switch
+        label="Runs when rows of a table change"
+        value={change !== undefined}
+        onChange={(on) =>
+          onChange(on ? { table: tables[0] ? tableName(tables[0]) : "", operations: ["insert"] } : undefined)
+        }
+      />
+      {problem("on_change") && <p className="bad">{problem("on_change")}</p>}
+      {change && (
+        <>
+          <Field label="Table" problem={problem("on_change.table")} hint={table?.comment}>
+            {(id) => (
+              <Select
+                id={id}
+                value={table ? tableName(table) : change.table}
+                missing="not in the database"
+                options={tables.map(tableName)}
+                onChange={(name) => onChange({ table: name, operations })}
+              />
+            )}
+          </Field>
+          <fieldset className="checks">
+            <legend>When</legend>
+            {OPERATIONS.map(([name, label]) => (
+              <Switch
+                key={name}
+                label={label}
+                value={operations.includes(name)}
+                onChange={(on) => setOperations(toggle(operations, name, on))}
+              />
+            ))}
+            {problem("on_change.operations") && <p className="bad">{problem("on_change.operations")}</p>}
+          </fieldset>
+          {table && (
+            <fieldset className="checks columns">
+              <legend>Columns</legend>
+              <p className="hint">
+                Steps get the row as .payload.new and .payload.old
+                {operations.includes("update") && ". Tick columns to only run when one of them is changed."}
+              </p>
+              {table.columns.map(({ name, type, key, values }) => (
+                <div key={name} className="column">
+                  {operations.includes("update") ? (
+                    <Switch
+                      label={name}
+                      value={change.columns?.includes(name)}
+                      onChange={(on) => {
+                        const columns = toggle(change.columns ?? [], name, on);
+                        onChange(set({ ...change, operations }, "columns", columns.length > 0 ? columns : undefined));
+                      }}
+                    />
+                  ) : (
+                    <span>{name}</span>
+                  )}
+                  <code title={values?.join(", ")}>
+                    {type}
+                    {key && " (key)"}
+                  </code>
+                </div>
+              ))}
+              {problem("on_change.columns") && <p className="bad">{problem("on_change.columns")}</p>}
+            </fieldset>
+          )}
+        </>
+      )}
+    </>
+  );
+}
+
 export function WorkflowForm({ meta, options, problems, onChange }) {
   const problem = (name) =>
     problems
@@ -548,47 +632,61 @@ export function WorkflowForm({ meta, options, problems, onChange }) {
         )}
       </Field>
 
-      <fieldset className="rows inputs">
-        <legend>Inputs</legend>
-        <p className="hint">What a run is started with. Steps get them as .payload.name</p>
-        {problem("inputs") && <p className="bad">{problem("inputs")}</p>}
-        {inputs.map((input, n) => {
-          const update = (changes) =>
-            change(
-              "inputs",
-              inputs.map((other, at) => (at === n ? { ...other, ...changes } : other)),
+      <ChangeFields
+        change={meta.on_change}
+        tables={options.tables ?? []}
+        problem={problem}
+        onChange={(on_change) => {
+          const next = set(meta, "on_change", on_change);
+          // A run gets the change instead
+          if (on_change) delete next.inputs;
+          onChange(next);
+        }}
+      />
+
+      {!meta.on_change && (
+        <fieldset className="rows inputs">
+          <legend>Inputs</legend>
+          <p className="hint">What a run is started with. Steps get them as .payload.name</p>
+          {problem("inputs") && <p className="bad">{problem("inputs")}</p>}
+          {inputs.map((input, n) => {
+            const update = (changes) =>
+              change(
+                "inputs",
+                inputs.map((other, at) => (at === n ? { ...other, ...changes } : other)),
+              );
+            return (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the names change while they are typed
+              <div key={n} className="input-row">
+                <Text value={input.name} aria-label="Name" placeholder="Name" onChange={(name) => update({ name })} />
+                <Select
+                  value={input.type}
+                  options={INPUT_TYPES}
+                  onChange={(type) => update({ type, default: undefined })}
+                />
+                <button
+                  type="button"
+                  aria-label={`Remove ${input.name}`}
+                  onClick={() => {
+                    const left = inputs.filter((_, at) => at !== n);
+                    change("inputs", left.length > 0 ? left : undefined);
+                  }}
+                >
+                  ✕
+                </button>
+                <Default key={input.type} input={input} onChange={(value) => update({ default: value })} />
+                <Switch label="Required" value={input.required} onChange={(required) => update({ required })} />
+              </div>
             );
-          return (
-            // biome-ignore lint/suspicious/noArrayIndexKey: the names change while they are typed
-            <div key={n} className="input-row">
-              <Text value={input.name} aria-label="Name" placeholder="Name" onChange={(name) => update({ name })} />
-              <Select
-                value={input.type}
-                options={INPUT_TYPES}
-                onChange={(type) => update({ type, default: undefined })}
-              />
-              <button
-                type="button"
-                aria-label={`Remove ${input.name}`}
-                onClick={() => {
-                  const left = inputs.filter((_, at) => at !== n);
-                  change("inputs", left.length > 0 ? left : undefined);
-                }}
-              >
-                ✕
-              </button>
-              <Default key={input.type} input={input} onChange={(value) => update({ default: value })} />
-              <Switch label="Required" value={input.required} onChange={(required) => update({ required })} />
-            </div>
-          );
-        })}
-        <button
-          type="button"
-          onClick={() => change("inputs", [...inputs, { name: "", type: "string", required: false }])}
-        >
-          Add an input
-        </button>
-      </fieldset>
+          })}
+          <button
+            type="button"
+            onClick={() => change("inputs", [...inputs, { name: "", type: "string", required: false }])}
+          >
+            Add an input
+          </button>
+        </fieldset>
+      )}
 
       <Switch
         label="Runs by itself, on a schedule"

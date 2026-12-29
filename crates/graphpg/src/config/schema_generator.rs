@@ -290,9 +290,21 @@ impl ConfigSchemaGenerator {
         let mut trigger = webhook(json!({
             "table": { "type": "string", "description": "The table, `table` or `schema.table`" },
             "operations": { "type": "array", "items": { "enum": ["insert", "update", "delete"] }, "description": "The changes that raise an event (default: all)" },
-            "columns": { "type": "array", "items": { "type": "string" }, "description": "Updates raise an event only when one of these columns changes" }
+            "columns": { "type": "array", "items": { "type": "string" }, "description": "Updates raise an event only when one of these columns changes" },
+            "worker": {
+                "type": "object",
+                "description": "Instead of `url`: adds a job of graphpg-worker for each event, such as a run of a workflow, with the event as its payload",
+                "properties": {
+                    "queue": { "type": "string", "minLength": 1, "description": "The queue of the target" },
+                    "target": { "type": "string", "minLength": 1, "description": "A workflow, or another target of the worker" },
+                    "schema": { "type": "string", "minLength": 1, "description": "The worker's schema (default graphpg_worker)" }
+                },
+                "required": ["queue", "target"],
+                "additionalProperties": false
+            }
         }));
-        trigger["required"] = json!(["table", "url"]);
+        trigger["required"] = json!(["table"]);
+        trigger["oneOf"] = json!([{ "required": ["url"] }, { "required": ["worker"] }]);
         let schedule = webhook(json!({
             "cron": { "type": "string", "description": "5-field cron in UTC (`0 3 * * *`), or @hourly, @daily, @weekly, @monthly. Without it, only events scheduled from SQL are sent" },
             "payload": { "description": "The `payload` member of the event" },

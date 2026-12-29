@@ -1,5 +1,6 @@
 import { lazy, Suspense, useMemo, useState } from "react";
 import { api, apiHref, useApi, useLoaded } from "./api.js";
+import { examplePayload, findTable } from "./changes.js";
 import { Badge, ConfirmButton, formatNumber, JobBadge, Json, Page, PauseButton, Table, Time } from "./components.jsx";
 import { kindLabel } from "./kinds.js";
 import { href } from "./router.js";
@@ -72,7 +73,20 @@ export function Workflows() {
           ["Runs", (w) => formatNumber(w.runs), "num"],
           ["Failed", (w) => <span className={w.failed ? "bad" : "muted"}>{formatNumber(w.failed)}</span>, "num"],
           ["Last run", (w) => <Time value={w.last_run} />],
-          ["Schedule", (w) => (w.schedule ? <code>{w.schedule}</code> : <span className="muted">–</span>)],
+          [
+            "Starts",
+            (w) => (
+              <>
+                {w.on_change && (
+                  <div>
+                    Changes of <code>{w.on_change}</code>
+                  </div>
+                )}
+                {w.schedule && <code>{w.schedule}</code>}
+                {!w.on_change && !w.schedule && <span className="muted">–</span>}
+              </>
+            ),
+          ],
           ["Queue", (w) => <a href={href("jobs", { queue: w.queue })}>{w.queue}</a>],
         ]}
       />
@@ -94,6 +108,11 @@ export function WorkflowDetail({ id: name, query }) {
   const missing = workflows && !workflow ? "There is no such workflow." : null;
   const old = version && workflow && Number(version) !== workflow.version;
   const definition = detail.data?.definition;
+  const change = definition?.on_change;
+  const options = useLoaded(change ? "editor" : null);
+  const table = change && options.data && findTable(options.data.tables, change.table);
+  const example = table ? examplePayload(change, table) : undefined;
+
   return (
     <Page
       title={name}
@@ -112,7 +131,7 @@ export function WorkflowDetail({ id: name, query }) {
                 Edit
               </a>
             )}
-            {!old && definition && <RunButton name={name} inputs={definition.inputs} />}
+            {!old && definition && <RunButton name={name} inputs={definition.inputs} example={example} />}
           </>
         )
       }

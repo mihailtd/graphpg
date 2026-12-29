@@ -1,6 +1,7 @@
 //! Workflows that are stored in the database (made in the UI or through the API), and what runs
 //! wait for.
 
+use crate::changes::{self, Trigger};
 use crate::db::quote_ident;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -187,6 +188,7 @@ pub async fn save(
     name: &str,
     base: Base,
     definition: &Value,
+    triggers: &[Trigger],
     user: Option<&str>,
 ) -> Result<Saved, sqlx::Error> {
     let s = quote_ident(schema);
@@ -250,6 +252,7 @@ pub async fn save(
             .execute(&mut *tx)
             .await?;
     }
+    changes::install(&mut tx, schema, name, triggers).await?;
     tx.commit().await?;
     Ok(Saved::Version(version))
 }
@@ -284,6 +287,7 @@ pub async fn delete(
         .bind(name)
         .execute(&mut *tx)
         .await?;
+    changes::install(&mut tx, schema, name, &[]).await?;
     tx.commit().await?;
     Ok(Saved::Version(version))
 }
