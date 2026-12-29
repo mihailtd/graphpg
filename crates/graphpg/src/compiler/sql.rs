@@ -1810,7 +1810,6 @@ impl SqlCompiler {
                 table_alias,
                 key_columns,
                 keys,
-                Vec::new(),
                 old,
                 payload,
                 *many,
@@ -1837,8 +1836,16 @@ impl SqlCompiler {
         let mut inline = Vec::new();
         let mut inline_params = Vec::new();
         let mut inline_deferred = Vec::new();
-        for batch in Self::write_batches(nodes, roots) {
+        for batch in Self::write_batches(nodes, roots, on_conflict.as_ref()) {
             let is_root = roots.contains(&batch[0]);
+            // The lookup of an upserted row that nothing takes a value from
+            let first = &nodes[batch[0]];
+            if matches!(first.kind, WriteNodeKind::Lookup { .. })
+                && !first.after.is_empty()
+                && needed[batch[0]].is_empty()
+            {
+                continue;
+            }
             let conflict = on_conflict.as_ref().filter(|_| is_root);
             if inline_roots && is_root {
                 inline.push(Self::compile_insert_batch(
@@ -1892,27 +1899,33 @@ impl SqlCompiler {
 
         // Rows are read back by the keys the writes return, or by the conflict key values of
         // the input rows
-        let (locate, keys, literals) = match on_conflict {
+        let (locate, keys) = match on_conflict {
             Some(oc) => {
-                let arrays = oc
+                // A key column can also come from the row a relation refers to
+                let value = |node: usize, column: &String| -> ValueRef {
+                    let row = &nodes[node];
+                    match row.refs.iter().find(|r| &r.column == column) {
+                        Some(r) => ValueRef::Node {
+                            node: r.node,
+                            column: r.source_column.clone(),
+                        },
+                        None => ValueRef::Literal(
+                            row.values
+                                .iter()
+                                .find(|cv| &cv.column == column)
+                                .filter(|cv| !cv.value.is_null())
+                                .map(|cv| Self::param_text(&cv.value)),
+                        ),
+                    }
+                };
+                let keys = oc
                     .columns
                     .iter()
                     .map(|(column, _)| {
-                        let values = roots
-                            .iter()
-                            .map(|&r| {
-                                match nodes[r].values.iter().find(|cv| &cv.column == column) {
-                                    Some(cv) if !cv.value.is_null() => {
-                                        serde_json::Value::String(Self::param_text(&cv.value))
-                                    }
-                                    _ => serde_json::Value::Null,
-                                }
-                            })
-                            .collect();
-                        Self::param_text(&pg_array_literal(&serde_json::Value::Array(values)))
+                        ParamSource::Array(roots.iter().map(|&r| value(r, column)).collect())
                     })
                     .collect();
-                (oc.columns.as_slice(), Vec::new(), arrays)
+                (oc.columns.as_slice(), keys)
             }
             None => {
                 let keys = key_columns
@@ -1929,7 +1942,7 @@ impl SqlCompiler {
                         )
                     })
                     .collect();
-                (key_columns.as_slice(), keys, Vec::new())
+                (key_columns.as_slice(), keys)
             }
         };
         let old = previous.then(|| {
@@ -1948,7 +1961,6 @@ impl SqlCompiler {
             table_alias,
             locate,
             keys,
-            literals,
             old,
             payload,
             *many,
@@ -2069,7 +2081,6 @@ impl SqlCompiler {
         table_alias: &str,
         locate: &[(String, Option<String>)],
         keys: Vec<ParamSource>,
-        literals: Vec<String>,
         old: Option<ParamSource>,
         payload: &[PayloadField],
         many: bool,
@@ -2081,7 +2092,6 @@ impl SqlCompiler {
             params.push(String::new());
             deferred.push((params.len() - 1, key));
         }
-        params.extend(literals);
         // The rows before the write, as JSON texts in the order of the keys
         let previous = old.map(|old| {
             params.push(String::new());
@@ -2267,6 +2277,11 @@ impl SqlCompiler {
             for r in &node.refs {
                 needed[r.node].insert(r.source_column.clone());
             }
+            if let WriteNodeKind::DeleteOthers { keep, columns } = &node.kind {
+                for &kept in keep {
+                    needed[kept].extend(columns.iter().map(|(_, _, source)| source.clone()));
+                }
+            }
         }
         for &root in roots {
             needed[root].extend(payload_keys.iter().map(|(c, _)| c.clone()));
@@ -2277,8 +2292,14 @@ impl SqlCompiler {
     /// Write nodes grouped into statements, in execution order. A node runs after the nodes
     /// it takes values from (a greater level); inserts of one level into the same table
     /// setting the same columns share a statement (top-level rows apart, since they carry
-    /// the upsert clause and count as affected). Lookups and updates run one per node.
-    fn write_batches(nodes: &[WriteNode], roots: &[usize]) -> Vec<Vec<usize>> {
+    /// the upsert clause and count as affected). So do nested upserts with the same
+    /// `onConflict`, except of one row: a statement cannot write a row twice, so the repeats
+    /// go to later statements, in input order. Lookups and updates run one per node.
+    fn write_batches(
+        nodes: &[WriteNode],
+        roots: &[usize],
+        on_conflict: Option<&OnConflict>,
+    ) -> Vec<Vec<usize>> {
         // A node's level is one past the levels of the nodes it depends on (the graph is
         // acyclic, so this settles within as many passes as there are nodes)
         let mut level = vec![0usize; nodes.len()];
@@ -2286,12 +2307,7 @@ impl SqlCompiler {
         while changed {
             changed = false;
             for (i, node) in nodes.iter().enumerate() {
-                let deps = node
-                    .refs
-                    .iter()
-                    .map(|r| r.node)
-                    .chain(node.after.iter().copied());
-                let l = deps.map(|d| level[d] + 1).max().unwrap_or(0);
+                let l = node.dependencies().map(|d| level[d] + 1).max().unwrap_or(0);
                 if l != level[i] {
                     level[i] = l;
                     changed = true;
@@ -2308,25 +2324,102 @@ impl SqlCompiler {
             cols.sort_unstable();
             cols
         };
+        let mut identities: Vec<Option<String>> = vec![None; nodes.len()];
+        /// What the nodes of a batch have in common: level, top-level or not, schema, table,
+        /// kind and columns set.
+        type Group<'n> = (usize, bool, &'n str, &'n str, String, Vec<String>);
+        // The batch a node of a group joins
+        let mut open: HashMap<Group, usize> = HashMap::new();
+        let mut upserted: HashMap<usize, HashSet<String>> = HashMap::new();
         let mut batches: Vec<Vec<usize>> = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
-            let joins = |batch: &Vec<usize>| {
-                let other = &nodes[batch[0]];
-                matches!(node.kind, WriteNodeKind::Insert)
-                    && matches!(other.kind, WriteNodeKind::Insert)
-                    && level[batch[0]] == level[i]
-                    && other.schema == node.schema
-                    && other.table == node.table
-                    && roots.contains(&batch[0]) == roots.contains(&i)
-                    && columns(other) == columns(node)
+            let kind = match &node.kind {
+                WriteNodeKind::Insert => "insert".to_string(),
+                WriteNodeKind::Link => "link".to_string(),
+                WriteNodeKind::Upsert(oc) => format!("{oc:?}"),
+                _ => {
+                    batches.push(vec![i]);
+                    continue;
+                }
             };
-            match batches.iter_mut().find(|b| joins(b)) {
-                Some(batch) => batch.push(i),
-                None => batches.push(vec![i]),
+            let group = (
+                level[i],
+                roots.contains(&i),
+                node.schema.as_str(),
+                node.table.as_str(),
+                kind,
+                columns(node),
+            );
+            let row = matches!(node.kind, WriteNodeKind::Upsert(_)).then(|| {
+                let root_conflict = |n: usize| on_conflict.filter(|_| roots.contains(&n));
+                Self::row_identity(nodes, i, &root_conflict, &mut identities)
+            });
+            if let Some(&batch) = open.get(&group) {
+                let repeated = row
+                    .as_ref()
+                    .is_some_and(|row| !upserted.entry(batch).or_default().insert(row.clone()));
+                if !repeated {
+                    batches[batch].push(i);
+                    continue;
+                }
             }
+            if let Some(row) = row {
+                upserted.entry(batches.len()).or_default().insert(row);
+            }
+            open.insert(group, batches.len());
+            batches.push(vec![i]);
         }
         batches.sort_by_key(|b| level[b[0]]);
         batches
+    }
+
+    /// What tells the row of node `i` from the others written: the unique key it is matched by,
+    /// if any (a key column taken from another node's row counts as that row's identity), else
+    /// the node itself.
+    fn row_identity<'n>(
+        nodes: &'n [WriteNode],
+        i: usize,
+        root_conflict: &dyn Fn(usize) -> Option<&'n OnConflict>,
+        known: &mut Vec<Option<String>>,
+    ) -> String {
+        if let Some(identity) = &known[i] {
+            return identity.clone();
+        }
+        let node = &nodes[i];
+        let conflict = match &node.kind {
+            WriteNodeKind::Upsert(oc) => Some(oc),
+            WriteNodeKind::Insert => root_conflict(i),
+            _ => None,
+        };
+        let mut key: Vec<(&str, String)> = match (&node.kind, conflict) {
+            (_, Some(oc)) => oc
+                .columns
+                .iter()
+                .filter_map(|(c, _)| {
+                    let value = node.values.iter().find(|v| &v.column == c)?;
+                    Some((c.as_str(), Self::param_text(&value.value)))
+                })
+                .collect(),
+            (WriteNodeKind::Lookup { key } | WriteNodeKind::LookupOrInsert { key, .. }, _) => key
+                .iter()
+                .map(|k| (k.column.as_str(), Self::param_text(&k.value)))
+                .collect(),
+            _ => {
+                let identity = format!("#{i}");
+                known[i] = Some(identity.clone());
+                return identity;
+            }
+        };
+        for r in &node.refs {
+            if conflict.is_none_or(|oc| oc.columns.iter().any(|(c, _)| *c == r.column)) {
+                let row = Self::row_identity(nodes, r.node, root_conflict, known);
+                key.push((r.column.as_str(), format!("{}{row:?}", r.source_column)));
+            }
+        }
+        key.sort_unstable();
+        let identity = format!("{:?}", (&node.schema, &node.table, key));
+        known[i] = Some(identity.clone());
+        identity
     }
 
     /// The statement of a batch of write nodes (see [`write_batches`](Self::write_batches)).
@@ -2354,7 +2447,11 @@ impl SqlCompiler {
             format!("`{}` matches no `{}` row", node.path, node.table)
         };
         let (sql, expect_rows) = match &node.kind {
-            WriteNodeKind::Insert => {
+            WriteNodeKind::Insert | WriteNodeKind::Upsert(_) => {
+                let on_conflict = match &node.kind {
+                    WriteNodeKind::Upsert(oc) => Some(oc),
+                    _ => on_conflict,
+                };
                 let insert = Self::compile_insert_batch(
                     nodes,
                     batch,
@@ -2385,9 +2482,14 @@ impl SqlCompiler {
                         }
                     })
                     .collect();
-                let where_sql = Self::row_target_sql(&RowTarget::Key(key.clone()), &mut params);
+                let mut conditions = Self::key_conditions("_l", key, &mut params);
+                conditions.extend(Self::ref_conditions("_l", node, &mut params, &mut deferred));
                 (
-                    format!("SELECT {} FROM {target} AS _l{where_sql}", cols.join(", ")),
+                    format!(
+                        "SELECT {} FROM {target} AS _l WHERE {}",
+                        cols.join(", "),
+                        conditions.join(" AND ")
+                    ),
                     Some(missing),
                 )
             }
@@ -2436,6 +2538,44 @@ impl SqlCompiler {
                     &mut deferred,
                 );
                 (format!("{insert} ON CONFLICT DO NOTHING"), None)
+            }
+            WriteNodeKind::DeleteOthers { keep, columns } => {
+                let mut conditions = Self::ref_conditions("_d", node, &mut params, &mut deferred);
+                if !keep.is_empty() {
+                    let mut arrays = Vec::new();
+                    let mut names = Vec::new();
+                    let mut same = Vec::new();
+                    for (j, (column, cast, source)) in columns.iter().enumerate() {
+                        let idx = Self::bind_str(&mut params, String::new());
+                        let kept = keep
+                            .iter()
+                            .map(|&node| ValueRef::Node {
+                                node,
+                                column: source.clone(),
+                            })
+                            .collect();
+                        deferred.push((idx - 1, ParamSource::Array(kept)));
+                        arrays.push(format!("${idx}::text::text[]"));
+                        names.push(format!("c{j}"));
+                        same.push(match cast {
+                            Some(ty) => format!("{} = _k.c{j}::{ty}", col("_d", column)),
+                            None => format!("{}::text = _k.c{j}", col("_d", column)),
+                        });
+                    }
+                    conditions.push(format!(
+                        "NOT EXISTS (SELECT 1 FROM unnest({}) AS _k({}) WHERE {})",
+                        arrays.join(", "),
+                        names.join(", "),
+                        same.join(" AND ")
+                    ));
+                }
+                (
+                    format!(
+                        "DELETE FROM {target} AS _d WHERE {}",
+                        conditions.join(" AND ")
+                    ),
+                    None,
+                )
             }
             WriteNodeKind::Detach {
                 key,
@@ -2702,6 +2842,7 @@ impl SqlCompiler {
         );
         let verb = match &node.kind {
             WriteNodeKind::Insert
+            | WriteNodeKind::Upsert(_)
             | WriteNodeKind::Link
             | WriteNodeKind::LookupOrInsert { .. }
             | WriteNodeKind::UpdateOrInsert { .. } => Some(WriteVerb::Insert),
@@ -2712,6 +2853,7 @@ impl SqlCompiler {
             WriteNodeKind::Detach {
                 through: Some(_), ..
             }
+            | WriteNodeKind::DeleteOthers { .. }
             | WriteNodeKind::DeleteRelated { .. } => Some(WriteVerb::Delete),
             WriteNodeKind::Detach { through: None, .. } => Some(WriteVerb::Update),
             WriteNodeKind::Lookup { .. } => None,
@@ -2774,6 +2916,29 @@ impl SqlCompiler {
                     &k.operator,
                     Self::bind(params, &k.value),
                     k.pg_cast.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    /// `alias."column" = <value>` for the columns `node` takes from other nodes' rows.
+    fn ref_conditions(
+        alias: &str,
+        node: &WriteNode,
+        params: &mut Vec<String>,
+        deferred: &mut Vec<(usize, ParamSource)>,
+    ) -> Vec<String> {
+        node.refs
+            .iter()
+            .map(|r| {
+                let value = ValueRef::Node {
+                    node: r.node,
+                    column: r.source_column.clone(),
+                };
+                format!(
+                    "{} = {}",
+                    col(alias, &r.column),
+                    Self::deferred_value(value, &Self::ref_spec(r), params, deferred)
                 )
             })
             .collect()

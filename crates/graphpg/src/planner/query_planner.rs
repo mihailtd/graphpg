@@ -1459,6 +1459,7 @@ impl<'a> PlanningContext<'a> {
                 };
                 let mut nodes = Vec::new();
                 let mut roots = Vec::new();
+                let upserting = arg("onConflict").is_some_and(|v| !v.is_null());
                 for (path, input) in inputs {
                     roots.push(self.plan_row_node(
                         &mut nodes,
@@ -1466,45 +1467,22 @@ impl<'a> PlanningContext<'a> {
                         input,
                         &path,
                         Vec::new(),
-                        None,
+                        RowMode::Insert { upserting },
                     )?);
                 }
-                let rows: Vec<&[ColumnValue]> =
-                    roots.iter().map(|&r| nodes[r].values.as_slice()).collect();
+                let rows: Vec<&WriteNode> = roots.iter().map(|&r| &nodes[r]).collect();
                 let on_conflict =
-                    self.plan_on_conflict(arg("onConflict"), table_meta, &rows, action.is_many())?;
+                    self.plan_on_conflict(arg("onConflict").as_ref(), table_meta, &rows)?;
                 if let Some(oc) = &on_conflict {
                     // An upsert that leaves a conflicting row alone does not return it: rows
                     // nested under it take its key from a lookup by the conflict key instead
                     for &root in &roots {
-                        if !nodes.iter().any(|n| n.refs.iter().any(|r| r.node == root)) {
+                        if upsert_returns(oc, &nodes[root], table_meta)
+                            || !nodes.iter().any(|n| n.refs.iter().any(|r| r.node == root))
+                        {
                             continue;
                         }
-                        let key = oc
-                            .columns
-                            .iter()
-                            .map(|(column, cast)| WhereCondition {
-                                column: column.clone(),
-                                operator: "=".to_string(),
-                                value: nodes[root]
-                                    .values
-                                    .iter()
-                                    .find(|v| &v.column == column)
-                                    .map(|v| v.value.clone())
-                                    .unwrap_or_default(),
-                                pg_cast: cast.clone(),
-                            })
-                            .collect();
-                        let path = nodes[root].path.clone();
-                        let lookup = push_node(
-                            &mut nodes,
-                            table_meta,
-                            WriteNodeKind::Lookup { key },
-                            Vec::new(),
-                            Vec::new(),
-                            path,
-                        );
-                        nodes[lookup].after.push(root);
+                        let lookup = push_conflict_lookup(&mut nodes, table_meta, oc, root);
                         for node in nodes.iter_mut().take(lookup) {
                             for r in node.refs.iter_mut().filter(|r| r.node == root) {
                                 r.node = lookup;
@@ -1554,7 +1532,7 @@ impl<'a> PlanningContext<'a> {
                         input,
                         "input",
                         Vec::new(),
-                        Some(key),
+                        RowMode::Update(key),
                     )?;
                     MutationKind::Insert {
                         nodes,
@@ -1657,14 +1635,14 @@ impl<'a> PlanningContext<'a> {
         Ok(plan.add_step(step))
     }
 
-    /// `onConflict: { key, action, update }` of a create. Every row must set the conflict
-    /// key's columns: the payload reads the rows back by them.
+    /// `onConflict: { key, action, update }` of a create, top-level or nested. Every row must
+    /// set the conflict key's columns, itself or through a relation: the rows are read back
+    /// by them.
     fn plan_on_conflict(
         &self,
-        value: Option<serde_json::Value>,
+        value: Option<&serde_json::Value>,
         table: &TableMetadata,
-        rows: &[&[ColumnValue]],
-        many: bool,
+        rows: &[&WriteNode],
     ) -> Result<Option<OnConflict>, PlannerError> {
         let Some(serde_json::Value::Object(obj)) = value else {
             return Ok(None);
@@ -1704,20 +1682,17 @@ impl<'a> PlanningContext<'a> {
             ),
             _ => None,
         };
-        for (i, row) in rows.iter().enumerate() {
+        for row in rows {
             for col in &columns {
-                if !row
+                let set = row
+                    .values
                     .iter()
                     .any(|cv| cv.column == col.name && !cv.value.is_null())
-                {
-                    let input = if many {
-                        format!("inputs[{i}]")
-                    } else {
-                        "input".to_string()
-                    };
+                    || row.refs.iter().any(|r| r.column == col.name);
+                if !set {
                     return Err(invalid(format!(
-                        "onConflict key {key_name}: `{input}` must set `{}` (rows are matched by it)",
-                        col.field_name
+                        "onConflict key {key_name}: `{}` must set `{}` (rows are matched by it)",
+                        row.path, col.field_name
                     )));
                 }
             }
@@ -1832,8 +1807,9 @@ impl<'a> PlanningContext<'a> {
 
     /// Plans the write of one row of `table` at `path` in the input, and of the rows its
     /// nested relations create, connect or detach, into `nodes`; returns its node. The row
-    /// is inserted (a `Create<Type>Input`), or with `update` the existing row with that key
-    /// is updated (an `Update<Type>Input`).
+    /// is inserted (a `Create<Type>Input`; with a nested `onConflict`, upserted), or the
+    /// existing row with a key is updated (an `Update<Type>Input`), as `mode` says. The node
+    /// returned is the one other nodes read the row from.
     ///
     /// To-one relations come first (the parent row is created, or found, and fills this row's
     /// foreign key; an update can also `disconnect` it); to-many and many-to-many relations
@@ -1848,9 +1824,17 @@ impl<'a> PlanningContext<'a> {
         input: serde_json::Value,
         path: &str,
         filled: Vec<NodeRef>,
-        update: Option<Vec<WhereCondition>>,
+        mode: RowMode,
     ) -> Result<usize, PlannerError> {
         let invalid = |msg: String| PlannerError::InvalidInput(msg);
+        // The row may exist already, and so may its links
+        let may_exist = !matches!(mode, RowMode::Insert { upserting: false });
+        let (update, conflict) = match mode {
+            RowMode::Insert { .. } => (None, None),
+            RowMode::Upsert(on_conflict) => (None, Some(on_conflict)),
+            RowMode::Update(key) => (Some(key), None),
+        };
+        let parent_columns: Vec<String> = filled.iter().map(|r| r.column.clone()).collect();
         if update.is_none() && !table.operations.create {
             return Err(invalid(format!(
                 "`{path}`: `{}` rows cannot be created",
@@ -1889,6 +1873,10 @@ impl<'a> PlanningContext<'a> {
             let target = self.find_table(&rel.target_schema, &rel.target_table)?;
             let at = format!("{path}.{name}");
             let (connect, create) = one_of(value);
+            let on_conflict = value.get("onConflict").filter(|v| !v.is_null());
+            if on_conflict.is_some() && create.is_none() {
+                return Err(invalid(format!("`{at}.onConflict` applies to `create`")));
+            }
             let fk_cast = |fk: &str| table.get_column(fk).map(|c| c.pg_type.assignment_cast());
             let disconnect =
                 update.is_some() && value.get("disconnect").and_then(|v| v.as_bool()) == Some(true);
@@ -2031,7 +2019,7 @@ impl<'a> PlanningContext<'a> {
                         input.clone(),
                         &format!("{at}.create"),
                         Vec::new(),
-                        None,
+                        RowMode::nested(on_conflict),
                     )?;
                     refs.extend(rel.columns.iter().map(|(target_col, fk)| NodeRef {
                         column: fk.clone(),
@@ -2099,7 +2087,23 @@ impl<'a> PlanningContext<'a> {
             Some(key) => WriteNodeKind::Update { key },
         };
         let updating = !matches!(kind, WriteNodeKind::Insert);
-        let node = push_node(nodes, table, kind, values, refs, path.to_string());
+        let mut node = push_node(nodes, table, kind, values, refs, path.to_string());
+        if let Some(value) = conflict {
+            if !table.has_upsert() {
+                return Err(invalid(format!(
+                    "`{path}`: `{}` rows cannot be upserted",
+                    table.type_name
+                )));
+            }
+            if let Some(oc) = self.plan_on_conflict(Some(&value), table, &[&nodes[node]])? {
+                let oc = nested_conflict(oc, &nodes[node], table, &parent_columns);
+                let returns = upsert_returns(&oc, &nodes[node], table);
+                nodes[node].kind = WriteNodeKind::Upsert(oc.clone());
+                if !returns {
+                    node = push_conflict_lookup(nodes, table, &oc, node);
+                }
+            }
+        }
 
         // To-many and many-to-many relations: `{ create: [<input>], connect: [<key>] }`, and
         // for updates `disconnect: [<key>]` and `set: [<key>]`
@@ -2107,6 +2111,10 @@ impl<'a> PlanningContext<'a> {
             let target = self.find_table(&rel.target_schema, &rel.target_table)?;
             let at = format!("{path}.{name}");
             let creates = list_items(value.get("create").cloned());
+            let on_conflict = value.get("onConflict").filter(|v| !v.is_null());
+            let delete_others = value.get("deleteOthers").and_then(|v| v.as_bool()) == Some(true);
+            // The related rows this input writes, which `deleteOthers` leaves
+            let mut keep: Vec<usize> = Vec::new();
             let item_list = |field: &str| {
                 if updating {
                     value
@@ -2118,6 +2126,11 @@ impl<'a> PlanningContext<'a> {
                 }
             };
             let set = item_list("set");
+            if delete_others && set.is_some() {
+                return Err(invalid(format!(
+                    "`{at}` cannot set both `set` and `deleteOthers`"
+                )));
+            }
             let disconnects = item_list("disconnect").unwrap_or_default();
             // `set` connects exactly the rows it lists, detaching the others
             let connects: Vec<(String, serde_json::Value)> = match &set {
@@ -2173,6 +2186,8 @@ impl<'a> PlanningContext<'a> {
                     "connectOrCreate",
                     "update",
                     "delete",
+                    "onConflict",
+                    "deleteOthers",
                 ];
                 if let Some(other) = others
                     .iter()
@@ -2250,26 +2265,33 @@ impl<'a> PlanningContext<'a> {
                         };
                         push_node(nodes, target, detach, Vec::new(), link(node), at.clone());
                     }
+                    if delete_others && (!target.operations.delete || target.primary_key.is_empty())
+                    {
+                        return Err(invalid(format!(
+                            "`{at}.deleteOthers`: `{}` rows cannot be deleted",
+                            target.type_name
+                        )));
+                    }
                     for (i, input) in creates.into_iter().enumerate() {
-                        self.plan_row_node(
+                        keep.push(self.plan_row_node(
                             nodes,
                             target,
                             input,
                             &format!("{at}.create[{i}]"),
                             link(node),
-                            None,
-                        )?;
+                            RowMode::nested(on_conflict),
+                        )?);
                     }
                     for (at, key) in &connects {
                         let key = self.plan_row_key(target, key, at)?;
-                        push_node(
+                        keep.push(push_node(
                             nodes,
                             target,
                             WriteNodeKind::Update { key },
                             Vec::new(),
                             link(node),
                             at.clone(),
-                        );
+                        ));
                     }
                     for (at, item) in &connect_or_create {
                         let key = self.plan_row_key(
@@ -2287,14 +2309,14 @@ impl<'a> PlanningContext<'a> {
                             .into_iter()
                             .filter(|v| !rel.columns.iter().any(|(c, _)| *c == v.column))
                             .collect();
-                        push_node(
+                        keep.push(push_node(
                             nodes,
                             target,
                             WriteNodeKind::UpdateOrInsert { key },
                             values,
                             link(node),
                             at.clone(),
-                        );
+                        ));
                     }
                     // Its own children only: the key, and this row's key in their foreign key
                     for (at, item) in &child_updates {
@@ -2309,14 +2331,14 @@ impl<'a> PlanningContext<'a> {
                             &format!("{at}.data"),
                             false,
                         )?;
-                        push_node(
+                        keep.push(push_node(
                             nodes,
                             target,
                             WriteNodeKind::UpdateRelated { key },
                             values,
                             link(node),
                             at.clone(),
-                        );
+                        ));
                     }
                     for (at, key) in &child_deletes {
                         let key = self.plan_row_key(target, key, at)?;
@@ -2327,6 +2349,27 @@ impl<'a> PlanningContext<'a> {
                             Vec::new(),
                             link(node),
                             at.clone(),
+                        );
+                    }
+                    if delete_others {
+                        let columns = target
+                            .primary_key
+                            .iter()
+                            .map(|k| {
+                                let cast = target.get_column(k).and_then(|c| c.pg_type.sql_cast());
+                                (k.clone(), cast, k.clone())
+                            })
+                            .collect();
+                        push_node(
+                            nodes,
+                            target,
+                            WriteNodeKind::DeleteOthers {
+                                keep: std::mem::take(&mut keep),
+                                columns,
+                            },
+                            Vec::new(),
+                            link(node),
+                            format!("{at}.deleteOthers"),
                         );
                     }
                     if let Some(items) = &sync {
@@ -2355,8 +2398,7 @@ impl<'a> PlanningContext<'a> {
                             }
                             rows.push(values);
                         }
-                        let key = target
-                            .primary_key
+                        let key = sync_key(target, &rows, &rel.columns)
                             .iter()
                             .map(|k| {
                                 (
@@ -2448,13 +2490,21 @@ impl<'a> PlanningContext<'a> {
                     }
                     for (i, input) in creates.into_iter().enumerate() {
                         let at = format!("{at}.create[{i}]");
-                        let t = self.plan_row_node(nodes, target, input, &at, Vec::new(), None)?;
+                        let mode = RowMode::nested(on_conflict);
+                        let t = self.plan_row_node(nodes, target, input, &at, Vec::new(), mode)?;
+                        keep.push(t);
                         let refs = source_refs.iter().cloned().chain(target_refs(t)).collect();
-                        push_node(nodes, junction, WriteNodeKind::Insert, Vec::new(), refs, at);
+                        // An upserted row may be linked already
+                        let kind = if on_conflict.is_some() {
+                            WriteNodeKind::Link
+                        } else {
+                            WriteNodeKind::Insert
+                        };
+                        push_node(nodes, junction, kind, Vec::new(), refs, at);
                     }
                     // An existing row may be related already: its junction row is kept
                     let link_kind = || {
-                        if updating {
+                        if may_exist {
                             WriteNodeKind::Link
                         } else {
                             WriteNodeKind::Insert
@@ -2474,6 +2524,7 @@ impl<'a> PlanningContext<'a> {
                         )?;
                         let kind = self.lookup_or_insert(target, key, &values);
                         let found = push_node(nodes, target, kind, values, Vec::new(), at.clone());
+                        keep.push(found);
                         let refs = source_refs
                             .iter()
                             .cloned()
@@ -2491,7 +2542,9 @@ impl<'a> PlanningContext<'a> {
                     for (at, key) in &connects {
                         let at = at.clone();
                         let key = self.plan_row_key(target, key, &at)?;
-                        let direct = j.target_columns.len() == key.len()
+                        // `deleteOthers` reads the keys of the rows to keep
+                        let direct = !delete_others
+                            && j.target_columns.len() == key.len()
                             && j.target_columns
                                 .iter()
                                 .all(|(_, t)| key.iter().any(|k| &k.column == t));
@@ -2522,6 +2575,7 @@ impl<'a> PlanningContext<'a> {
                                 Vec::new(),
                                 at.clone(),
                             );
+                            keep.push(lookup);
                             (
                                 Vec::new(),
                                 source_refs
@@ -2532,6 +2586,25 @@ impl<'a> PlanningContext<'a> {
                             )
                         };
                         push_node(nodes, junction, link_kind(), values, refs, at);
+                    }
+                    if delete_others {
+                        let columns = j
+                            .target_columns
+                            .iter()
+                            .map(|(jc, tc)| {
+                                let cast =
+                                    junction.get_column(jc).and_then(|c| c.pg_type.sql_cast());
+                                (jc.clone(), cast, tc.clone())
+                            })
+                            .collect();
+                        push_node(
+                            nodes,
+                            junction,
+                            WriteNodeKind::DeleteOthers { keep, columns },
+                            Vec::new(),
+                            source_refs.clone(),
+                            format!("{at}.deleteOthers"),
+                        );
                     }
                 }
             }
@@ -5479,6 +5552,162 @@ fn list_items(value: Option<serde_json::Value>) -> Vec<serde_json::Value> {
 fn one_of(value: &serde_json::Value) -> (Option<&serde_json::Value>, Option<&serde_json::Value>) {
     let field = |name: &str| value.get(name).filter(|v| !v.is_null());
     (field("connect"), field("create"))
+}
+
+/// How [`plan_row_node`](PlanningContext::plan_row_node) writes a row.
+enum RowMode {
+    /// Inserted. `upserting`: a top-level row whose mutation has `onConflict`, which the
+    /// caller adds.
+    Insert { upserting: bool },
+    /// Inserted with this nested `onConflict`.
+    Upsert(serde_json::Value),
+    /// The existing row with this key is updated.
+    Update(Vec<WhereCondition>),
+}
+
+impl RowMode {
+    /// A nested `create`, with the `onConflict` beside it.
+    fn nested(on_conflict: Option<&serde_json::Value>) -> Self {
+        match on_conflict {
+            Some(value) => Self::Upsert(value.clone()),
+            None => Self::Insert { upserting: false },
+        }
+    }
+}
+
+/// Columns the insert of `node` sets.
+fn set_columns(node: &WriteNode) -> impl Iterator<Item = &String> {
+    node.values
+        .iter()
+        .map(|v| &v.column)
+        .chain(node.refs.iter().map(|r| &r.column))
+}
+
+/// Columns an upsert without `update` takes from the proposed row: those it sets, apart from
+/// the conflict key and the primary key.
+fn default_updates(oc: &OnConflict, node: &WriteNode, table: &TableMetadata) -> Vec<String> {
+    set_columns(node)
+        .filter(|c| !oc.columns.iter().any(|(k, _)| k == *c) && !table.primary_key.contains(c))
+        .cloned()
+        .collect()
+}
+
+/// `oc` for a nested row: its `update` columns spelled out, with the foreign key the parent
+/// row fills (`parent_columns`), since a row nested under another always relates to it.
+fn nested_conflict(
+    oc: OnConflict,
+    node: &WriteNode,
+    table: &TableMetadata,
+    parent_columns: &[String],
+) -> OnConflict {
+    let mut link = parent_columns
+        .iter()
+        .filter(|c| !oc.columns.iter().any(|(k, _)| k == *c))
+        .cloned()
+        .peekable();
+    if oc.do_nothing || oc.do_select {
+        if link.peek().is_none() {
+            return OnConflict {
+                update: Some(Vec::new()),
+                ..oc
+            };
+        }
+        return OnConflict {
+            update: Some(link.collect()),
+            do_nothing: false,
+            do_select: false,
+            ..oc
+        };
+    }
+    let mut update = match &oc.update {
+        Some(columns) => columns.clone(),
+        None => default_updates(&oc, node, table),
+    };
+    for column in link {
+        if !update.contains(&column) {
+            update.push(column);
+        }
+    }
+    OnConflict {
+        update: Some(update),
+        ..oc
+    }
+}
+
+/// The upsert of `node` returns its row on conflict too (`DO NOTHING` returns none).
+fn upsert_returns(oc: &OnConflict, node: &WriteNode, table: &TableMetadata) -> bool {
+    if oc.do_nothing || oc.do_select {
+        return oc.do_select;
+    }
+    match &oc.update {
+        Some(columns) => !columns.is_empty(),
+        None => !default_updates(oc, node, table).is_empty(),
+    }
+}
+
+/// Appends the lookup, by its conflict key, of the row node `upserted` inserted or left
+/// alone, and returns its index.
+fn push_conflict_lookup(
+    nodes: &mut Vec<WriteNode>,
+    table: &TableMetadata,
+    oc: &OnConflict,
+    upserted: usize,
+) -> usize {
+    let row = &nodes[upserted];
+    let mut key = Vec::new();
+    let mut refs = Vec::new();
+    for (column, cast) in &oc.columns {
+        if let Some(r) = row.refs.iter().find(|r| &r.column == column) {
+            refs.push(r.clone());
+            continue;
+        }
+        key.push(WhereCondition {
+            column: column.clone(),
+            operator: "=".to_string(),
+            value: row
+                .values
+                .iter()
+                .find(|v| &v.column == column)
+                .map(|v| v.value.clone())
+                .unwrap_or_default(),
+            pg_cast: cast.clone(),
+        });
+    }
+    let path = row.path.clone();
+    let kind = WriteNodeKind::Lookup { key };
+    let lookup = push_node(nodes, table, kind, Vec::new(), refs, path);
+    nodes[lookup].after.push(upserted);
+    lookup
+}
+
+/// Columns `sync` matches `rows` with children by: the primary key when a row sets it, else
+/// the first unique key every row sets, else the primary key. Columns the parent fills
+/// (`parent`: `(child column, parent column)`) count as set and are left out, as only the
+/// parent's own children are matched.
+fn sync_key(
+    table: &TableMetadata,
+    rows: &[Vec<ColumnValue>],
+    parent: &[(String, String)],
+) -> Vec<String> {
+    let own = |columns: Vec<String>| -> Vec<String> {
+        columns
+            .into_iter()
+            .filter(|c| !parent.iter().any(|(p, _)| p == c))
+            .collect()
+    };
+    let sets = |row: &Vec<ColumnValue>, column: &String| {
+        row.iter()
+            .any(|v| &v.column == column && !v.value.is_null())
+    };
+    let primary = own(table.primary_key.clone());
+    if rows.iter().any(|r| primary.iter().any(|c| sets(r, c))) {
+        return primary;
+    }
+    table
+        .conflict_keys()
+        .map(|(_, columns)| own(columns.iter().map(|c| c.name.clone()).collect()))
+        .find(|key| !rows.is_empty() && rows.iter().all(|r| key.iter().all(|c| sets(r, c))))
+        .unwrap_or(primary)
 }
 
 /// Appends a node for a row of `table` and returns its index.

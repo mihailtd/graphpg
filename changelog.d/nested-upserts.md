@@ -1,0 +1,4 @@
+- Nested upserts: a nested `create` takes `onConflict`, like a top-level create, through to-one, one-to-many and many-to-many relations at any depth. One mutation can write a whole document and be sent again safely. `deleteOthers: true` leaves only the listed rows related, and a conflict key's foreign key columns can come from a relation ([nested upserts](docs/graphql-api.md#nested-upserts)).
+- `sync` also matches children by a unique key when the rows leave the primary key out. Until now such rows failed with a unique violation if the child existed.
+- Creates with `onConflict` that `connect` many-to-many rows can be repeated: links that already exist are kept instead of failing.
+- Upserts with nested rows send fewer statements: the upserted rows' keys are read from the write itself when it returns them, and links are written together.

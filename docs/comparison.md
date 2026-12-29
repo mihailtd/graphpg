@@ -277,7 +277,7 @@ Rows differ in three ways worth knowing: field names are **camelCase** (`created
 ### When graphpg fits better
 
 - You want **GraphQL and REST from one service**, with the same filters, pagination, errors and limits in both.
-- You write **related rows together**: nested writes, `connectOrCreate`, `MERGE`-based child syncing, optimistic `If-Match`, the row as it was (`Prefer: previous`).
+- You write **related rows together**: nested writes and upserts, `connectOrCreate`, `MERGE`-based child syncing, optimistic `If-Match`, the row as it was (`Prefer: previous`).
 - You paginate with **stable keyset cursors**, or need richer **aggregates** (`HAVING`, percentiles, time-bucketed groups).
 - You want a **typed OpenAPI 3.1 document** that is pinned in CI and describes parameters and nested bodies, and an offline reference UI.
 - You want **safety limits** (depth, cost, bulk, timeouts) and **masked errors** built in.

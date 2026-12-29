@@ -1665,6 +1665,9 @@ impl SchemaBuilder {
         // creates, then by updates
         let mut nested_targets: Vec<(&TableMetadata, [bool; 4])> = Vec::new();
 
+        // Tables with a `<Type>OnConflict`, which nested creates take too
+        let mut upserts: HashSet<&str> = HashSet::new();
+
         for table in &catalog.tables {
             let type_name = &table.type_name;
             let writable: Vec<&ColumnMetadata> = table.writable_columns().collect();
@@ -1796,6 +1799,7 @@ impl SchemaBuilder {
             }
             if upsert {
                 mutation_types_sdl.push_str(&Self::on_conflict_sdl(table, &writable));
+                upserts.insert(type_name.as_str());
             }
 
             let mut payloads: HashSet<String> = HashSet::new();
@@ -1915,7 +1919,12 @@ impl SchemaBuilder {
         }
 
         for (target, used) in nested_targets {
-            mutation_types_sdl.push_str(&Self::relation_inputs_sdl(catalog, target, used));
+            mutation_types_sdl.push_str(&Self::relation_inputs_sdl(
+                catalog,
+                target,
+                used,
+                upserts.contains(target.type_name.as_str()),
+            ));
         }
 
         sdl.push_str(&mutation_types_sdl);
@@ -1974,11 +1983,13 @@ impl SchemaBuilder {
     }
 
     /// Relation inputs of `table` that `used` flags: `[<Type>ToOneInput, <Type>ToManyInput,
-    /// <Type>ToOneUpdateInput, <Type>ToManyUpdateInput]` (and `<Type>KeyInput`).
+    /// <Type>ToOneUpdateInput, <Type>ToManyUpdateInput]` (and `<Type>KeyInput`). `upsert`: the
+    /// table has a `<Type>OnConflict`, which nested creates take.
     fn relation_inputs_sdl(
         catalog: &DatabaseCatalog,
         table: &TableMetadata,
         used: [bool; 4],
+        upsert: bool,
     ) -> String {
         let [to_one, to_many, to_one_update, to_many_update] = used;
         let type_name = &table.type_name;
@@ -1989,6 +2000,26 @@ impl SchemaBuilder {
             && !table.primary_key.is_empty()
             && table.writable_columns().next().is_some();
         let connect_or_create = connect && create;
+        let on_conflict = |rows: &str| {
+            if !(create && upsert) {
+                return String::new();
+            }
+            format!(
+                "  \"\"\"What `create` does when {rows} has the same unique key as an existing `{type_name}`: \
+                 update that row, or leave it, and relate to it.\"\"\"\n  onConflict: {type_name}OnConflict\n"
+            )
+        };
+        let delete_others = if (create || connect)
+            && table.operations.delete
+            && !table.primary_key.is_empty()
+        {
+            format!(
+                "  \"\"\"Leave only the rows this input creates, connects or updates related: its other `{type_name}` \
+                 children are deleted, other linked rows are unlinked.\"\"\"\n  deleteOthers: Boolean\n"
+            )
+        } else {
+            String::new()
+        };
         if connect_or_create {
             sdl.push_str(&format!(
                 "\"\"\"The `{type_name}` with a key, created if there is none (its nested relations are not written).\"\"\"\ninput {type_name}ConnectOrCreateInput {{\n  \
@@ -2039,6 +2070,7 @@ impl SchemaBuilder {
             }
             if create {
                 sdl.push_str(&format!("  \"\"\"A new `{type_name}`, created first.\"\"\"\n  create: Create{type_name}Input\n"));
+                sdl.push_str(&on_conflict("it"));
             }
             if connect_or_create {
                 sdl.push_str(&format!("  \"\"\"An existing `{type_name}`, or a new one if none has the key.\"\"\"\n  connectOrCreate: {type_name}ConnectOrCreateInput\n"));
@@ -2049,6 +2081,7 @@ impl SchemaBuilder {
             sdl.push_str(&format!("\"\"\"`{type_name}` rows to relate to the new row.\"\"\"\ninput {type_name}ToManyInput {{\n"));
             if create {
                 sdl.push_str(&format!("  \"\"\"New `{type_name}` rows, created after it.\"\"\"\n  create: [Create{type_name}Input!]\n"));
+                sdl.push_str(&on_conflict("a row"));
             }
             if connect {
                 sdl.push_str(&format!("  \"\"\"Existing `{type_name}` rows.\"\"\"\n  connect: [{type_name}KeyInput!]\n"));
@@ -2056,6 +2089,7 @@ impl SchemaBuilder {
             if connect_or_create {
                 sdl.push_str(&format!("  \"\"\"Existing `{type_name}` rows, or new ones for keys no row has.\"\"\"\n  connectOrCreate: [{type_name}ConnectOrCreateInput!]\n"));
             }
+            sdl.push_str(&delete_others);
             sdl.push_str("}\n\n");
         }
         if to_one_update {
@@ -2069,6 +2103,7 @@ impl SchemaBuilder {
             }
             if create {
                 sdl.push_str(&format!("  \"\"\"A new `{type_name}`, created first.\"\"\"\n  create: Create{type_name}Input\n"));
+                sdl.push_str(&on_conflict("it"));
             }
             if connect_or_create {
                 sdl.push_str(&format!("  \"\"\"An existing `{type_name}`, or a new one if none has the key.\"\"\"\n  connectOrCreate: {type_name}ConnectOrCreateInput\n"));
@@ -2082,6 +2117,7 @@ impl SchemaBuilder {
             sdl.push_str(&format!("\"\"\"`{type_name}` rows to relate to, or detach from, the updated row.\"\"\"\ninput {type_name}ToManyUpdateInput {{\n"));
             if create {
                 sdl.push_str(&format!("  \"\"\"New `{type_name}` rows, related to it.\"\"\"\n  create: [Create{type_name}Input!]\n"));
+                sdl.push_str(&on_conflict("a row"));
             }
             if connect {
                 sdl.push_str(&format!(
@@ -2093,6 +2129,7 @@ impl SchemaBuilder {
             if connect_or_create {
                 sdl.push_str(&format!("  \"\"\"Existing `{type_name}` rows to relate to it, or new ones for keys no row has.\"\"\"\n  connectOrCreate: [{type_name}ConnectOrCreateInput!]\n"));
             }
+            sdl.push_str(&delete_others);
             if connect && updatable {
                 sdl.push_str(&format!(
                     "  \"\"\"Changes to related `{type_name}` rows (its own children only, not linked rows).\"\"\"\n  update: [{type_name}UpdateByKeyInput!]\n"
@@ -2105,7 +2142,7 @@ impl SchemaBuilder {
                 create && updatable && table.operations.delete && catalog.server_version >= 170000;
             if sync {
                 sdl.push_str(&format!(
-                    "  \"\"\"The related `{type_name}` rows, exactly (its own children only, one `MERGE`): rows whose key matches a child update it, \
+                    "  \"\"\"The related `{type_name}` rows, exactly (its own children only, one `MERGE`): rows whose primary or unique key matches a child update it, \
                      the others are created, and children none matches are deleted. Every row sets the same fields.\"\"\"\n  sync: [Create{type_name}Input!]\n"
                 ));
             }
