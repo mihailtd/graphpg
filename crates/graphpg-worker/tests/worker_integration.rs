@@ -3000,9 +3000,18 @@ async fn expired_and_too_many_logs_are_dropped() {
     assert!(!left.contains(&name(200).1), "older than 7 days");
     assert!(left.contains(&name(100).1) && left.contains(&name(50).1));
 
-    // Each has about 6 MB: only the newer one fits
+    // Each has about 6 MB: only the newer one fits, besides what other tests logged by now
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT sum(pg_total_relation_size(inhrelid))::bigint / 1024 / 1024 FROM pg_inherits
+         WHERE inhparent = 'graphpg_worker.logs'::regclass
+           AND inhrelid::regclass::text > 'graphpg_worker.' || $1",
+    )
+    .bind(name(50).1)
+    .fetch_one(&pool)
+    .await
+    .expect("size of newer logs");
     let small = LogStoreConfig {
-        max_size_mb: 10,
+        max_size_mb: u32::try_from(logged).unwrap() + 10,
         ..config
     };
     maintain(small).await.expect("maintain");
@@ -3194,9 +3203,9 @@ telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}
     assert_eq!(
         steps,
         [
-            ("message", "done", 2),
+            ("message", "done", 1),
             ("customer", "done", 1),
-            ("order", "done", 2),
+            ("order", "done", 1),
             ("save", "done", 2),
             ("never", "skipped", 1),
             ("count", "done", 1),
@@ -3245,7 +3254,10 @@ telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}
     let ok = finished(ok["id"].as_str().unwrap().to_string()).await;
     assert_eq!(ok["steps"][0]["output"], Value::Null);
 
-    let workflows = get_json(format!("{base}/workflows")).await;
+    // The database has some of other tests
+    let mut workflows = get_json(format!("{base}/workflows")).await;
+    let all = workflows.as_array_mut().unwrap();
+    all.retain(|workflow| workflow["source"] == "config");
     assert_eq!(workflows[0]["name"], "broken");
     assert_eq!(
         (&workflows[0]["runs"], &workflows[0]["failed"]),
@@ -3262,4 +3274,677 @@ telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}
 
     let _ = stop.send(());
     worker.await.expect("join").expect("worker stops cleanly");
+}
+
+/// A worker with a board, for workflows that are made while it runs.
+struct EditableWorker {
+    pool: PgPool,
+    base: String,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EditableWorker {
+    async fn start(worker: &str) -> Self {
+        let pool = connect_and_setup().await;
+        let yaml = format!(
+            "worker:\n  poll_interval: 100ms\n  shutdown_grace: 5s\n{worker}\ntelemetry: {{ logs: {{ store: {{ enabled: false }} }} }}"
+        );
+        let mut config = graphpg_worker::config::load_from_str(&yaml).expect("config");
+        config.board = BoardConfig {
+            enabled: Some(true),
+            listen: free_addr(),
+            ..Default::default()
+        };
+        let base = format!("http://{}/api/v1/graphpg", config.board.listen);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let worker = run_with_shutdown(pool.clone(), config, Mode::Dev, None, async move {
+            let _ = stopped.await;
+        });
+        let task = tokio::spawn(async move { worker.await.expect("worker stops cleanly") });
+        for _ in 0..100 {
+            if reqwest::get(format!("{base}/editor")).await.is_ok() {
+                return Self {
+                    pool,
+                    base,
+                    stop,
+                    task,
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the worker did not start");
+    }
+
+    async fn send(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let response = reqwest::Client::new()
+            .request(method, format!("{}/{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .expect("an answer");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("json"))
+    }
+
+    async fn save(&self, name: &str, yaml: &str) -> i64 {
+        let response = reqwest::Client::new()
+            .put(format!("{}/workflows/{name}", self.base))
+            .header("content-type", "application/yaml")
+            .body(yaml.to_string())
+            .send()
+            .await
+            .expect("an answer");
+        let body: Value = response.json().await.expect("json");
+        body["version"].as_i64().unwrap_or_else(|| panic!("{body}"))
+    }
+
+    async fn run(&self, name: &str, payload: Value) -> String {
+        let body = json!({ "payload": payload });
+        let (_, answer) = self
+            .send("POST", &format!("workflows/{name}/run"), body)
+            .await;
+        answer["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .to_string()
+    }
+
+    /// The job once `ready`, which gets it as the API answers.
+    async fn job(&self, id: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        let mut job = Value::Null;
+        for _ in 0..200 {
+            job = get_json(format!("{}/jobs/{id}", self.base)).await;
+            if ready(&job) {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("it did not get there: {job}");
+    }
+
+    async fn finished(&self, id: &str) -> Value {
+        self.job(id, |job| {
+            job["status"] == "Done" || job["status"] == "Killed"
+        })
+        .await
+    }
+
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        self.task.await.expect("join");
+    }
+}
+
+fn statuses(job: &Value) -> Vec<(String, String)> {
+    let steps = job["steps"].as_array().unwrap_or_else(|| panic!("{job}"));
+    let text = |value: &Value| value.as_str().unwrap().to_string();
+    steps
+        .iter()
+        .map(|step| (text(&step["name"]), text(&step["status"])))
+        .collect()
+}
+
+fn step<'a>(job: &'a Value, name: &str) -> &'a Value {
+    let steps = job["steps"].as_array().unwrap();
+    steps.iter().find(|step| step["name"] == name).unwrap()
+}
+
+fn unique(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::now_v7().simple())
+}
+
+#[tokio::test]
+async fn workflows_branch_and_run_side_by_side() {
+    let queue = unique("q_graph");
+    let worker = EditableWorker::start(&format!("  queues: {{ {queue}: {{}} }}")).await;
+    let name = unique("graph");
+    worker
+        .save(
+            &name,
+            &format!(
+                r#"
+queue: {queue}
+inputs: [{{ name: total, type: number, required: true }}, {{ name: limit, type: number, default: 100 }}]
+steps:
+  - {{ name: check, kind: if, condition: .payload.total > .payload.limit }}
+  - {{ name: large, kind: sql, needs: [check.yes], statement: SELECT 'large' AS size, rows: true }}
+  - {{ name: after_large, kind: map, expression: '1' }}
+  - {{ name: small, kind: sql, needs: [check.no], statement: SELECT 'small' AS size, rows: true }}
+  - {{ name: skipped, kind: map, when: 'false', expression: '1' }}
+  - {{ name: join, kind: map, needs: [after_large, skipped], expression: '[.steps.large, .steps.small, .steps.slow_a]' }}
+  - {{ name: slow_a, kind: sql, needs: [], statement: SELECT pg_sleep(0.6) }}
+  - {{ name: slow_b, kind: sql, needs: [], statement: SELECT pg_sleep(0.6) }}
+"#
+            ),
+        )
+        .await;
+
+    // The payload is checked before there is a run
+    let run = format!("workflows/{name}/run");
+    for payload in [json!({}), json!({"total": "x"}), json!([1])] {
+        let (status, answer) = worker
+            .send("POST", &run, json!({ "payload": payload }))
+            .await;
+        assert_eq!(status, 422, "{answer}");
+    }
+
+    let id = worker.run(&name, json!({"total": 5})).await;
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let time = |name: &str, field: &str| {
+        let at = step(&job, name)[field].as_str().unwrap();
+        chrono::DateTime::parse_from_rfc3339(at).unwrap()
+    };
+    assert!(
+        time("slow_a", "started_at") < time("slow_b", "finished_at")
+            && time("slow_b", "started_at") < time("slow_a", "finished_at"),
+        "side by side: {job}"
+    );
+    let expected = |large: &str, small: &str, skipped: &str| {
+        [
+            ("check", "done"),
+            ("large", large),
+            ("after_large", large),
+            ("small", small),
+            ("skipped", skipped),
+            ("join", "done"),
+            ("slow_a", "done"),
+            ("slow_b", "done"),
+        ]
+        .map(|(name, status)| (name.to_string(), status.to_string()))
+    };
+    assert_eq!(statuses(&job), expected("not_reached", "done", "skipped"));
+    // Results of steps that do not come before it are not there, whatever was faster
+    assert_eq!(
+        step(&job, "join")["output"],
+        json!([null, [{"size": "small"}], null])
+    );
+
+    let id = worker.run(&name, json!({"total": 500})).await;
+    let job = worker.finished(&id).await;
+    assert_eq!(
+        statuses(&job),
+        expected("done", "not_reached", "not_reached")
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn runs_wait_for_signals_and_times() {
+    let queue = unique("q_wait");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ max_attempts: 2, backoff: 50ms, max_backoff: 50ms }} }} }}"
+    ))
+    .await;
+    let name = unique("wait");
+    let definition = format!(
+        r#"
+queue: {queue}
+steps:
+  - {{ name: once, kind: sql, statement: SELECT 1 AS n, rows: true }}
+  - {{ name: answer, kind: wait, signal: '"answer:" + .payload.order', timeout: 2s }}
+  - {{ name: yes, kind: map, needs: [answer.received], expression: .steps.answer.payload }}
+  - {{ name: late, kind: map, needs: [answer.timeout], expression: '"late"' }}
+"#
+    );
+    worker.save(&name, &definition).await;
+    let is_waiting = |job: &Value| job["waiting"] == true;
+    let signal = |order: String, payload: Value| {
+        let path = format!("signals/answer:{order}");
+        let worker = &worker;
+        async move {
+            let body = json!({ "payload": payload });
+            worker.send("POST", &path, body).await.1["runs"].clone()
+        }
+    };
+
+    // Wakes the run, and only the one that waits for it
+    let order = unique("order");
+    let id = worker.run(&name, json!({ "order": order })).await;
+    let other = worker.run(&name, json!({"order": unique("other")})).await;
+    worker.job(&id, is_waiting).await;
+    worker.job(&other, is_waiting).await;
+    assert_eq!(signal(order.clone(), json!({"ok": true})).await, 1);
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    assert_eq!(step(&job, "yes")["output"], json!({"ok": true}));
+    assert_eq!(step(&job, "late")["status"], "not_reached");
+    assert_eq!(step(&job, "once")["attempts"], 1);
+    assert_eq!(step(&job, "answer")["attempts"], 1, "{job}");
+    assert_eq!(signal(order, json!({})).await, 0, "nobody waits any more");
+
+    let job = worker.finished(&other).await;
+    assert_eq!(step(&job, "late")["output"], "late");
+    assert_eq!(step(&job, "yes")["status"], "not_reached");
+
+    // Many at once, each signalled around the time it goes to sleep
+    let mut runs = Vec::new();
+    for n in 0..40u64 {
+        let order = unique("race");
+        let id = worker.run(&name, json!({ "order": order })).await;
+        let pool = worker.pool.clone();
+        let sent = tokio::spawn(async move {
+            // The run must have started: earlier signals are not for it
+            for _ in 0..500 {
+                let started: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM graphpg_worker.workflow_runs WHERE job_id = $1)",
+                )
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if started {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(n % 20)).await;
+            sqlx::query("SELECT graphpg_worker.signal($1, '{\"n\": 1}')")
+                .bind(format!("answer:{order}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            id
+        });
+        runs.push(sent);
+    }
+    for run in runs {
+        let job = worker.finished(&run.await.unwrap()).await;
+        assert_eq!(
+            step(&job, "answer")["output"]["outcome"],
+            "received",
+            "{job}"
+        );
+    }
+
+    // More waits than tries, and then a failure that is tried again
+    let name = unique("delays");
+    worker
+        .save(
+            &name,
+            &format!(
+                r#"
+queue: {queue}
+steps:
+  - {{ name: a, kind: delay, for: 200ms }}
+  - {{ name: b, kind: delay, for: 200ms }}
+  - {{ name: c, kind: delay, for: 200ms }}
+  - {{ name: past, kind: delay, until: '0' }}
+  - {{ name: fails, kind: sql, statement: "DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '55000'; END $$" }}
+"#
+            ),
+        )
+        .await;
+    let id = worker.run(&name, json!({})).await;
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Killed");
+    assert_eq!(step(&job, "fails")["attempts"], 2, "{job}");
+    assert_eq!(step(&job, "c")["status"], "done");
+
+    // Replayed, once corrected: only the last step is left
+    let fixed = format!("queue: {queue}\nsteps: [{{ name: a, kind: delay, for: 200ms }}, {{ name: fails, kind: map, expression: '\"ok\"' }}]");
+    worker.save(&name, &fixed).await;
+    let replay = format!("jobs/{id}/replay");
+    assert_eq!(worker.send("POST", &replay, json!({})).await.0, 200);
+    let job = worker.finished(&id).await;
+    assert_eq!(step(&job, "fails")["output"], "ok", "{job}");
+    assert_eq!(step(&job, "a")["attempts"], 1);
+
+    // One that waits can be cancelled
+    let id = worker
+        .run(
+            &worker_long_wait(&worker, &queue).await,
+            json!({"order": "never"}),
+        )
+        .await;
+    worker.job(&id, is_waiting).await;
+    let cancel = format!("jobs/{id}/cancel");
+    assert_eq!(worker.send("POST", &cancel, json!({})).await.0, 200);
+    let job = worker.finished(&id).await;
+    assert_eq!(job["cancelled"], true);
+    assert_eq!(worker.send("POST", &cancel, json!({})).await.0, 409);
+    worker.stop().await;
+}
+
+async fn worker_long_wait(worker: &EditableWorker, queue: &str) -> String {
+    let name = unique("long");
+    let yaml = format!("queue: {queue}\nsteps: [{{ name: w, kind: delay, for: 30d }}]");
+    worker.save(&name, &yaml).await;
+    name
+}
+
+#[tokio::test]
+async fn workflows_are_saved_as_versions() {
+    let queue = unique("q_edit");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{}} }}\n  targets: {{ fixed: {{ kind: workflow, queue: {queue}, steps: [{{ name: a, kind: http, url: 'https://hooks.test/secret', headers: {{ x: secret }} }}] }} }}"
+    ))
+    .await;
+    let name = unique("edited");
+    let path = format!("workflows/{name}");
+    let definition = |value: i32| {
+        json!({ "queue": queue, "steps": [
+            { "name": "wait", "kind": "delay", "for": "1s" },
+            { "name": "a", "kind": "map", "expression": value.to_string() }
+        ]})
+    };
+    let save = |value: i32, version: Value| {
+        let body = json!({ "definition": definition(value), "version": version });
+        worker.send("PUT", &path, body)
+    };
+    assert_eq!(save(1, json!(null)).await.1["version"], 1);
+    assert_eq!(save(1, json!(null)).await.0, 422, "the name is taken");
+    let old = worker.run(&name, json!({})).await;
+    worker.job(&old, |job| job["waiting"] == true).await;
+
+    assert_eq!(save(1, json!(1)).await.1["version"], 1, "nothing changed");
+    assert_eq!(save(2, json!(1)).await.1["version"], 2);
+    let (status, answer) = save(3, json!(1)).await;
+    assert_eq!(
+        (status, &answer["version"]),
+        (409, &json!(2)),
+        "someone else was faster"
+    );
+
+    // A run keeps the version it started with
+    let new = worker.run(&name, json!({})).await;
+    for (id, value) in [(&old, 1), (&new, 2)] {
+        let job = worker.finished(id).await;
+        assert_eq!(step(&job, "a")["output"], value, "{job}");
+    }
+
+    let detail = get_json(format!("{}/{path}?version=1", worker.base)).await;
+    assert_eq!(detail["definition"]["steps"][1]["expression"], "1");
+    assert_eq!(detail["versions"].as_array().unwrap().len(), 2);
+    let yaml = reqwest::get(format!("{}/{path}/yaml", worker.base))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(yaml.starts_with("queue: "), "{yaml}");
+    assert_eq!(
+        worker.save(&name, &yaml).await,
+        2,
+        "the export is the same workflow"
+    );
+
+    // What is wrong is told by step and field, and not saved
+    let wrong = json!({ "definition": { "queue": queue, "steps": [
+        { "name": "a", "kind": "map", "expression": ".x |" }
+    ]}, "version": 2 });
+    let (status, answer) = worker.send("PUT", &path, wrong).await;
+    assert_eq!(status, 422);
+    assert_eq!(answer["problems"][0]["step"], "a");
+    assert_eq!(answer["problems"][0]["field"], "expression");
+
+    // Those of the configuration are shown without secrets, and stay as they are
+    let fixed = get_json(format!("{}/workflows/fixed", worker.base)).await;
+    assert_eq!(
+        (&fixed["editable"], &fixed["source"]),
+        (&json!(false), &json!("config"))
+    );
+    assert!(!fixed.to_string().contains("secret"), "{fixed}");
+    let body = json!({ "definition": definition(1), "version": null });
+    assert_eq!(worker.send("PUT", "workflows/fixed", body).await.0, 422);
+
+    // Without a sign-in, a page that has its name point here changes nothing
+    let rebound = reqwest::Client::new()
+        .put(format!("{}/{path}", worker.base))
+        .header("host", "evil.example")
+        .json(&json!({ "definition": definition(9), "version": 2 }));
+    assert_eq!(rebound.send().await.unwrap().status(), 403);
+
+    let late = worker.run(&name, json!({})).await;
+    worker.job(&late, |job| job["waiting"] == true).await;
+    assert_eq!(worker.send("DELETE", &path, json!({})).await.0, 200);
+    assert_eq!(worker.send("GET", &path, json!({})).await.0, 404);
+    let job = worker.finished(&late).await;
+    assert!(job["result"].to_string().contains("was deleted"), "{job}");
+    assert_eq!(
+        save(5, json!(null)).await.1["version"],
+        3,
+        "made again: versions go on"
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn stored_workflows_run_on_schedules_once() {
+    let queue = unique("q_plan");
+    let queues = format!("  queues: {{ {queue}: {{}} }}");
+    let (worker, second) = (
+        EditableWorker::start(&queues).await,
+        EditableWorker::start(&queues).await,
+    );
+    let name = unique("plan");
+    let yaml = format!(
+        "queue: {queue}\ninputs: [{{ name: day, required: true }}]\nschedule: {{ cron: '* * * * * *', payload: {{ day: today }} }}\nsteps: [{{ name: a, kind: map, expression: .payload.day }}]"
+    );
+    worker.save(&name, &yaml).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    worker
+        .save(
+            &name,
+            &yaml.replace("schedule: { cron", "schedule: { catch_up: none, cron"),
+        )
+        .await;
+    let runs = get_json(format!("{}/workflows/{name}/runs", worker.base)).await;
+    let count = runs["runs"].as_array().unwrap().len();
+    // Every look adds the latest one only
+    assert!((1..=6).contains(&count), "{runs}");
+    let keys: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT idempotency_key FROM apalis.jobs WHERE job_type = $1")
+            .bind(&queue)
+            .fetch_all(&worker.pool)
+            .await
+            .unwrap();
+    assert!(keys
+        .iter()
+        .flatten()
+        .all(|key| key.starts_with("cron:workflow:plan")));
+    let schedules = get_json(format!("{}/schedules", worker.base)).await;
+    let schedule = schedules
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["target"] == name.as_str());
+    assert!(schedule.unwrap()["next_run"].is_string());
+    assert_eq!(
+        worker
+            .send("DELETE", &format!("workflows/{name}"), json!({}))
+            .await
+            .0,
+        200
+    );
+    worker.stop().await;
+    second.stop().await;
+}
+
+type Files = Arc<Mutex<HashMap<String, (String, Vec<u8>)>>>;
+
+/// What a storage with the S3 API does, without looking at the signature.
+async fn storage(
+    State(files): State<Files>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    assert!(uri.query().unwrap().contains("X-Amz-Signature="));
+    let mut files = files.lock().unwrap();
+    let key = uri.path().to_string();
+    match method.as_str() {
+        "PUT" => {
+            let kind = headers["content-type"].to_str().unwrap().to_string();
+            files.insert(key, (kind, body.to_vec()));
+            StatusCode::OK.into_response()
+        }
+        "DELETE" => {
+            files.remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ if uri.query().unwrap().contains("list-type=2") => {
+            let objects: String = files
+                .iter()
+                .map(|(key, (_, body))| {
+                    let key = key.trim_start_matches("/docs/");
+                    format!("<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"e\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", body.len())
+                })
+                .collect();
+            format!("<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><EncodingType>url</EncodingType>{objects}</ListBucketResult>").into_response()
+        }
+        _ => match files.get(&key) {
+            Some((kind, body)) => ([("content-type", kind.clone())], body.clone()).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                "<Error><Code>NoSuchKey</Code></Error>",
+            )
+                .into_response(),
+        },
+    }
+}
+
+/// Takes emails over SMTP, refusing those to `refused@…`.
+async fn mail_server(mails: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mails = mails.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                stream.write_all(b"220 test\r\n").await.unwrap();
+                let (mut line, mut data) = (String::new(), None::<String>);
+                while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let answer = if let Some(text) = &mut data {
+                        if line == ".\r\n" {
+                            mails.lock().unwrap().push(data.take().unwrap());
+                            "250 ok\r\n"
+                        } else {
+                            text.push_str(&line);
+                            ""
+                        }
+                    } else if line.starts_with("RCPT TO:<refused@") {
+                        "550 no such user\r\n"
+                    } else if line.starts_with("DATA") {
+                        data = Some(String::new());
+                        "354 go on\r\n"
+                    } else if line.starts_with("QUIT") {
+                        "221 bye\r\n"
+                    } else {
+                        "250 ok\r\n"
+                    };
+                    stream.write_all(answer.as_bytes()).await.unwrap();
+                    line.clear();
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn workflows_work_with_files_and_send_emails() {
+    let files = Files::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(
+            "/api/tags",
+            get(|headers: HeaderMap| async move {
+                Json(json!({ "key": headers["x-key"].to_str().unwrap() }))
+            }),
+        )
+        .fallback(storage)
+        .with_state(files.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let mails = Arc::new(Mutex::new(Vec::new()));
+    let smtp = mail_server(mails.clone()).await;
+
+    let queue = unique("q_files");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ max_attempts: 2, backoff: 50ms }} }} }}
+  s3: {{ docs: {{ endpoint: 'http://{store}', bucket: docs, access_key_id: id, secret_access_key: key }} }}
+  http: {{ api: {{ url: 'http://{store}/api', headers: {{ x-key: from-config }} }} }}
+  smtp: {{ mail: {{ url: 'smtp://{smtp}', from: 'Shop <shop@example.com>' }} }}"
+    ))
+    .await;
+    let name = unique("files");
+    worker
+        .save(
+            &name,
+            &format!(
+                r#"
+queue: {queue}
+steps:
+  - {{ name: put, kind: s3, operation: put, key: '"in/" + .payload.name', content: '"AP8=" ', as: base64, content_type: image/png }}
+  - {{ name: list, kind: s3, operation: list, key: '"in/"' }}
+  - {{ name: file, kind: s3, operation: get, key: '.steps.list.objects[0].key', as: base64 }}
+  - {{ name: link, kind: s3, operation: presign, key: '"in/" + .payload.name' }}
+  - {{ name: download, kind: http, method: GET, link: .steps.link.url, response: base64 }}
+  - {{ name: tags, kind: http, connection: api, method: GET, url: tags }}
+  - {{ name: same, kind: sql, statement: "SELECT $1->>'a' = $1->>'b' AS same", rows: true, params: '{{a: .steps.file.content, b: .steps.download.body}}' }}
+  - {{ name: pause, kind: delay, for: 100ms }}
+  - {{ name: size, kind: map, expression: .steps.file.size }}
+  - {{ name: delete, kind: s3, operation: delete, key: '"in/" + .payload.name' }}
+  - {{ name: later, kind: delay, for: 100ms }}
+  - name: mail
+    kind: email
+    to: .payload.to
+    subject: '{{{{ payload.name }}}} is here'
+    html: '<p>{{{{ steps.same[0].same }}}} {{{{ payload.name }}}}</p>'
+"#
+            ),
+        )
+        .await;
+    let payload = json!({"name": "a&b.png", "to": "Ann <ann@example.com>"});
+    let id = worker.run(&name, payload).await;
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    assert_eq!(step(&job, "same")["output"], json!([{"same": true}]));
+    assert_eq!(step(&job, "tags")["output"]["body"]["key"], "from-config");
+    // Read again after the first delay, but not once it is deleted: nothing needs it then
+    let file = &step(&job, "file");
+    assert_eq!(file["attempts"], 2, "{job}");
+    assert_eq!(
+        file["output"],
+        json!({"key": "in/a&b.png", "size": 2, "content_type": "image/png", "content": "(not stored)"})
+    );
+    assert_eq!(step(&job, "link")["output"]["url"], "(not stored)");
+    assert!(files.lock().unwrap().is_empty());
+    let sent = mails.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("Subject: a&b.png is here"), "{}", sent[0]);
+    assert!(sent[0].contains("true a&amp;b.png"), "{}", sent[0]);
+    assert!(sent[0].contains(&format!("<{id}.mail@example.com>")));
+
+    // Replayed: what computes from the file, which is gone, keeps its result
+    sqlx::query("UPDATE apalis.jobs SET status = 'Killed' WHERE id = $1")
+        .bind(&id)
+        .execute(&worker.pool)
+        .await
+        .unwrap();
+    let replay = format!("jobs/{id}/replay");
+    assert_eq!(worker.send("POST", &replay, json!({})).await.0, 200);
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    assert_eq!(mails.lock().unwrap().len(), 1, "sent once");
+
+    // A refusal is not tried again
+    let name = unique("refused");
+    let yaml = format!("queue: {queue}\nsteps: [{{ name: mail, kind: email, to: '\"refused@example.com\"', subject: Hi, text: Hi }}]");
+    worker.save(&name, &yaml).await;
+    let id = worker.run(&name, json!({})).await;
+    let job = worker.finished(&id).await;
+    assert_eq!(
+        (&job["status"], &job["attempts"]),
+        (&json!("Killed"), &json!(1)),
+        "{job}"
+    );
+    worker.stop().await;
 }

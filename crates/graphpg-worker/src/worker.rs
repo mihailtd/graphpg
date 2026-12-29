@@ -8,6 +8,7 @@ use crate::executor::{
 };
 use crate::logs::{self, LogReceiver};
 use crate::metrics::WorkerMetrics;
+use crate::schedules;
 use crate::server::{build_router, WorkerHealth};
 use apalis::layers::tracing::{DefaultMakeSpan, TraceLayer};
 use apalis::prelude::*;
@@ -158,7 +159,16 @@ async fn handle_job(
     executor: Data<Arc<JobExecutor>>,
 ) -> Result<(), BoxDynError> {
     let id_str = task_id.to_string();
-    let attempt_num = attempt.current();
+    let mut attempt_num = attempt.current();
+    if attempt_num > 1 {
+        // apalis counts the times a job was put off as well
+        match db::snoozes(&pool, executor.schema(), &id_str).await {
+            Ok(snoozes) => attempt_num = attempt_num.saturating_sub(snoozes).max(1),
+            Err(err) => {
+                tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to count the snoozes");
+            }
+        }
+    }
     match executor
         .execute(
             &queue.name,
@@ -175,7 +185,9 @@ async fn handle_job(
             Err(AbortError::new(ExecutionError::Abort(msg)).into())
         }
         Err(ExecutionError::Snooze { delay, reason }) => {
-            if let Err(err) = db::schedule_snooze_delay(&pool, &id_str, delay).await {
+            if let Err(err) =
+                db::schedule_snooze_delay(&pool, executor.schema(), &id_str, delay).await
+            {
                 tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule snooze delay");
             }
             tracing::debug!(queue = %queue.name, task_id = %id_str, delay_ms = delay.as_millis(), reason = %reason, "job snoozed");
@@ -483,6 +495,10 @@ where
                 })
             },
         ));
+    }
+
+    if runs_jobs {
+        tokio::spawn(schedules::run(pool.clone(), config.clone(), rx.clone()));
     }
 
     let router = build_router(

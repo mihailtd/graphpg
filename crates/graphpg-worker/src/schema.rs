@@ -77,19 +77,60 @@ fn target_schema() -> Value {
                     "pass_payload": { "type": "boolean", "default": false }
                 }
             },
-            {
+            workflow_schema()
+        ]
+    })
+}
+
+fn workflow_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "queue", "steps"],
+        "properties": {
+            "kind": { "const": "workflow" },
+            "queue": { "type": "string" },
+            "description": { "type": "string" },
+            "inputs": {
+                "type": "array",
+                "description": "What the payload of a run has.",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string", "minLength": 1 },
+                        "type": { "type": "string", "enum": ["string", "number", "boolean", "json"], "default": "string" },
+                        "required": { "type": "boolean", "default": false },
+                        "default": {},
+                        "description": { "type": "string" }
+                    }
+                }
+            },
+            "schedule": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["kind", "queue", "steps"],
+                "required": ["cron"],
                 "properties": {
-                    "kind": { "const": "workflow" },
-                    "queue": { "type": "string" },
-                    "description": { "type": "string" },
-                    "steps": { "type": "array", "minItems": 1, "items": step_schema() },
-                    "keep_outputs": { "type": "boolean", "default": true }
+                    "cron": { "type": "string" },
+                    "timezone": { "type": "string", "default": "UTC" },
+                    "payload": {},
+                    "catch_up": { "type": "string", "enum": ["latest", "none"], "default": "latest" }
+                }
+            },
+            "steps": { "type": "array", "minItems": 1, "items": step_schema() },
+            "keep_outputs": { "type": "boolean", "default": true },
+            "layout": {
+                "type": "object",
+                "description": "Where the editor draws the steps.",
+                "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x", "y"],
+                    "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
                 }
             }
-        ]
+        }
     })
 }
 
@@ -97,11 +138,20 @@ fn target_schema() -> Value {
 fn step_schema() -> Value {
     let dur = duration_schema();
     let jq = json!({ "type": "string", "description": "jq expression on {payload, steps, job}" });
+    let template =
+        json!({ "type": "string", "description": "Template such as `Hello {{ payload.name }}`" });
+    let content =
+        json!({ "type": "string", "enum": ["auto", "text", "base64"], "default": "auto" });
     let step = |kind: &str, required: &[&str], properties: Value| {
         let mut all = json!({
             "name": { "type": "string", "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,62}$" },
             "kind": { "const": kind },
-            "when": jq
+            "when": jq,
+            "needs": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Steps that end before this one starts, such as `check` or its exit `check.yes`. The step above by default."
+            }
         });
         if let (Value::Object(all), Value::Object(properties)) = (&mut all, properties) {
             all.extend(properties);
@@ -122,9 +172,13 @@ fn step_schema() -> Value {
             "query": { "type": "string" },
             "variables": jq
         })),
-        step("http", &["url"], json!({
+        step("if", &["condition"], json!({ "condition": jq })),
+        step("http", &[], json!({
+            "connection": { "type": "string", "description": "Name in worker.http, below whose address `url` is." },
+            "link": { "type": "string", "description": "jq expression for the whole address, instead of `url`" },
+            "response": content,
             "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "default": "POST" },
-            "url": { "type": "string", "pattern": "^https?://" },
+            "url": { "type": "string" },
             "params": jq,
             "headers": { "type": "object", "additionalProperties": { "type": "string" } },
             "body": jq,
@@ -140,7 +194,28 @@ fn step_schema() -> Value {
         step("enqueue", &["target", "payloads"], json!({
             "target": { "type": "string" },
             "payloads": jq
-        }))
+        })),
+        step("email", &["to", "subject"], json!({
+            "connection": { "type": "string", "description": "Name in worker.smtp." },
+            "to": jq,
+            "cc": jq,
+            "reply_to": jq,
+            "subject": template,
+            "text": template,
+            "html": template,
+            "attachments": jq
+        })),
+        step("s3", &["operation", "key"], json!({
+            "connection": { "type": "string", "description": "Name in worker.s3." },
+            "operation": { "type": "string", "enum": ["get", "put", "delete", "list", "presign"] },
+            "key": jq,
+            "content": jq,
+            "as": content,
+            "content_type": { "type": "string" },
+            "expires": dur
+        })),
+        step("delay", &[], json!({ "for": dur, "until": jq })),
+        step("wait", &["signal"], json!({ "signal": jq, "timeout": dur }))
     ] })
 }
 
@@ -184,6 +259,19 @@ fn format_schema() -> Value {
         })),
         format("xml", &[], json!({ "lists": { "type": "array", "items": text } }))
     ] })
+}
+
+fn connections(description: &str, required: &[&str], properties: Value) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": properties
+        }
+    })
 }
 
 fn worker_schema() -> Value {
@@ -231,10 +319,31 @@ fn worker_schema() -> Value {
                     "properties": {
                         "url": { "type": "string", "pattern": "^https?://" },
                         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-                        "timeout": dur
+                        "timeout": dur,
+                        "schema": { "type": "string", "description": "File with the schema (SDL), for the editor." }
                     }
                 }
             },
+            "http": connections("HTTP APIs that `http` steps call.", &["url"], json!({
+                "url": { "type": "string", "pattern": "^https?://" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } }
+            })),
+            "smtp": connections("Mail servers of `email` steps.", &["url", "from"], json!({
+                "url": { "type": "string", "pattern": "^smtps?://" },
+                "from": { "type": "string" }
+            })),
+            "s3": connections(
+                "Buckets of `s3` steps.",
+                &["endpoint", "bucket", "access_key_id", "secret_access_key"],
+                json!({
+                    "endpoint": { "type": "string", "pattern": "^https?://" },
+                    "region": { "type": "string", "default": "us-east-1" },
+                    "bucket": { "type": "string" },
+                    "access_key_id": { "type": "string" },
+                    "secret_access_key": { "type": "string" },
+                    "path_style": { "type": "boolean", "default": true }
+                })
+            ),
             "schedules": {
                 "type": "object",
                 "additionalProperties": {
@@ -262,6 +371,11 @@ fn board_schema() -> Value {
             "enabled": { "type": "boolean" },
             "listen": { "type": "string", "default": "127.0.0.1:8081" },
             "public_url": { "type": "string" },
+            "edit_workflows": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether workflows can be made and changed in the UI."
+            },
             "auth": {
                 "type": "object",
                 "additionalProperties": false,
