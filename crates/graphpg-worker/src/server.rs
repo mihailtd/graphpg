@@ -439,12 +439,18 @@ async fn save_workflow_handler(
         .and_then(|kind| kind.to_str().ok())
         .unwrap_or_default();
     // Types that a form of another site cannot send
-    let save = if kind.starts_with("application/json") {
-        serde_json::from_slice(&body).map_err(|err| err.to_string())
-    } else if kind.starts_with("application/yaml") || kind.starts_with("application/x-yaml") {
-        SaveWorkflow::from_yaml(&body)
-    } else {
+    let json = kind.starts_with("application/json");
+    let yaml = kind.starts_with("application/yaml") || kind.starts_with("application/x-yaml");
+    let save = if !json && !yaml {
         Err("send application/json or application/yaml".to_string())
+    } else if editor::within_limit(&body) {
+        if json {
+            serde_json::from_slice(&body).map_err(|err| err.to_string())
+        } else {
+            SaveWorkflow::from_yaml(&body)
+        }
+    } else {
+        Err("the definition is too large".to_string())
     };
     let user = user.and_then(|user| user.0 .0);
     let saved = match save {

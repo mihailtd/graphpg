@@ -9,9 +9,11 @@ use crate::config::{
 use crate::store::{self, Base, Saved, Version};
 use crate::workflow::MAX_FILE;
 use chrono::{DateTime, Utc};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -199,6 +201,99 @@ async fn target_names(
         .collect())
 }
 
+/// Most bytes of a workflow definition, as sent and with the aliases of YAML expanded.
+pub const MAX_DEFINITION_BYTES: usize = 512 * 1024;
+
+/// Whether a definition is small enough to read.
+pub fn within_limit(body: &[u8]) -> bool {
+    body.len() <= MAX_DEFINITION_BYTES
+}
+
+/// Reads YAML. A few kilobytes with aliases can stand for gigabytes, so this counts what it makes.
+fn yaml_value(yaml: &[u8]) -> Result<Value, String> {
+    let budget = Cell::new(MAX_DEFINITION_BYTES);
+    Bounded(&budget)
+        .deserialize(serde_yaml::Deserializer::from_slice(yaml))
+        .map_err(|err| err.to_string())
+}
+
+/// Makes a [`Value`] and takes its size from what is left.
+struct Bounded<'a>(&'a Cell<usize>);
+
+impl Bounded<'_> {
+    fn take<E: serde::de::Error>(&self, bytes: usize) -> Result<(), E> {
+        let left = self.0.get().checked_sub(bytes + 1);
+        self.0
+            .set(left.ok_or_else(|| E::custom("the definition is too large"))?);
+        Ok(())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Bounded<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Bounded<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        self.take(0)?;
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
+        self.take(0)?;
+        Ok(value.into())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
+        self.take(0)?;
+        Ok(value.into())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+        self.take(0)?;
+        Ok(value.into())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+        self.take(0)?;
+        Ok(value.into())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        self.take(value.len())?;
+        Ok(value.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
+        self.take(0)?;
+        let mut list = Vec::new();
+        while let Some(item) = items.next_element_seed(Bounded(self.0))? {
+            list.push(item);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        self.take(0)?;
+        let mut map = serde_json::Map::new();
+        while let Some(key) = entries.next_key::<String>()? {
+            self.take(key.len())?;
+            map.insert(key, entries.next_value_seed(Bounded(self.0))?);
+        }
+        Ok(Value::Object(map))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SaveWorkflow {
     pub definition: Value,
@@ -213,7 +308,7 @@ impl SaveWorkflow {
     /// A definition that is kept elsewhere, and so wins over what is stored.
     pub fn from_yaml(yaml: &[u8]) -> Result<Self, String> {
         Ok(Self {
-            definition: serde_yaml::from_slice(yaml).map_err(|err| err.to_string())?,
+            definition: yaml_value(yaml)?,
             version: None,
             overwrite: true,
         })
@@ -386,6 +481,23 @@ fragment TypeRef on __Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yaml_reads_like_json_and_its_aliases_do_not_fill_the_memory() {
+        let yaml =
+            "a: &a [1, -2, 1.5, true, null, x, 'ä']\nb: *a\n1: {c: ''}\nd: |\n  two\n  lines\n";
+        assert_eq!(
+            yaml_value(yaml.as_bytes()).unwrap(),
+            serde_yaml::from_str::<Value>(yaml).unwrap()
+        );
+        for item in ["1,".repeat(4000), format!("'{}'", "x".repeat(8000))] {
+            let yaml = format!("a: &a [{item}]\nb: [{}]", "*a,".repeat(2700));
+            assert!(within_limit(yaml.as_bytes()));
+            let err = yaml_value(yaml.as_bytes()).unwrap_err();
+            assert!(err.contains("too large"), "{err}");
+        }
+        assert!(!within_limit(&vec![b' '; MAX_DEFINITION_BYTES + 1]));
+    }
 
     #[test]
     fn workflows_of_the_configuration_are_shown_without_secrets() {

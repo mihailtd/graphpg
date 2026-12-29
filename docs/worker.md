@@ -306,7 +306,7 @@ curl -X PUT https://jobs.example.com/api/v1/graphpg/workflows/welcome \
   --data-binary @welcome.yaml
 ```
 
-The file has what is below the name of a workflow in `worker.targets`, without `kind`. A run stays with the version it started with; replaying it takes the newest.
+The file has what is below the name of a workflow in `worker.targets`, without `kind`. A definition has at most 512 KB, with YAML aliases expanded. A run stays with the version it started with; replaying it takes the newest.
 
 ### Inputs and schedule
 
