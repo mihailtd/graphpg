@@ -131,6 +131,7 @@ pub fn table_triggers(
 /// The event table and functions (idempotent).
 pub fn base_sql(config: &EventTriggersConfig, server_version: u32) -> String {
     let s = quote_ident(&config.schema);
+    let s_literal = s.replace('\'', "''");
     let channel = config.schema.replace('\'', "''");
     // uuidv7 (PostgreSQL 18) is time-ordered: events sort, and index, by creation
     let uuid = if server_version >= 180000 {
@@ -155,27 +156,52 @@ CREATE TABLE IF NOT EXISTS {s}.event (
     attempts integer NOT NULL DEFAULT 0,
     deliver_at timestamptz NOT NULL DEFAULT now(),
     delivered_at timestamptz,
-    last_error text
+    last_error text,
+    context jsonb
 );
 COMMENT ON TABLE {s}.event IS 'Events of graphpg event triggers: written with the change that raised them, delivered as webhooks';
 CREATE INDEX IF NOT EXISTS event_due ON {s}.event (deliver_at, id) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS event_done ON {s}.event (created_at) WHERE status <> 'pending';
 CREATE UNIQUE INDEX IF NOT EXISTS event_slot ON {s}.event (trigger_name, scheduled_for) WHERE scheduled_for IS NOT NULL;
 
+-- Of versions before `context`. Even with IF NOT EXISTS, ALTER TABLE would wait for every write
+DO $graphpg$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = '{s_literal}.event'::regclass AND attname = 'context') THEN
+        ALTER TABLE {s}.event ADD COLUMN IF NOT EXISTS context jsonb;
+    END IF;
+END $graphpg$;
+
+-- Who and what makes the change: settings of graphpg's transactions, NULL in those of others.
+-- `role` and `session_user`, since `current_user` is the owner of the capture functions
+CREATE OR REPLACE FUNCTION {s}.request_context() RETURNS jsonb LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp AS $graphpg$
+    SELECT jsonb_build_object(
+        'user', nullif(current_setting('request.user', true), ''),
+        'role', nullif(current_setting('role', true), 'none'),
+        'login', session_user,
+        'requestId', nullif(current_setting('request.id', true), ''),
+        'traceparent', nullif(current_setting('request.traceparent', true), ''),
+        'transactionId', pg_current_xact_id()::text
+    )
+$graphpg$;
+
 CREATE OR REPLACE FUNCTION {s}.capture_insert() RETURNS trigger LANGUAGE plpgsql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
+DECLARE v_context jsonb := {s}.request_context();
 BEGIN
-    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, new)
-    SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'insert', to_jsonb(r) FROM new_rows r;
+    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, new, context)
+    SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'insert', to_jsonb(r), v_context FROM new_rows r;
     IF FOUND THEN PERFORM pg_notify('{channel}', ''); END IF;
     RETURN NULL;
 END $graphpg$;
 
 CREATE OR REPLACE FUNCTION {s}.capture_delete() RETURNS trigger LANGUAGE plpgsql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
+DECLARE v_context jsonb := {s}.request_context();
 BEGIN
-    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old)
-    SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'delete', to_jsonb(r) FROM old_rows r;
+    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old, context)
+    SELECT TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'delete', to_jsonb(r), v_context FROM old_rows r;
     IF FOUND THEN PERFORM pg_notify('{channel}', ''); END IF;
     RETURN NULL;
 END $graphpg$;
@@ -183,8 +209,8 @@ END $graphpg$;
 CREATE OR REPLACE FUNCTION {s}.capture_update() RETURNS trigger LANGUAGE plpgsql
 SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $graphpg$
 BEGIN
-    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old, new)
-    VALUES (TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'update', to_jsonb(OLD), to_jsonb(NEW));
+    INSERT INTO {s}.event (trigger_name, schema_name, table_name, op, old, new, context)
+    VALUES (TG_ARGV[0], TG_TABLE_SCHEMA, TG_TABLE_NAME, 'update', to_jsonb(OLD), to_jsonb(NEW), {s}.request_context());
     PERFORM pg_notify('{channel}', '');
     RETURN NULL;
 END $graphpg$;

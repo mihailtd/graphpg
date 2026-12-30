@@ -2,18 +2,16 @@
 
 use apalis_board::axum::sse::{TracingBroadcaster, TracingSubscriber};
 use clap::{Parser, Subcommand};
-use graphpg_worker::config::{load_from_path, LogFormat, Mode, Role, WorkerConfig};
+use graphpg_worker::config::{load_from_path, Mode, Role, WorkerConfig};
 use graphpg_worker::db;
-use graphpg_worker::logs::{self, LogLayer};
+use graphpg_worker::logs::{self, LogReceiver};
 use graphpg_worker::schema;
+use graphpg_worker::telemetry::{self, BoxLayer};
 use graphpg_worker::worker::run_with_logs;
 use sqlx::postgres::PgPoolOptions;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
@@ -49,8 +47,7 @@ enum Command {
     Schema,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
@@ -104,8 +101,29 @@ async fn main() -> ExitCode {
         (None, None)
     };
 
-    init_tracing(&config, broadcaster.as_ref(), log_layer);
+    let mut layers: Vec<BoxLayer> = Vec::new();
+    if let Some(layer) = log_layer {
+        layers.push(Box::new(layer));
+    }
+    if let Some(broadcaster) = &broadcaster {
+        layers.push(Box::new(TracingSubscriber::new(broadcaster).layer()));
+    }
+    // Outlives the runtime: the exporters end outside of it
+    let _telemetry = telemetry::init(&config.telemetry, layers);
 
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the async runtime starts");
+    runtime.block_on(start(config, cli.mode, broadcaster, log_receiver))
+}
+
+async fn start(
+    config: WorkerConfig,
+    mode: Mode,
+    broadcaster: Option<Arc<Mutex<TracingBroadcaster>>>,
+    log_receiver: Option<LogReceiver>,
+) -> ExitCode {
     let Ok(database_url) = std::env::var("DATABASE_URL") else {
         tracing::error!("DATABASE_URL environment variable is required");
         return ExitCode::FAILURE;
@@ -126,7 +144,7 @@ async fn main() -> ExitCode {
     if let Err(err) = run_with_logs(
         pool,
         config,
-        cli.mode,
+        mode,
         broadcaster,
         log_receiver,
         shutdown_signal(),
@@ -138,23 +156,6 @@ async fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
-}
-
-fn init_tracing(
-    config: &WorkerConfig,
-    broadcaster: Option<&Arc<Mutex<TracingBroadcaster>>>,
-    log_layer: Option<LogLayer>,
-) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.telemetry.logs.level.clone()));
-    let json = config.telemetry.logs.format == LogFormat::Json;
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(log_layer)
-        .with(json.then(|| tracing_subscriber::fmt::layer().json()))
-        .with((!json).then(tracing_subscriber::fmt::layer))
-        .with(broadcaster.map(|b| TracingSubscriber::new(b).layer()))
-        .init();
 }
 
 async fn shutdown_signal() {

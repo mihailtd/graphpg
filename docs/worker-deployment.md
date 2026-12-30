@@ -54,6 +54,8 @@ Health probes and metrics are served outside `board.auth` so Kubernetes and Prom
   - `graphpg_worker_queue_depth{queue, state}` gauge from `apalis.jobs`; `Waiting` are workflows that wait at a step (before 1.8.0 they counted as `Failed`)
   - `graphpg_worker_active_workers` gauge from `apalis.workers`: workers with a heartbeat within `heartbeat_interval * missed_heartbeats`
 
+The same metrics, traces of every run and logs can be pushed to an OpenTelemetry collector, Grafana, Datadog and others: see [Observability](observability.md#the-worker).
+
 The *Logs* page of the UI shows the logs of all containers, kept in PostgreSQL for 7 days ([configuration](worker-ui.md#logs-of-all-containers)).
 
 ## Installing with a restricted role
@@ -67,6 +69,8 @@ Run the output of `graphpg-worker sql` as the owner, again after every upgrade. 
 1. With `worker.install: manual`, run the output of the new version's `graphpg-worker sql` first.
 2. Replace the containers. A worker that stops gets `worker.shutdown_grace` to finish its jobs; what it does not finish runs again. From 1.6.2 on, several can share the database, so you can replace them one by one.
 3. `graphpg-worker check` tells you before that whether the new version accepts your configuration.
+
+From 1.10.0 on, triggers of `on_change` also say [who made a change](audit.md#who-made-a-change). The first new worker makes them again, which takes a short lock on each table.
 
 The [changelog](../CHANGELOG.md) names changes in behaviour.
 

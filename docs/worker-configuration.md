@@ -72,6 +72,9 @@ worker:
           when: .payload.ready  # optional
           expression: .payload
 
+  changes:                      # what on_change says about the origin of a change: see audit.md
+    context: { user: user, role: role, login: login, requestId: request_id, traceId: trace_id, transactionId: transaction_id }
+
   graphql:                      # for graphql steps
     <endpoint>:
       url: http://graphpg:4000/graphql
@@ -129,6 +132,7 @@ board:
         contains: platform_admin
 
 telemetry:
+  service_name: graphpg-worker  # default: OTEL_SERVICE_NAME, else graphpg-worker
   logs:
     level: info
     format: text                # text | json
@@ -139,6 +143,16 @@ telemetry:
   metrics:
     enabled: true
     path: /metrics
+  traces:                       # one for each run: see observability.md
+    sample_ratio: 1
+    url: https://…{trace_id}…   # optional: "View trace" in the UI
+  otlp:                         # push traces, metrics and logs over OTLP/HTTP
+    endpoint: http://localhost:4318      # default: OTEL_EXPORTER_OTLP_ENDPOINT, else no export
+    headers: { Authorization: "Basic ${OTLP_TOKEN}" }
+    traces: true
+    metrics: true
+    logs: true
+    interval: 60s
 ```
 
 For completion in your editor, `graphpg-worker schema` prints a JSON Schema of this file, and `graphpg-worker check` finds mistakes in it.

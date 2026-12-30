@@ -290,6 +290,12 @@ const Field = ({ name, children }) => (
   </div>
 );
 
+const TraceLink = ({ trace, className, children = "View trace" }) => (
+  <a href={trace.url} className={className} target="_blank" rel="noreferrer" title={trace.id}>
+    {children}
+  </a>
+);
+
 export function JobDetail({ id }) {
   const { data: job, error, reload } = useApi(`jobs/${encodeURIComponent(id)}`);
   const canCancel =
@@ -306,34 +312,37 @@ export function JobDetail({ id }) {
       error={error}
       loading={!job}
       actions={
-        canCancel ? (
-          <ConfirmButton
-            label="Cancel"
-            title="Cancel this job?"
-            text="It does not run any more. What it did so far stays."
-            onConfirm={async () => {
-              await post("jobs", id, "cancel");
-              reload();
-            }}
-          />
-        ) : (
-          canReplay && (
+        <>
+          {job?.trace?.url && <TraceLink trace={job.trace} className="button" />}
+          {canCancel ? (
             <ConfirmButton
-              label="Replay"
-              title="Replay this job?"
-              text={
-                job.steps
-                  ? "It continues now, with all its attempts. Requests and statements that succeeded are not repeated."
-                  : "It runs again now, with all its attempts."
-              }
-              className="primary"
+              label="Cancel"
+              title="Cancel this job?"
+              text="It does not run any more. What it did so far stays."
               onConfirm={async () => {
-                await post("jobs", id, "replay");
+                await post("jobs", id, "cancel");
                 reload();
               }}
             />
-          )
-        )
+          ) : (
+            canReplay && (
+              <ConfirmButton
+                label="Replay"
+                title="Replay this job?"
+                text={
+                  job.steps
+                    ? "It continues now, with all its attempts. Requests and statements that succeeded are not repeated."
+                    : "It runs again now, with all its attempts."
+                }
+                className="primary"
+                onConfirm={async () => {
+                  await post("jobs", id, "replay");
+                  reload();
+                }}
+              />
+            )
+          )}
+        </>
       }
     >
       {job && (
@@ -362,6 +371,17 @@ export function JobDetail({ id }) {
             <Field name="Flags">{job.flags.join(", ")}</Field>
             <Field name="Logs">
               <a href={href("logs", { job: job.id })}>Logs of this job</a>
+            </Field>
+            <Field name="Trace">
+              {job.trace && (job.trace.url ? <TraceLink trace={job.trace} /> : <code>{job.trace.id}</code>)}
+            </Field>
+            <Field name="Started by">
+              {job.origin_trace &&
+                (job.origin_trace.url ? (
+                  <TraceLink trace={job.origin_trace}>Trace of the request</TraceLink>
+                ) : (
+                  <code>{job.origin_trace.id}</code>
+                ))}
             </Field>
           </dl>
           {job.steps && <StepRuns job={job} onSignal={reload} />}

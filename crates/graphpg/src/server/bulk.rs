@@ -412,9 +412,9 @@ async fn import(
 ) -> Result<u64, ImportError> {
     let planner = QueryPlanner::new(catalog, &state.default_schema);
     let transaction = client.transaction().await?;
-    if let Some(auth) = auth_ctx {
-        auth.apply_on(&*transaction).await?;
-    }
+    super::AuthSessionContext::for_write(auth_ctx)
+        .apply_on(&*transaction)
+        .await?;
     let mut stream = body.into_data_stream();
     let mut pending = Vec::<u8>::new();
     let mut line_no = 0usize;

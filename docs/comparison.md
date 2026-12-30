@@ -305,14 +305,14 @@ PostgreSQL-backed background workers let applications enqueue durable jobs insid
 | **Cron & backfill** | `apalis-cron` with IANA timezones + `catch_up: latest \| none` (`schedule_state`) | Crontab with `backfillPeriod` + local timezone | UTC cron triggers (`v2`); no missed-slot backfill policy |
 | **Dead-letter replay** | **`replay(id)`** and **`replay_queue(queue, limit)`** in SQL + HTTP API | `reschedule_jobs` / `permanently_fail_jobs` helpers in SQL/JS | Manual inspect / retry in Hasura v2 Console |
 | **Dashboard & SSO** | **Built-in** web UI, logs of all containers, bearer token / trusted header / **native OIDC JWT** (`MIT OR Apache-2.0`) | Commercial add-on (**Graphile Worker Pro**); OSS includes CLI/SQL tables only | Hasura v2 Web Console |
-| **Metrics** | Prometheus `/metrics` (`graphpg_worker_jobs_total`, durations, queue depth, active workers) | Bring your own via Worker events / Prometheus plugin | Hasura Cloud / Enterprise metrics |
+| **Metrics** | Prometheus `/metrics` (`graphpg_worker_jobs_total`, durations, queue depth, active workers), and OpenTelemetry metrics, logs and a trace for each run | Bring your own via Worker events / Prometheus plugin | Hasura Cloud / Enterprise metrics |
 | **License** | `MIT OR Apache-2.0` | MIT (core); commercial license for Worker Pro features | Apache-2.0 (`v2` CE); source-available (`v3` / EE) |
 
 ### When each fits better
 
 - **`graphile-worker` fits better** when your team already runs Node.js/TypeScript services and wants workers to execute **in-process JavaScript functions** using existing npm libraries, Prisma/Drizzle TypeScript helpers or SDKs directly inside the worker process without HTTP calls.
 - **Hasura (`v2`) fits better** if you already manage schemas, permissions and one-off webhook events through Hasura's Console and Metadata APIs.
-- **`graphpg-worker` fits better** when you want to keep your application logic in **PostgreSQL functions or HTTP services in any language**, want a web UI + OIDC SSO + Prometheus out of the box with no paid tier, and want a single small Rust binary that pairs natively with graphpg's schema and authentication conventions.
+- **`graphpg-worker` fits better** when you want to keep your application logic in **PostgreSQL functions or HTTP services in any language**, want a web UI + OIDC SSO + Prometheus and OpenTelemetry out of the box with no paid tier, and want a single small Rust binary that pairs natively with graphpg's schema and authentication conventions.
 
 ## Frequently asked questions
 

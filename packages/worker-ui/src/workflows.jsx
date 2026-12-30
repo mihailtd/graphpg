@@ -111,7 +111,7 @@ export function WorkflowDetail({ id: name, query }) {
   const change = definition?.on_change;
   const options = useLoaded(change ? "editor" : null);
   const table = change && options.data && findTable(options.data.tables, change.table);
-  const example = table ? examplePayload(change, table) : undefined;
+  const example = table ? examplePayload(change, table, options.data.context) : undefined;
 
   return (
     <Page

@@ -179,7 +179,8 @@ pub async fn check(
     problems = config.check_workflow(&workflow, is_target);
     if workflow.on_change.is_some() {
         let tables = changes::tables(pool, &config.worker.schema, Some(&[&workflow])).await?;
-        problems.extend(changes::problems(&workflow, &tables));
+        let context = &config.worker.changes.context;
+        problems.extend(changes::problems(&workflow, &tables, context));
     }
     if definition.to_string().contains(HIDDEN) {
         problems.push(Problem {
@@ -401,6 +402,7 @@ pub async fn options(pool: &PgPool, config: &WorkerConfig) -> Result<Value, Erro
         "http": worker.http.keys().collect::<Vec<_>>(),
         "smtp": worker.smtp.keys().collect::<Vec<_>>(),
         "tables": changes::tables(pool, &worker.schema, None).await?,
+        "context": worker.changes.context.keys().collect::<Vec<_>>(),
         "s3": worker.s3.keys().collect::<Vec<_>>(),
     }))
 }

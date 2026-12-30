@@ -13,6 +13,7 @@ pub mod http;
 pub mod metrics;
 #[cfg(feature = "otel")]
 pub mod otel;
+pub mod request;
 
 use crate::config::models::LogFormat;
 use crate::config::TelemetryConfig;

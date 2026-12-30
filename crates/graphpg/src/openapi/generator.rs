@@ -838,9 +838,21 @@ impl OpenApiGenerator {
                     },
                     "op": { "type": "string", "const": op.as_str() },
                     "old": old,
-                    "new": new
+                    "new": new,
+                    "context": {
+                        "type": "object",
+                        "description": "Who made the change, and in which request. Only `login` and `transactionId` are known of changes made outside of graphpg",
+                        "properties": {
+                            "user": { "type": ["string", "null"], "description": "The `sub` of the access token" },
+                            "role": { "type": ["string", "null"], "description": "The PostgreSQL role the request ran as" },
+                            "login": { "type": ["string", "null"], "description": "The role that logged in to PostgreSQL" },
+                            "requestId": { "type": ["string", "null"], "description": "The `x-request-id` of the request" },
+                            "traceId": { "type": ["string", "null"], "description": "The OpenTelemetry trace of the request" },
+                            "transactionId": { "type": ["string", "null"], "description": "The same for all changes of a transaction" }
+                        }
+                    }
                 },
-                "required": ["id", "createdAt", "table", "op", "old", "new"]
+                "required": ["id", "createdAt", "table", "op", "old", "new", "context"]
             }),
         );
         component

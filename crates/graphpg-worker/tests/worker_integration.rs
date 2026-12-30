@@ -4080,7 +4080,15 @@ steps:
 #[tokio::test]
 async fn changes_of_rows_start_workflows() {
     let queue = unique("q_change");
-    let worker = EditableWorker::start(&format!("  queues: {{ {queue}: {{}} }}")).await;
+    // Workers that share a schema have to agree on the context
+    let own = unique("change_worker");
+    let worker = EditableWorker::start(&format!(
+        "  schema: {own}
+  queues: {{ {queue}: {{}} }}
+  changes:
+    context: {{ who: jwt.sub, clinic: jwt.org.id, roles: 'jwt.https://example.com/roles', as: role, login: login, request: request_id, trace: trace_id, app: setting.till.app }}"
+    ))
+    .await;
     let (schema, name) = (unique("shop"), unique("changed"));
     let run_sql = async |sql: String| {
         let sql = sql.replace("shop.", &format!("{schema}."));
@@ -4130,16 +4138,18 @@ async fn changes_of_rows_start_workflows() {
     };
     let wrong = problems(definition(
         "columns: [nope]",
-        ".payload.new.stat, .payload.email",
+        ".payload.new.stat, .payload.email, .payload.context.user, .payload.context.who",
     ))
     .await;
     for part in [
         "has no column `nope`",
         "`payload.new.stat`",
         "`payload.email`",
+        "`payload.context.user`",
     ] {
         assert!(wrong.contains(part), "{part}: {wrong}");
     }
+    assert!(!wrong.contains("context.who"), "{wrong}");
     let wrong = problems("queue: x\non_change: { table: no_such_table }\nsteps: []".into()).await;
     assert!(wrong.contains("there is no table"), "{wrong}");
 
@@ -4166,9 +4176,18 @@ async fn changes_of_rows_start_workflows() {
 
     // A user with no rights on jobs, held to their rows by a policy; and a change undone
     let insert = |owner: &str, id: u32| {
-        format!("SET ROLE {user}; INSERT INTO shop.orders VALUES ({id}, 'new', '{owner}')")
+        format!("SET LOCAL ROLE {user}; INSERT INTO shop.orders VALUES ({id}, 'new', '{owner}')")
     };
-    run_sql(insert("me", 1)).await.expect("may write");
+    // As graphpg does for a request
+    let claims = r#"{"sub": "ada", "org": {"id": 7}, "https://example.com/roles": ["editor"]}"#;
+    let request = format!(
+        "SELECT set_config('request.jwt.claims', '{claims}', true), set_config('request.id', 'r1', true),
+                set_config('request.traceparent', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01', true),
+                set_config('till.app', 'till', true);"
+    );
+    run_sql(request + &insert("me", 1))
+        .await
+        .expect("may write");
     assert!(run_sql(insert("other", 2)).await.is_err());
     run_sql("BEGIN; INSERT INTO shop.orders VALUES (3, 'new'); ROLLBACK".into())
         .await
@@ -4179,12 +4198,33 @@ async fn changes_of_rows_start_workflows() {
         json!(["insert", "orders", null, "new"])
     );
     assert_eq!(job["payload"]["new"]["secret"], "s", "the whole row");
+    let login = job["payload"]["context"]["login"].clone();
+    assert!(login.is_string());
+    assert_eq!(
+        job["payload"]["context"],
+        json!({
+            "who": "ada", "clinic": 7, "roles": ["editor"], "as": user, "login": login, "request": "r1",
+            "trace": "4bf92f3577b34da6a3ce929d0e0e4736", "app": "till"
+        })
+    );
 
     // Only `state` counts; also through a partition
-    run_sql("UPDATE shop.orders SET owner = 'x'; UPDATE shop.orders_1 SET state = 'paid'".into())
-        .await
-        .unwrap();
+    // Claims that are not JSON do not refuse the change
+    run_sql(
+        "SELECT set_config('request.jwt.claims', 'x', true);
+         UPDATE shop.orders SET owner = 'x'; UPDATE shop.orders_1 SET state = 'paid'"
+            .into(),
+    )
+    .await
+    .unwrap();
     let job = worker.finished(&runs(2).await).await;
+    assert_eq!(
+        job["payload"]["context"],
+        json!({
+            "who": null, "clinic": null, "roles": null, "as": null, "login": login, "request": null,
+            "trace": null, "app": null
+        })
+    );
     assert_eq!(
         step(&job, "a")["output"],
         json!(["update", "orders", "new", "paid"])
@@ -4216,7 +4256,12 @@ async fn changes_of_rows_start_workflows() {
     run_sql(format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {user}"))
         .await
         .unwrap();
+    let pool = worker.pool.clone();
     worker.stop().await;
+    sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {own} CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 /// A table made, or made again, while the worker runs gets the triggers of the workflows there are.
@@ -4268,4 +4313,202 @@ async fn triggers_come_back_with_their_table() {
     sync(without, true).await;
     assert_eq!(count().await, 0);
     run(format!("DROP TABLE {table}; DROP SCHEMA {schema} CASCADE")).await;
+}
+
+/// What an OTLP collector, and the API that a step calls, were sent.
+#[derive(Clone, Default)]
+struct Collected {
+    signals: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    called: Arc<Mutex<Option<String>>>,
+}
+
+impl Collected {
+    fn has(&self, signal: &str, part: &[u8]) -> bool {
+        let signals = self.signals.lock().unwrap();
+        signals
+            .get(signal)
+            .is_some_and(|body| body.windows(part.len()).any(|bytes| bytes == part))
+    }
+}
+
+/// The program itself, since its exporters are set up before the runtime: a run is a trace that
+/// links to the request's, and what the run does carries it on.
+#[tokio::test]
+async fn runs_are_exported_as_traces_that_link_to_their_request() {
+    const REQUEST: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let pool = connect_and_setup().await;
+    let collected = Collected::default();
+    let app = Router::new()
+        .route(
+            "/v1/{signal}",
+            post(
+                |State(seen): State<Collected>,
+                 axum::extract::Path(signal): axum::extract::Path<String>,
+                 body: axum::body::Bytes| async move {
+                    let mut signals = seen.signals.lock().unwrap();
+                    signals.entry(signal).or_default().extend_from_slice(&body);
+                },
+            ),
+        )
+        .route(
+            "/call",
+            get(
+                |State(seen): State<Collected>, headers: HeaderMap| async move {
+                    let trace = headers.get("traceparent").map(|v| v.to_str().unwrap());
+                    *seen.called.lock().unwrap() = trace.map(str::to_string);
+                    "{}"
+                },
+            ),
+        )
+        .with_state(collected.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (queue, schema, addr) = (unique("q_trace"), unique("trace_worker"), free_addr());
+    let path = std::env::temp_dir().join(format!("{queue}.yaml"));
+    let yaml = format!(
+        r#"
+worker:
+  schema: {schema}
+  poll_interval: 100ms
+  queues: {{ {queue}: {{}} }}
+  targets:
+    traced:
+      kind: workflow
+      queue: {queue}
+      steps:
+        - {{ name: call_it, kind: http, method: GET, url: "{mock}/call" }}
+        - {{ name: nap, kind: delay, for: 300ms }}
+        - name: write_it
+          kind: sql
+          rows: true
+          statement: SELECT current_setting('request.traceparent') AS trace, current_setting('request.id') AS id
+        - {{ name: add_more, kind: enqueue, target: child, payloads: "[{{}}]" }}
+    child: {{ kind: workflow, queue: {queue}, steps: [ {{ name: a, kind: map, expression: "1" }} ] }}
+    broken: {{ kind: workflow, queue: {queue}, steps: [ {{ name: a, kind: map, expression: "error(1)" }} ] }}
+board: {{ listen: "{addr}" }}
+telemetry:
+  logs: {{ level: info }}
+  traces: {{ url: "https://traces.test/{{trace_id}}" }}
+  otlp: {{ endpoint: "{mock}", interval: 200ms }}
+"#
+    );
+    std::fs::write(&path, yaml).unwrap();
+    let mut worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_graphpg-worker"))
+        .args(["--config", path.to_str().unwrap()])
+        .env("DATABASE_URL", db_url())
+        .env_remove("RUST_LOG")
+        .env_remove("BOARD_USERNAME")
+        .env_remove("BOARD_PASSWORD")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the program starts");
+    let api = format!("http://{addr}/api/v1/graphpg");
+    let http = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        let answer = http.get(format!("http://{addr}/ready")).send().await;
+        ready = answer.is_ok_and(|answer| answer.status().is_success());
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "the worker is ready");
+
+    // Added in a transaction of a request
+    let id: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT \"{schema}\".enqueue($1, 'traced') FROM (SELECT set_config('request.traceparent', $2, true) OFFSET 0) t"
+    )))
+    .bind(&queue)
+    .bind(REQUEST)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ended = async |id: &str, status: &str| {
+        let mut job = Value::Null;
+        for _ in 0..100 {
+            job = get_json(format!("{api}/jobs/{id}")).await;
+            if job["status"] == status {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(job["status"], status, "{job}");
+        job
+    };
+    let job = ended(&id, "Done").await;
+    let trace = job["trace"]["id"].as_str().expect("a trace").to_string();
+    let request = "4bf92f3577b34da6a3ce929d0e0e4736";
+    assert_ne!(trace, request, "a trace of its own");
+    assert_eq!(
+        job["trace"]["url"],
+        format!("https://traces.test/{trace}").as_str()
+    );
+    assert_eq!(job["origin_trace"]["id"], request);
+
+    // The step after the wait is of another try, and still of the same trace
+    let called = collected.called.lock().unwrap().clone().expect("a trace");
+    assert_eq!(called[3..35], trace);
+    let wrote = &step(&job, "write_it")["output"][0];
+    assert_eq!(wrote["trace"].as_str().unwrap()[3..35], trace);
+    assert_eq!(wrote["id"], id.as_str());
+    // The job it added has its own trace, which links to this one
+    let jobs = get_json(format!("{api}/jobs?queue={queue}")).await;
+    let jobs = jobs["jobs"].as_array().unwrap().iter();
+    let child = jobs
+        .filter(|job| job["target"] == "child")
+        .collect::<Vec<_>>();
+    let child = ended(child[0]["id"].as_str().unwrap(), "Done").await;
+    assert_eq!(child["origin_trace"]["id"], trace.as_str());
+    assert_ne!(child["trace"]["id"], trace.as_str());
+
+    // Its log lines have the trace
+    let failed: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT \"{schema}\".enqueue($1, 'broken')"
+    )))
+    .bind(&queue)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let bytes = |id: &str| -> Vec<u8> {
+        (0..id.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&id[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let failed = ended(&failed, "Killed").await["trace"]["id"].clone();
+    let failed = bytes(failed.as_str().expect("a trace"));
+    let wanted: [(&str, Vec<u8>); 10] = [
+        ("logs", b"job aborted".to_vec()),
+        ("logs", failed),
+        ("traces", b"run traced".to_vec()),
+        ("traces", b"call_it".to_vec()),
+        ("traces", b"write_it".to_vec()),
+        ("traces", bytes(&trace)),
+        ("traces", bytes(request)),
+        ("metrics", b"graphpg_worker.jobs".to_vec()),
+        ("metrics", b"graphpg_worker.queue.depth".to_vec()),
+        ("traces", b"graphpg-worker".to_vec()),
+    ];
+    let mut missing = Vec::new();
+    for _ in 0..100 {
+        missing = wanted
+            .iter()
+            .filter(|(signal, part)| !collected.has(signal, part))
+            .map(|(signal, part)| format!("{signal}: {}", String::from_utf8_lossy(part)))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(missing.is_empty(), "{missing:?}");
+    worker.kill().await.unwrap();
+    let _ = std::fs::remove_file(path);
+    sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
 }

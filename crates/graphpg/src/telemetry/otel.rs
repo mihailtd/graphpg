@@ -179,6 +179,24 @@ pub fn continue_trace(span: &tracing::Span, headers: &axum::http::HeaderMap) -> 
         .then(|| span_context.trace_id().to_string())
 }
 
+/// The `traceparent` naming the current span, for whoever continues its trace. `None` while no
+/// traces are exported.
+pub fn traceparent() -> Option<String> {
+    use opentelemetry::trace::TraceContextExt as _;
+    use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+    let context = tracing::Span::current().context();
+    let span = context.span();
+    let span = span.span_context();
+    span.is_valid().then(|| {
+        format!(
+            "00-{}-{}-{:02x}",
+            span.trace_id(),
+            span.span_id(),
+            span.trace_flags().to_u8()
+        )
+    })
+}
+
 struct HeaderExtractor<'a>(&'a axum::http::HeaderMap);
 
 impl opentelemetry::propagation::Extractor for HeaderExtractor<'_> {

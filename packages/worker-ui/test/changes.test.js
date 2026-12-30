@@ -23,4 +23,5 @@ test("an example has the rows that the operations have", () => {
   const removed = examplePayload({ operations: ["delete"] }, orders);
   assert.deepEqual([removed.op, removed.old, removed.new], ["delete", row, null]);
   assert.deepEqual(examplePayload({}, orders).old, row);
+  assert.deepEqual(examplePayload({}, orders, ["user"]).context, { user: "(user)" });
 });

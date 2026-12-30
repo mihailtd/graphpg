@@ -24,7 +24,7 @@ Run the published container image against your own database:
 ```bash
 docker run --rm -p 4000:4000 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
-  ghcr.io/mihailtd/graphpg:1.9.0 --mode dev
+  ghcr.io/mihailtd/graphpg:1.10.0 --mode dev
 ```
 
 The image is a static binary on `distroless/static` (about 27 MB with the embedded GraphiQL and Scalar UIs, no shell, non-root, signed with Sigstore). See [running in a container](docs/configuration.md#running-in-a-container).
@@ -119,7 +119,8 @@ The guides are also published as a website at <https://graphpg.com>.
 | [Authentication](docs/authentication.md) | OAuth 2.0 resource server and Row-Level Security |
 | [Federation and RBAC](docs/federation-and-rbac.md) | Apollo Federation subgraphs and schema pruning by role |
 | [Performance](docs/performance.md) | Indexes and settings, replicas |
-| [Observability](docs/observability.md) | Prometheus metrics, OpenTelemetry traces, metrics and logs (OTLP), JSON logs; Grafana LGTM |
+| [Observability](docs/observability.md) | Of graphpg and the worker: Prometheus metrics, OpenTelemetry traces, metrics and logs (OTLP), JSON logs; Grafana LGTM |
+| [Audit](docs/audit.md) | Who changed what, kept in a separate database, with old changes in Parquet files in S3 |
 | [Event triggers](docs/events.md) | Webhooks and workflows on row changes (captured in the change's transaction), and webhooks on schedules: delivery, retries, signatures |
 | [Background worker](docs/worker.md) | `graphpg-worker`: [jobs and schedules](docs/worker-jobs.md), [workflows](docs/worker-workflows.md), the [UI and sign-in](docs/worker-ui.md), [production](docs/worker-deployment.md), [configuration](docs/worker-configuration.md) |
 | [Subscriptions](docs/subscriptions.md) | Live queries: transports, authentication and RLS, what they cost, scaling on replicas, Apollo Router |

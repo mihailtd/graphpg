@@ -229,7 +229,7 @@ Because `apalis-board` displays queued payloads and failure messages to ops engi
   - `graphpg_worker_job_duration_seconds{queue, target}`
   - `graphpg_worker_queue_depth{queue, state}` (`pending`, `running`, `scheduled`, `dead`)
   - `graphpg_worker_active_workers{queue}`
-- **Distributed Tracing:** Every job creates a root span (`worker.job <target>`) carrying `job_id`, `queue`, `attempt`, and optionally continues an upstream `traceparent` captured at enqueue time; HTTP targets forward the new `traceparent` downstream.
+- **Distributed Tracing:** Every run is a trace of its own (`run <target>`) with a span for each step, linked to the `traceparent` captured at enqueue time; HTTP targets forward the new `traceparent` downstream.
 - **Structured JSON logs:** Carry `trace_id`, `job_id`, `queue`, and `target`, and stream live to `apalis-board` via SSE when enabled.
 
 ### Resilience Guarantees
@@ -274,4 +274,5 @@ Because `apalis-board` displays queued payloads and failure messages to ops engi
 ### Status & Next Steps
 
 1. **Implemented (`crates/graphpg-worker`):** `apalis-postgres` + `apalis-cron` with fallback polling, exponential backoff + jitter, `job_key_mode` (`dedupe` / `replace` / `preserve_run_at`), `enqueue_many`, `cancel`/`reschedule`/`replay`, target pause/resume, rolling-deploy snooze, cron `catch_up`, automatic retention, `apalis-board` + native OIDC/JWKS auth, Prometheus `/metrics`, JSON Schema CLI (`schema`), and `docker/worker.Dockerfile`.
-2. **Next:** OTLP trace export (`traceparent` propagation) and optional `graphpg_events` drain mode + shared `crates/graphpg-common` crate.
+2. **Implemented in 1.10.0:** OTLP export of traces, metrics and logs, with `traceparent` propagation.
+3. **Next:** optional `graphpg_events` drain mode + shared `crates/graphpg-common` crate.

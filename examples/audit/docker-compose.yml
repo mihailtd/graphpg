@@ -1,0 +1,70 @@
+# A shop, and a separate audit database that keeps who changed what. Old changes go to Parquet files in S3.
+#   docker compose up
+# Shop API: http://localhost:4000/graphiql   Audit API: http://localhost:4001/graphiql   Worker UI: http://localhost:8081
+services:
+  shop-db:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: shop
+    volumes:
+      - ./shop.sql:/docker-entrypoint-initdb.d/01-shop.sql:ro
+    healthcheck: &ready
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  shop:
+    image: ghcr.io/mihailtd/graphpg:1.10.0
+    command: ["--mode", "dev"]
+    depends_on:
+      shop-db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://shop_api:shop_api@shop-db:5432/shop
+      AUTH_JWT_SECRET: only-for-this-example-0123456789abcdef
+    volumes:
+      - ./shop.yaml:/app/graphpg.yaml:ro
+    ports: ["4000:4000"]
+
+  # PostgreSQL with pg_duckdb, which writes the Parquet files
+  audit-db:
+    image: pgduckdb/pgduckdb:18-v1.2.3
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: audit
+    volumes:
+      - ./audit.sql:/docker-entrypoint-initdb.d/9-audit.sql:ro
+    healthcheck: *ready
+
+  # The only way into the audit database. In production, give it tokens of its own and no public port
+  audit:
+    image: ghcr.io/mihailtd/graphpg:1.10.0
+    command: ["--mode", "dev"]
+    depends_on:
+      audit-db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://recorder:recorder@audit-db:5432/audit
+    volumes:
+      - ./audit.yaml:/app/graphpg.yaml:ro
+    ports: ["4001:4000"]
+
+  worker:
+    image: ghcr.io/mihailtd/graphpg-worker:1.10.0
+    command: ["--mode", "dev"]
+    depends_on:
+      shop-db: { condition: service_healthy }
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@shop-db:5432/shop
+    volumes:
+      - ./graphpg-worker.yaml:/app/graphpg-worker.yaml:ro
+    ports: ["8081:8081"]
+
+  # S3 on your own computer
+  s3:
+    image: chrislusf/seaweedfs:4.59
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: audit
+      AWS_SECRET_ACCESS_KEY: audit-secret
+      S3_BUCKET: audit

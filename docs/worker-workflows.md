@@ -216,10 +216,12 @@ Steps get the change as their payload. `old` is `null` for an insert, `new` for 
   "id": "0d9f…", "createdAt": "2026-12-29T09:12:37Z", "op": "update",
   "table": { "schema": "public", "name": "orders" },
   "old": { "id": 1, "status": "new", "customer_id": 7 },
-  "new": { "id": 1, "status": "paid", "customer_id": 7 }
+  "new": { "id": 1, "status": "paid", "customer_id": 7 },
+  "context": { "user": "alice", "role": "staff", "login": "graphpg", "requestId": "7c1e…", "traceId": "4bf9…", "transactionId": "812" }
 }
 ```
 
+- **It says who made the change.** `.payload.context` has the user, the request and more, and you [choose what](audit.md#who-made-a-change) (since 1.10.0). The [audit example](audit.md) keeps it in a database of its own.
 - **Typed by the database.** The editor completes `.payload.new.` with the columns, and shows a problem when the table, a column or a field such as `.payload.new.statsu` does not exist. The fields have the names of the columns.
 - **In the transaction of the change.** Saving the workflow puts triggers on the table, and they add the run. A change that is rolled back starts nothing, and a committed one always does.
 - **One run for each row.** An import of 10,000 rows adds 10,000 runs; the queue's `concurrency` decides how many go on at once.
@@ -291,7 +293,7 @@ Policies decide **which changes can happen**, not what the workflow gets to see:
 So when a workflow acts for a user:
 
 - Do not send `.payload.new` on as it is. Pick the fields: `{ id: .payload.new.id, status: .payload.new.status }`.
-- Limit what steps read to that user, with a filter such as `patientId: { eq: $patient }` and `.payload.new.patient_id`.
+- Limit what steps read to that user, with a filter such as `patientId: { eq: $patient }` and `.payload.new.patient_id`, or `.payload.context.user` for whoever made the change.
 - Payloads and results are [stored](#what-is-stored), and shown to everybody who can open the [UI](worker-ui.md).
 
 ## Order, branches and waiting

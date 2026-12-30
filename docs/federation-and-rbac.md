@@ -116,6 +116,7 @@ During introspection, the engine queries PostgreSQL's native catalog functions:
 | **`GRANT INSERT` only (Write-Only Table)** | Queries and connections are pruned. Only the `create<Type>` mutation is generated. |
 | **`GRANT SELECT, INSERT` (No `UPDATE` or `DELETE`)** | Read queries and `create<Type>` exist. `update<Type>` and `delete<Type>` are pruned. |
 | **Column-Level `REVOKE SELECT (col)`** | Column is marked `omit: true` and excluded from every GraphQL output type and filter. |
+| **Masked columns** (PostgreSQL Anonymizer) | Column stays, and PostgreSQL returns [masked values](extensions.md#postgresql-anonymizer). |
 | **Column-Level `GRANT SELECT` without `UPDATE`** | Column is marked `readonly: true`. It is visible in queries, but excluded from `Create<Type>Input` and `Update<Type>Input`. |
 | **Relations & Functions to Pruned Tables** | Any foreign key relation, many-to-many junction, computed column, or mounted function pointing to a pruned table is automatically pruned. |
 

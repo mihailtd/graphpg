@@ -1,11 +1,12 @@
 //! PostgreSQL setup, `apalis-postgres` migrations, and the `graphpg_worker` SQL façade.
 
 use crate::config::InstallMode;
+use crate::telemetry;
 use apalis_postgres::PostgresStorage;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgPool, Row};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
@@ -193,6 +194,12 @@ CREATE TABLE IF NOT EXISTS {s}.snoozes (
     count integer NOT NULL
 );
 
+-- The trace of each run: the W3C `traceparent` of its first try
+CREATE TABLE IF NOT EXISTS {s}.traces (
+    job_id text PRIMARY KEY,
+    traceparent text NOT NULL
+);
+
 -- Even with IF NOT EXISTS, these lock their tables against the runs of other workers
 DO $setup$
 BEGIN
@@ -243,6 +250,8 @@ DECLARE
     v_run_at timestamptz := coalesce(p_run_at, now());
     v_priority integer := coalesce(p_priority, 0);
     v_mode text := coalesce(p_job_key_mode, 'dedupe');
+    -- Of the request, or the run, that adds the job
+    v_trace text := nullif(current_setting('request.traceparent', true), '');
 BEGIN
     IF p_queue IS NULL OR btrim(p_queue) = '' THEN
         RAISE EXCEPTION 'queue cannot be empty' USING ERRCODE = '22023';
@@ -258,11 +267,14 @@ BEGIN
     END IF;
 
     v_job := convert_to(
-        jsonb_build_object(
+        (jsonb_build_object(
             'target', p_target,
             'payload', coalesce(p_payload, '{{}}'::jsonb),
             'flags', to_jsonb(coalesce(p_flags, ARRAY[]::text[]))
-        )::text,
+        ) || CASE
+            WHEN v_trace IS NULL THEN '{{}}'::jsonb
+            ELSE jsonb_build_object('traceparent', v_trace)
+        END)::text,
         'UTF8'
     );
 
@@ -487,6 +499,49 @@ BEGIN
 END;
 $$;
 
+-- What `worker.changes.context` asks for, about the transaction of a change: its names, with where
+-- each value comes from. Never fails: that would refuse the change
+CREATE OR REPLACE FUNCTION {s}.change_context(p_sources jsonb) RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    v_context jsonb := '{{}}'::jsonb;
+    v_claims jsonb;
+    v_name text;
+    v_source text;
+    v_value jsonb;
+BEGIN
+    FOR v_name, v_source IN SELECT key, value FROM jsonb_each_text(coalesce(p_sources, '{{}}'::jsonb)) LOOP
+        IF v_source LIKE 'jwt.%' THEN
+            IF v_claims IS NULL THEN
+                BEGIN
+                    v_claims := coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{{}}')::jsonb;
+                EXCEPTION WHEN data_exception THEN
+                    v_claims := '{{}}'::jsonb;
+                END;
+            END IF;
+            v_source := substr(v_source, 5);
+            v_value := coalesce(v_claims -> v_source, v_claims #> string_to_array(v_source, '.'));
+        ELSE
+            v_value := to_jsonb(nullif(CASE
+                WHEN v_source = 'user' THEN current_setting('request.user', true)
+                -- Not `current_user`, which is the owner of the trigger's function
+                WHEN v_source = 'role' THEN nullif(current_setting('role', true), 'none')
+                WHEN v_source = 'login' THEN session_user::text
+                WHEN v_source = 'request_id' THEN current_setting('request.id', true)
+                WHEN v_source = 'trace_id' THEN split_part(current_setting('request.traceparent', true), '-', 2)
+                WHEN v_source = 'transaction_id' THEN pg_current_xact_id()::text
+                WHEN v_source LIKE 'setting.%' THEN current_setting(substr(v_source, 9), true)
+            END, ''));
+        END IF;
+        v_context := v_context || jsonb_build_object(v_name, v_value);
+    END LOOP;
+    RETURN v_context;
+END;
+$$;
+
 -- Of the triggers that workflows with `on_change` have. Runs with the rights of its owner: who
 -- writes to such a table needs none on jobs.
 CREATE OR REPLACE FUNCTION {s}.capture_change() RETURNS trigger
@@ -500,7 +555,8 @@ DECLARE
         'table', jsonb_build_object('schema', TG_ARGV[3], 'name', TG_ARGV[4]),
         'op', lower(TG_OP),
         'old', NULL,
-        'new', NULL
+        'new', NULL,
+        'context', {s}.change_context(TG_ARGV[5]::jsonb)
     );
 BEGIN
     IF TG_OP = 'INSERT' THEN
@@ -775,6 +831,8 @@ BEGIN
     WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = r.job_id);
     DELETE FROM {s}.snoozes z
     WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = z.job_id);
+    DELETE FROM {s}.traces t
+    WHERE NOT EXISTS (SELECT 1 FROM apalis.jobs j WHERE j.id = t.job_id);
     DELETE FROM {s}.signals WHERE sent_at < now() - interval '7 days';
 
     RETURN v_deleted;
@@ -927,9 +985,20 @@ pub async fn setup_database(
                 .bind(format!("{}.signal(text,jsonb)", quote_ident(schema)))
                 .fetch_one(pool)
                 .await?;
-            if [&exists, &queues_tbl, &flags_tbl, &logs_fn, &signal_fn]
-                .iter()
-                .any(|object| object.is_none())
+            let traces_tbl: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+                .bind(format!("{}.traces", quote_ident(schema)))
+                .fetch_one(pool)
+                .await?;
+            if [
+                &exists,
+                &queues_tbl,
+                &flags_tbl,
+                &logs_fn,
+                &signal_fn,
+                &traces_tbl,
+            ]
+            .iter()
+            .any(|object| object.is_none())
             {
                 return Err(DbError::ManualInstallMissing(format!(
                     "worker.install is `manual` and `{schema}` schema objects are missing or outdated; run `graphpg-worker sql` to install or upgrade the schema"
@@ -1038,11 +1107,32 @@ pub async fn enqueue_many_jobs(
     schema: &str,
     jobs: &[NewJob<'_>],
 ) -> Result<Vec<String>, sqlx::Error> {
-    let sql = format!("SELECT {}.enqueue_many($1)", quote_ident(schema));
+    // The jobs belong to the trace of the run that adds them; `OFFSET 0` sets it before it is read
+    let sql = format!(
+        "SELECT {}.enqueue_many($1)
+         FROM (SELECT set_config('request.traceparent', $2, true) OFFSET 0) t",
+        quote_ident(schema)
+    );
     sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(sqlx::types::Json(jobs))
+        .bind(telemetry::traceparent().unwrap_or_default())
         .fetch_one(pool)
         .await
+}
+
+/// Says in a transaction of a run what its changes come from, as graphpg does for a request.
+pub(crate) async fn set_origin(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    let Some(job_id) = telemetry::run_id() else {
+        return Ok(());
+    };
+    sqlx::query(
+        "SELECT set_config('request.id', $1, true), set_config('request.traceparent', $2, true)",
+    )
+    .bind(job_id)
+    .bind(telemetry::traceparent().unwrap_or_default())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub async fn cancel_job(

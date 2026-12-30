@@ -58,7 +58,7 @@ Each job selects a named target defined in `worker.targets.<name>`. Targets belo
 
 ### `kind: http`
 
-Sends an HTTP `POST` JSON payload with [Standard Webhooks](https://www.standardwebhooks.com/) headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`):
+Sends an HTTP `POST` JSON payload with [Standard Webhooks](https://www.standardwebhooks.com/) headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`), and since 1.10.0 a W3C `traceparent` header, so that the receiver's spans join the [trace of the run](observability.md#traces-of-runs):
 
 ```json
 {

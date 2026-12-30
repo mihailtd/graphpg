@@ -1,0 +1,44 @@
+worker:
+  queues:
+    audit: { concurrency: 8, retry: { max_attempts: 20 } }     # the audit database may be away for a while
+
+  graphql:
+    audit: { url: http://audit:4000/graphql, timeout: 5m }
+
+  # What a change says about its origin, as .payload.context. These six are the default:
+  # changes:
+  #   context: { user: user, role: role, login: login, requestId: request_id, traceId: trace_id, transactionId: transaction_id }
+
+  targets:
+    audit_orders:
+      kind: workflow
+      queue: audit
+      description: Keeps who changed what
+      on_change: { table: orders }
+      steps: &record
+        - name: record
+          kind: graphql
+          query: "mutation Record($run: ID!, $change: JSON!) { recordChange(runId: $run, change: $change) }"
+          variables: "{ run: .job.id, change: .payload }"
+
+    audit_customers:
+      kind: workflow
+      queue: audit
+      on_change: { table: customers }
+      steps: *record
+
+    archive_changes:
+      kind: workflow
+      queue: audit
+      description: Moves changes of whole months to Parquet files in S3
+      inputs:
+        - { name: keepMonths, type: number, default: 1, description: Whole months to keep in the database }
+      schedule: { cron: "0 3 1 * *", timezone: Europe/Vienna, payload: { keepMonths: 1 } }
+      steps:
+        - name: archive
+          kind: graphql
+          query: "mutation Archive($keep: Int!) { archiveChanges(keepMonths: $keep) }"
+          variables: "{ keep: (.payload.keepMonths // 1) }"
+
+board:
+  listen: 0.0.0.0:8081          # reachable from outside the container; needs a login in production

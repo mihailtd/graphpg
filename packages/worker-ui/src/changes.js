@@ -24,8 +24,8 @@ function example({ type, values }) {
   return `(${type})`;
 }
 
-/** The payload of a run that a change starts, with an example for each column. */
-export function examplePayload(change, table) {
+/** The payload of a run that a change starts, with an example for each column. `context`: its names. */
+export function examplePayload(change, table, context = []) {
   const operations = change.operations ?? OPERATIONS.map(([name]) => name);
   const op = ["update", "insert", "delete"].find((name) => operations.includes(name)) ?? "update";
   const row = () => Object.fromEntries(table.columns.map((column) => [column.name, example(column)]));
@@ -37,5 +37,6 @@ export function examplePayload(change, table) {
     op,
     old: has("update", "delete") ? row() : null,
     new: has("update", "insert") ? row() : null,
+    context: Object.fromEntries(context.map((name) => [name, `(${name})`])),
   };
 }

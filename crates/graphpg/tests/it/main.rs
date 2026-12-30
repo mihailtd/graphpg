@@ -7,6 +7,7 @@
 mod common;
 
 mod aggregate_types;
+mod anonymizer;
 mod connection_safety;
 mod engine_v16_features;
 mod event_triggers;

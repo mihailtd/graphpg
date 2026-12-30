@@ -1,0 +1,5 @@
+database:
+  schemas: [public]
+entities:
+  changes:
+    omit_operations: [create, update, delete]     # changes come in with recordChange only

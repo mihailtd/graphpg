@@ -20,7 +20,7 @@ use crate::db::{self, quote_ident, JobKeyMode, NewJob};
 use crate::executor::ExecutionError;
 use crate::jq::Program;
 use crate::store::{self, Received};
-use crate::{mail, parse, s3};
+use crate::{mail, parse, s3, telemetry};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex as SyncMutex};
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tracing::{Instrument, Span};
 
 /// Largest result of a step, and largest answer read over HTTP.
 const MAX_OUTPUT: usize = 10 * 1024 * 1024;
@@ -669,11 +670,15 @@ impl Workflows {
                         }
                         let before = stored.remove(&workflow.steps[n].name);
                         let run = &run;
-                        running.push(async move {
+                        let span = span(&configs[n]);
+                        let of = span.clone();
+                        let work = async move {
                             let mut row = run.row(n);
                             let result = self.step(run, n, context, before, &mut row).await;
+                            note(&of, &result);
                             (n, row, result)
-                        });
+                        };
+                        running.push(work.instrument(span));
                     }
                 }
             }
@@ -819,6 +824,7 @@ impl Workflows {
             ) => {
                 // The result is stored in the transaction of the statement: both happen, or neither
                 let mut tx = self.pool.begin().await?;
+                db::set_origin(&mut tx).await?;
                 if let Some(role) = role {
                     let sql = format!("SET LOCAL ROLE {}", quote_ident(role));
                     sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
@@ -1056,6 +1062,17 @@ impl Workflows {
         for (name, value) in &endpoint.headers {
             request = request.header(name, value);
         }
+        if let Some(traceparent) = telemetry::traceparent() {
+            request = request.header("traceparent", traceparent);
+        }
+        // What graphpg logs, and tells the triggers of what it writes
+        let configured = endpoint.headers.keys();
+        if !configured
+            .into_iter()
+            .any(|name| name.eq_ignore_ascii_case("x-request-id"))
+        {
+            request = request.header("x-request-id", telemetry::run_id().unwrap_or_default());
+        }
         let body = json!({ "query": query, "variables": variables.unwrap_or_else(|| json!({})) });
         let (status, _, body) = send(request.json(&body), MAX_OUTPUT).await?;
         let mut body = serde_json::from_slice::<Value>(&body).unwrap_or_default();
@@ -1150,6 +1167,9 @@ impl Workflows {
             .request(method, url)
             .timeout(timeout.map_or(HTTP_TIMEOUT, |t| t.0))
             .header("idempotency-key", key);
+        if let Some(traceparent) = telemetry::traceparent() {
+            request = request.header("traceparent", traceparent);
+        }
         if let Some(body) = body {
             // A text is sent as it is, with the content type of `headers`
             request = match body {
@@ -1231,6 +1251,40 @@ impl Workflows {
             db::enqueue_many_jobs(&self.pool, &self.schema, chunk).await?;
         }
         Ok(json!({ "jobs": count }))
+    }
+}
+
+/// The span of a step. It says nothing about the data, which steps can only show in the board.
+fn span(step: &StepConfig) -> Span {
+    // Tempo and others draw a line to the server that continues the trace
+    let kind = match step.action {
+        StepAction::Http { .. } | StepAction::Graphql { .. } => "client",
+        StepAction::Enqueue { .. } => "producer",
+        _ => "internal",
+    };
+    tracing::info_span!(
+        "workflow.step",
+        otel.name = %step.name,
+        otel.kind = kind,
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty,
+        step = %step.name,
+        kind = step.action.kind(),
+        outcome = tracing::field::Empty,
+    )
+}
+
+fn note(span: &Span, result: &Result<Outcome, StepError>) {
+    let outcome = match result {
+        Ok(Outcome::Done(_)) => "done",
+        Ok(Outcome::Skipped) => "skipped",
+        Ok(Outcome::Waiting(_)) => "waiting",
+        Err(_) => "failed",
+    };
+    span.record("outcome", outcome);
+    if let Err(err) = result {
+        span.record("otel.status_code", "ERROR");
+        span.record("otel.status_message", err.summary.as_str());
     }
 }
 

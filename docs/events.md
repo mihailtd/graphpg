@@ -52,10 +52,15 @@ At startup, graphpg creates the schema `graphpg_events` (its table and functions
   "table": { "schema": "app", "name": "orders" },
   "op": "update",
   "old": { "id": "1", "status": "new", "total": "9.99" },
-  "new": { "id": "1", "status": "paid", "total": "9.99" }
+  "new": { "id": "1", "status": "paid", "total": "9.99" },
+  "context": {
+    "user": "alice", "role": "authenticated", "login": "authenticator",
+    "requestId": "7c1e…", "traceId": "4bf92f35…", "transactionId": "812"
+  }
 }
 ```
 
+- **`context` says who made the change, and in which request** (since 1.10.0): the `sub` of the token, the role of the request, the login of the database session, and the IDs of the request, its [trace](observability.md#traces) and the transaction. A change made without the API has only `login`, `transactionId` and the role after `SET ROLE`; the rest is `null`. To keep it, see [Audit](audit.md).
 - `old` is `null` for an insert, `new` is `null` for a delete.
 - **Rows are shaped as the REST API shapes them**: field names and omissions from `graphpg.yaml`, `bigint` and `numeric` as strings, enums as the API names them. It's the same code that serves `GET /rest/orders/1`. The trigger stores the row as it is (`to_jsonb`), and graphpg shapes it at delivery, so a rename in `graphpg.yaml` needs no reinstall.
 - `id` is a UUIDv7 on PostgreSQL 18 (time-ordered), the same on every delivery attempt.
@@ -95,7 +100,7 @@ At startup, graphpg creates the schema `graphpg_events` (its table and functions
 
 Policies decide which changes a user can make, and so which events they can raise: a write that a policy refuses raises none. **They do not filter the event.** It has the whole row, `old` and `new`, also columns that the user may not read, because the receiver is a system of yours and not the user. Do not pass the event on to users as it is.
 
-Nor does the event say who made the change. When the receiver needs that, keep it in a column, for example with a default of `current_setting('request.jwt.claims', true)::jsonb ->> 'sub'`.
+[`context`](#change-events) says who made the change, so the receiver can decide for that user.
 
 The role that API requests run as (`auth.roles`) needs no rights on `graphpg_events`, and should have none: with `INSERT` there, its users could make events up.
 
@@ -140,7 +145,7 @@ webhook-timestamp: 1791839557
 webhook-signature: v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=
 ```
 
-The signature is `base64(HMAC-SHA256(key, "{id}.{timestamp}.{body}"))`. The key is the base64 after `whsec_` in `secret`, or the secret's own bytes otherwise. Reject old timestamps to stop replays. Per-trigger `headers` are sent too, for example a static token checked by a gateway.
+The signature is `base64(HMAC-SHA256(key, "{id}.{timestamp}.{body}"))`. The key is the base64 after `whsec_` in `secret`, or the secret's own bytes otherwise. Reject old timestamps to stop replays. Per-trigger `headers` are sent too, for example a static token checked by a gateway, and a `traceparent` when the change came with a [trace](observability.md#traces).
 
 ## Operating it
 

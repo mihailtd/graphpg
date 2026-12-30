@@ -109,7 +109,7 @@ export const seo = {
   "docs/observability.md": {
     title: "Observability: Prometheus, OpenTelemetry, logs",
     description:
-      "graphpg exposes Prometheus metrics, OpenTelemetry (OTLP) traces and JSON logs with request and trace ids, for Grafana, Datadog, Honeycomb and other backends.",
+      "graphpg and its worker export Prometheus metrics, OpenTelemetry (OTLP) traces and logs with request and trace ids, for Grafana, Datadog, Honeycomb and other backends.",
   },
   "docs/performance.md": {
     title: "Performance: one SQL statement per request",
@@ -190,6 +190,11 @@ export const seo = {
     description:
       "Build workflows in the browser or as YAML: GraphQL, HTTP, SQL, email and S3 steps, branches, delays and approvals, with every run and its results stored.",
   },
+  "docs/audit.md": {
+    title: "PostgreSQL audit log: who changed what",
+    description:
+      "Keep who changed which row, in which request, in a separate PostgreSQL database, and move old changes to Parquet files in S3. With an example to run.",
+  },
   "docs/worker-ui.md": {
     title: "Worker UI: jobs, workflows, logs and single sign-on",
     description:
@@ -198,7 +203,7 @@ export const seo = {
   "docs/worker-deployment.md": {
     title: "Run graphpg-worker in production",
     description:
-      "Split the UI and the workers into containers, add health checks and Prometheus metrics, install with a restricted database role, and upgrade.",
+      "Split the UI and the workers into containers, add health checks, metrics and OpenTelemetry, install with a restricted database role, and upgrade.",
   },
   "docs/worker-configuration.md": {
     title: "graphpg-worker.yaml configuration reference",

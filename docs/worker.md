@@ -2,7 +2,7 @@
 
 `graphpg-worker` is a companion Rust binary for durable background jobs, delayed workflows, cron schedules and operational monitoring, backed by **PostgreSQL alone**. No Redis, Valkey, RabbitMQ or Node.js runtime is required.
 
-It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`) and has a web UI of its own, sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
+It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`) and has a web UI of its own, sharing graphpg's configuration conventions, Standard Webhooks signing, OAuth 2.0 / OIDC JWT validation and Prometheus and OpenTelemetry telemetry while keeping the API server strictly single-statement per request ([why](extending.md)).
 
 [![The overview of the worker UI: counts of jobs, and the queues with their buttons](../packages/website/src/public/worker/overview.webp)](worker-ui.md)
 
@@ -10,6 +10,7 @@ It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgre
 | :--- | :--- |
 | [Jobs and schedules](worker-jobs.md) | Add jobs from SQL, HTTP and SQL targets, retries, cron, pausing and replay |
 | [Workflows](worker-workflows.md) | Jobs of several steps, made in a visual editor or as YAML: GraphQL, HTTP, email, S3, branches, approvals. Starts with an example to try |
+| [Audit](audit.md) | Who changed what, in a database of its own, with old changes in Parquet files. An example to run |
 | [Worker UI](worker-ui.md) | The pages, signing in with a password or single sign-on, logs of all containers, the API |
 | [Running in production](worker-deployment.md) | Several containers, health checks, metrics, restricted database roles, upgrades, command line |
 | [Configuration reference](worker-configuration.md) | Every setting of `graphpg-worker.yaml` |
@@ -22,7 +23,7 @@ Run the published distroless image (`ghcr.io/mihailtd/graphpg-worker`):
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.9.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.10.0 --mode dev
 ```
 
 Or build from source:

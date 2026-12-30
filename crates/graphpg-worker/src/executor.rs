@@ -4,6 +4,7 @@ use crate::config::{RetryConfig, TargetConfig, UnknownTargetPolicy, WorkerConfig
 use crate::db::{self, quote_ident, PauseSnapshot};
 use crate::metrics::{JobOutcome, WorkerMetrics};
 use crate::signing::sign_webhook;
+use crate::telemetry;
 use crate::workflow::Workflows;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tracing::{Instrument, Span};
 
 const PAUSE_CACHE_TTL: Duration = Duration::from_secs(2);
 
@@ -24,6 +26,9 @@ pub struct JobEnvelope {
     pub payload: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
+    /// The W3C trace of the request, or the run, that added the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -114,6 +119,18 @@ fn match_pause_reason(
     None
 }
 
+/// Marks the span of a run as failed unless it ends by itself.
+struct Unfinished(Option<Span>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(span) = self.0.take() {
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_message", "stopped before it was done");
+        }
+    }
+}
+
 pub struct JobExecutor {
     pool: PgPool,
     http: reqwest::Client,
@@ -158,13 +175,42 @@ impl JobExecutor {
         &self.schema
     }
 
+    /// Runs a job. `first`: it did not start before. Also returns the span of the try, if it came
+    /// to one, for what is still to say about it.
     pub async fn execute(
         &self,
         queue: &str,
         task_id: &str,
         attempt: usize,
+        first: bool,
         max_attempts: i32,
         envelope: JobEnvelope,
+    ) -> (Span, Result<(), ExecutionError>) {
+        let mut span = Span::none();
+        let result = self
+            .run(
+                queue,
+                task_id,
+                attempt,
+                first,
+                max_attempts,
+                envelope,
+                &mut span,
+            )
+            .await;
+        (span, result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run(
+        &self,
+        queue: &str,
+        task_id: &str,
+        attempt: usize,
+        first: bool,
+        max_attempts: i32,
+        envelope: JobEnvelope,
+        span: &mut Span,
     ) -> Result<(), ExecutionError> {
         let started = Instant::now();
         let target_name = envelope.target.clone();
@@ -234,60 +280,90 @@ impl JobExecutor {
             )));
         }
 
-        let res = match target {
-            Some(TargetConfig::Http {
-                url,
-                secret,
-                headers,
-                timeout,
-                retry_4xx,
-                ..
-            }) => {
-                self.execute_http(
-                    queue,
-                    task_id,
-                    attempt,
-                    &envelope,
+        *span = tracing::info_span!(
+            "job.run",
+            otel.name = %format_args!("run {target_name}"),
+            otel.kind = "consumer",
+            otel.status_code = tracing::field::Empty,
+            otel.status_message = tracing::field::Empty,
+            // Not `messaging.*`: collectors name such spans after the queue
+            queue,
+            job_id = task_id,
+            target = %target_name,
+            attempt,
+            outcome = tracing::field::Empty,
+            trace_id = tracing::field::Empty,
+        );
+        let origin = envelope.traceparent.as_deref();
+        telemetry::join_trace(span, &self.pool, &self.schema, task_id, first, origin).await;
+        // A run that takes too long is dropped
+        let mut unfinished = Unfinished(Some(span.clone()));
+
+        let work = async {
+            match target {
+                Some(TargetConfig::Http {
                     url,
-                    secret.as_deref(),
+                    secret,
                     headers,
-                    timeout.map(|d| d.0).unwrap_or(self.default_timeout),
-                    *retry_4xx,
-                )
-                .await
-            }
-            Some(TargetConfig::Sql {
-                role,
-                statement,
-                statement_timeout,
-                pass_payload,
-                ..
-            }) => {
-                self.execute_sql(
-                    role.as_deref(),
-                    statement,
-                    statement_timeout.map(|d| d.0),
-                    *pass_payload,
-                    &envelope.payload,
-                )
-                .await
-            }
-            Some(TargetConfig::Workflow(_)) | None => match &found {
-                Some(found) => {
-                    self.workflows
-                        .run(found, &target_name, task_id, attempt, &envelope.payload)
-                        .await
+                    timeout,
+                    retry_4xx,
+                    ..
+                }) => {
+                    self.execute_http(
+                        queue,
+                        task_id,
+                        attempt,
+                        &envelope,
+                        url,
+                        secret.as_deref(),
+                        headers,
+                        timeout.map(|d| d.0).unwrap_or(self.default_timeout),
+                        *retry_4xx,
+                    )
+                    .await
                 }
-                None => Err(ExecutionError::Abort(format!(
-                    "`{target_name}` is not a workflow"
-                ))),
-            },
+                Some(TargetConfig::Sql {
+                    role,
+                    statement,
+                    statement_timeout,
+                    pass_payload,
+                    ..
+                }) => {
+                    self.execute_sql(
+                        role.as_deref(),
+                        statement,
+                        statement_timeout.map(|d| d.0),
+                        *pass_payload,
+                        &envelope.payload,
+                    )
+                    .await
+                }
+                Some(TargetConfig::Workflow(_)) | None => match &found {
+                    Some(found) => {
+                        self.workflows
+                            .run(found, &target_name, task_id, attempt, &envelope.payload)
+                            .await
+                    }
+                    None => Err(ExecutionError::Abort(format!(
+                        "`{target_name}` is not a workflow"
+                    ))),
+                },
+            }
         };
+        let res = telemetry::as_run(task_id, origin, work)
+            .instrument(span.clone())
+            .await;
+        unfinished.0 = None;
 
         let outcome = match &res {
             Ok(()) => JobOutcome::Completed,
             Err(err) => outcome(err, attempt, max_attempts),
         };
+        span.record("outcome", outcome.as_str());
+        if let Err(err @ (ExecutionError::Abort(_) | ExecutionError::Retryable(_))) = &res {
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_message", tracing::field::display(err));
+        }
         self.metrics
             .record(queue, &target_name, outcome, started.elapsed());
         res
@@ -324,6 +400,9 @@ impl JobExecutor {
             .header("webhook-id", task_id)
             .header("webhook-timestamp", timestamp.to_string());
 
+        if let Some(traceparent) = telemetry::traceparent() {
+            req = req.header("traceparent", traceparent);
+        }
         if let Some(secret) = secret {
             let sig = sign_webhook(secret, task_id, timestamp, &body_bytes);
             req = req.header("webhook-signature", sig);
@@ -365,6 +444,10 @@ impl JobExecutor {
             .begin()
             .await
             .map_err(|e| ExecutionError::Retryable(format!("begin tx failed: {e}")))?;
+
+        db::set_origin(&mut tx)
+            .await
+            .map_err(|e| ExecutionError::Retryable(format!("set_config failed: {e}")))?;
 
         if let Some(role) = role {
             let set_role = format!("SET LOCAL ROLE {}", quote_ident(role));
