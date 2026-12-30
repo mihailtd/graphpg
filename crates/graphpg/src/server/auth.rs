@@ -79,6 +79,22 @@ impl AuthSessionContext {
             .unzip()
     }
 
+    /// Its settings, those of [`request::settings`](crate::telemetry::request::settings) and
+    /// the user as `request.user`: what a write tells its triggers.
+    pub fn for_write(auth: Option<&Self>) -> Self {
+        let mut context = auth.cloned().unwrap_or_default();
+        // Whatever the setting of the claims is called
+        let user = context
+            .subject
+            .clone()
+            .map(|sub| ("request.user".into(), sub));
+        context.settings.extend(user);
+        context
+            .settings
+            .extend(crate::telemetry::request::settings());
+        context
+    }
+
     /// Applies the role and settings to the transaction open on `conn`. Inside a transaction
     /// the caller opened, they stay in effect until that transaction ends.
     pub async fn apply<C: Connection>(&self, conn: &C) -> Result<(), ExecutionError> {

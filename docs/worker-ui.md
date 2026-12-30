@@ -48,6 +48,7 @@ Put it behind HTTPS. All URLs of the page are relative, so a proxy can serve it 
 | **Jobs** | every job with its payload, attempts and error; for a run, the result of each step | replay a failed job, cancel one that waits, send the signal it waits for |
 | **Schedules** | the last and next run of each schedule | – (those of the configuration file are changed there) |
 | **Workers** | the processes and when they last reported | – |
+| **A job** | its payload, result and steps, and with [traces](observability.md#the-worker) a *View trace* button and a link to the request that started it | cancel, replay |
 | **Logs** | the [logs of all containers](#logs-of-all-containers), also those of one job | search, and filter by level |
 
 ## Security and fail-closed startup
@@ -102,7 +103,7 @@ The same settings exist in the [configuration file](worker-configuration.md) (`b
 
 ![The logs of one job that failed, with the time, level, message and container](../packages/website/src/public/worker/logs.webp)
 
-Every process writes its logs to its output, as before, and also to the table `graphpg_worker.logs`, which the *Logs* page shows. This is for a quick look at the last days. For more, send the containers' output to a log system ([observability](observability.md)).
+Every process writes its logs to its output, as before, and also to the table `graphpg_worker.logs`, which the *Logs* page shows. This is for a quick look at the last days. For more, send the logs to a log system, from the containers' output or over OTLP ([observability](observability.md#logs-of-the-worker)).
 
 ```yaml
 telemetry:
@@ -126,7 +127,7 @@ The UI uses these endpoints below `/api/v1/graphpg`, which scripts can use too:
 
 - `GET /api/v1/graphpg/overview` — queues with their job counts, workers and pauses; targets; paused flags
 - `GET /api/v1/graphpg/jobs?queue=&status=&before=&limit=50` — newest first; `next` in the answer is the `before` of the next page
-- `GET /api/v1/graphpg/jobs/{id}`, `GET /api/v1/graphpg/schedules`, `GET /api/v1/graphpg/workers`
+- `GET /api/v1/graphpg/jobs/{id}` (with `trace` and `origin_trace` when traces are exported), `GET /api/v1/graphpg/schedules`, `GET /api/v1/graphpg/workers`
 - `GET`, `PUT` and `DELETE /api/v1/graphpg/workflows/{workflow}` ([as code](worker-workflows.md#in-the-ui-or-as-code)), `GET /api/v1/graphpg/workflows/{workflow}/yaml?version=`
 - `POST /api/v1/graphpg/signals/{name}` with `{ "payload": … }`, `POST /api/v1/graphpg/jobs/{id}/cancel`
 - `GET /api/v1/graphpg/workflows`, `GET /api/v1/graphpg/workflows/{workflow}/runs?before=`, `POST /api/v1/graphpg/workflows/{workflow}/run` with `{ "payload": …, "key": … }`

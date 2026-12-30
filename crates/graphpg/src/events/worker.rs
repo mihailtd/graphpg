@@ -40,6 +40,33 @@ pub struct Event {
     pub scheduled_for: Option<DateTime<Utc>>,
     /// Attempts so far, this one included.
     pub attempts: i32,
+    /// Who made the change, and in which request (`request_context()`).
+    pub context: Option<serde_json::Value>,
+}
+
+impl Event {
+    /// The trace of the request that made the change.
+    fn traceparent(&self) -> Option<&str> {
+        self.context.as_ref()?["traceparent"]
+            .as_str()
+            .filter(|value| crate::telemetry::request::is_traceparent(value))
+    }
+
+    /// `context` as the documented payload has it.
+    fn context(&self) -> serde_json::Value {
+        let of = |name: &str| {
+            let context = self.context.as_ref();
+            context.map_or(serde_json::Value::Null, |context| context[name].clone())
+        };
+        serde_json::json!({
+            "user": of("user"),
+            "role": of("role"),
+            "login": of("login"),
+            "requestId": of("requestId"),
+            "traceId": self.traceparent().map(|value| &value[3..35]),
+            "transactionId": of("transactionId"),
+        })
+    }
 }
 
 /// What became of one delivery attempt.
@@ -91,7 +118,9 @@ impl Worker {
             "UPDATE {t} SET deliver_at = now() + make_interval(secs => $2), attempts = attempts + 1
              WHERE id IN (SELECT id FROM {t} WHERE status = 'pending' AND deliver_at <= now()
                           ORDER BY deliver_at, id LIMIT $1 FOR UPDATE SKIP LOCKED)
-             RETURNING id, created_at, trigger_name, schema_name, table_name, op, old, new, payload, scheduled_for, attempts",
+             RETURNING id, created_at, trigger_name, schema_name, table_name, op, old, new, payload, scheduled_for, attempts,
+                       -- `install: manual` may not have the column yet
+                       to_jsonb(event) -> 'context'",
             t = self.table()
         );
         let rows = client
@@ -118,6 +147,7 @@ impl Worker {
                 payload: r.get(8),
                 scheduled_for: r.get(9),
                 attempts: r.get(10),
+                context: r.get(11),
             })
             .collect())
     }
@@ -209,6 +239,7 @@ impl Worker {
             "op": event.op,
             "old": old,
             "new": new,
+            "context": event.context(),
         })
         .to_string())
     }
@@ -230,8 +261,8 @@ impl Worker {
             Err(error) => return failed(error),
         };
         let sent = match self.config.worker_job(&event.trigger) {
-            Some(job) => self.add_job(job, &event.id, body).await,
-            None => send(&self.http, &hook, &event.id.to_string(), body).await,
+            Some(job) => self.add_job(job, event, body).await,
+            None => send(&self.http, &hook, event, body).await,
         };
         match sent {
             Ok(()) => Outcome::Delivered,
@@ -244,17 +275,25 @@ impl Worker {
     async fn add_job(
         &self,
         job: &WorkerJobConfig,
-        event: &uuid::Uuid,
+        event: &Event,
         body: String,
     ) -> Result<(), String> {
         let client = self.state.pool.get().await.map_err(|e| e.to_string())?;
         client
             .execute(
                 &format!(
-                    "SELECT {}.enqueue($1::text, $2::text, $3::text::jsonb, p_idempotency_key => $4::text)",
+                    // The job continues the trace; `OFFSET 0` sets it before `enqueue` reads it
+                    "SELECT {}.enqueue($1::text, $2::text, $3::text::jsonb, p_idempotency_key => $4::text)
+                     FROM (SELECT set_config('request.traceparent', $5::text, true) OFFSET 0) t",
                     quote_ident(&job.schema)
                 ),
-                &[&job.queue, &job.target, &body, &format!("event:{event}")],
+                &[
+                    &job.queue,
+                    &job.target,
+                    &body,
+                    &format!("event:{}", event.id),
+                    &event.traceparent().unwrap_or_default(),
+                ],
             )
             .await
             .map_err(|e| {
@@ -403,9 +442,10 @@ pub fn sign(secret: &str, id: &str, timestamp: i64, body: &str) -> String {
 async fn send(
     http: &reqwest::Client,
     hook: &WebhookConfig,
-    id: &str,
+    event: &Event,
     body: String,
 ) -> Result<(), String> {
+    let id = &event.id.to_string();
     let timestamp = Utc::now().timestamp();
     let mut request = http
         .post(&hook.url)
@@ -415,6 +455,9 @@ async fn send(
         .header("webhook-timestamp", timestamp.to_string());
     if let Some(secret) = &hook.secret {
         request = request.header("webhook-signature", sign(secret, id, timestamp, &body));
+    }
+    if let Some(traceparent) = event.traceparent() {
+        request = request.header("traceparent", traceparent);
     }
     for (name, value) in &hook.headers {
         request = request.header(name, value);

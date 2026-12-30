@@ -47,6 +47,14 @@ For HMAC-signed tokens (a shared secret instead of a key set), set the `AUTH_JWT
 
 All authentication settings belong in `graphpg.yaml`, except the shared HMAC secret which is a secret and must be provided via the `AUTH_JWT_SECRET` environment variable.
 
+Writes (mutations, REST writes and imports) get three settings more, whatever the names above. Triggers and column defaults can read them with `current_setting('request.user', true)`, and [events and audits](audit.md#who-made-a-change) do:
+
+| Setting | Value |
+| :--- | :--- |
+| `request.user` | `sub` of the token |
+| `request.id` | the `X-Request-Id` of the request |
+| `request.traceparent` | the W3C trace context of the request |
+
 graphpg checks the configuration at startup and refuses to start if it is invalid, listing every problem. Metadata and keys must be served over `https`, except from `localhost`.
 
 ## What the database needs
@@ -85,6 +93,13 @@ When AI coding agents author application code, imperative authorization checks s
 With PostgreSQL Row-Level Security, the database kernel evaluates security predicates on every table scan. Even if an agent generates an entirely unfiltered query (`SELECT * FROM documents` or `query { documents { nodes { id title } } }`), PostgreSQL transparently appends the policy condition. Reviewers audit a single declarative SQL policy rather than auditing dozens of application-layer handlers across pull requests.
 
 For an architectural breakdown and test walkthrough, read [Why Row-Level Security Is the Only Reliable Auth for AI-Built Apps](https://mihai.ltd/blog/row-level-security-ai-coding-agents).
+
+## Hiding or masking columns
+
+Row-Level Security decides which **rows** a role sees. For **columns**:
+
+- **Hide a column:** grant only the others, `GRANT SELECT (id, name, city) ON people TO support`. PostgreSQL refuses the rest, and with [`rbac.enabled`](federation-and-rbac.md#role-based-schema-pruning-rbac) the APIs do not show it.
+- **Show part of a value** (`06******78`): use [PostgreSQL Anonymizer](extensions.md#postgresql-anonymizer).
 
 ## GraphiQL
 

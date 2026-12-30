@@ -674,11 +674,10 @@ impl ExecutionEngine {
                     Err(err) => return (Err(err.into()), false),
                 };
                 let owned = matches!(scope, Scope::Transaction);
-                if let Some(auth) = auth_ctx {
-                    if let Err(err) = auth.apply(conn).await {
-                        let _ = scope.rollback(conn.client()).await;
-                        return (Err(err), owned);
-                    }
+                let context = crate::server::AuthSessionContext::for_write(auth_ctx);
+                if let Err(err) = context.apply(conn).await {
+                    let _ = scope.rollback(conn.client()).await;
+                    return (Err(err), owned);
                 }
                 let mut data = serde_json::Map::new();
                 for mutation in mutations {

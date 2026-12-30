@@ -580,8 +580,14 @@ impl Connection {
                     }
                 }
                 Ok(Prepared::Other) => {
-                    let (status, response) =
-                        crate::server::http::execute_json(state, auth, req, peer).await;
+                    // Each operation is a request of its own; the connection only carries it
+                    let context = crate::telemetry::request::RequestContext {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        traceparent: None,
+                    };
+                    let (status, response) = context
+                        .scope(crate::server::http::execute_json(state, auth, req, peer))
+                        .await;
                     let failed = response.get("data").is_none();
                     if failed && !status.is_success() {
                         let errors = response.get("errors").cloned().unwrap_or_default();

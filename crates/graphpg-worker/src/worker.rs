@@ -30,7 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Duration, Instant};
-use tracing::Span;
+use tracing::{Instrument, Span};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -193,56 +193,61 @@ async fn handle_job(
             }
         }
     }
-    match executor
+    let (span, result) = executor
         .execute(
             &queue.name,
             &id_str,
             attempt_num,
+            attempt.current() <= 1,
             retry_cfg.retry.max_attempts,
             envelope,
         )
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err(ExecutionError::Abort(msg)) => {
-            tracing::error!(queue = %queue.name, task_id = %id_str, error = %msg, "job aborted");
-            Err(AbortError::new(ExecutionError::Abort(msg)).into())
-        }
-        Err(ExecutionError::Snooze { delay, reason }) => {
-            if let Err(err) =
-                db::schedule_snooze_delay(&pool, executor.schema(), &id_str, delay).await
-            {
-                tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule snooze delay");
+        .await;
+    let settled = async {
+        match result {
+            Ok(()) => Ok(()),
+            Err(ExecutionError::Abort(msg)) => {
+                tracing::error!(queue = %queue.name, task_id = %id_str, error = %msg, "job aborted");
+                Err(AbortError::new(ExecutionError::Abort(msg)).into())
             }
-            tracing::debug!(queue = %queue.name, task_id = %id_str, delay_ms = delay.as_millis(), reason = %reason, "job snoozed");
-            Err(ExecutionError::Snooze { delay, reason }.into())
-        }
-        Err(ExecutionError::Retryable(msg)) => {
-            if (attempt_num as i32) >= retry_cfg.retry.max_attempts {
-                tracing::error!(
+            Err(ExecutionError::Snooze { delay, reason }) => {
+                if let Err(err) =
+                    db::schedule_snooze_delay(&pool, executor.schema(), &id_str, delay).await
+                {
+                    tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule snooze delay");
+                }
+                tracing::debug!(queue = %queue.name, task_id = %id_str, delay_ms = delay.as_millis(), reason = %reason, "job snoozed");
+                Err(ExecutionError::Snooze { delay, reason }.into())
+            }
+            Err(ExecutionError::Retryable(msg)) => {
+                if (attempt_num as i32) >= retry_cfg.retry.max_attempts {
+                    tracing::error!(
+                        queue = %queue.name,
+                        task_id = %id_str,
+                        attempts = attempt_num,
+                        error = %msg,
+                        "job exhausted max_attempts; dead-lettering"
+                    );
+                    return Err(AbortError::new(ExecutionError::Abort(msg)).into());
+                }
+                let delay = compute_backoff_delay(&retry_cfg.retry, attempt_num);
+                if let Err(err) = db::schedule_retry_delay(&pool, &id_str, delay).await {
+                    tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule retry backoff");
+                }
+                tracing::warn!(
                     queue = %queue.name,
                     task_id = %id_str,
-                    attempts = attempt_num,
+                    attempt = attempt_num,
+                    backoff_ms = delay.as_millis(),
                     error = %msg,
-                    "job exhausted max_attempts; dead-lettering"
+                    "job failed, scheduled retry"
                 );
-                return Err(AbortError::new(ExecutionError::Abort(msg)).into());
+                Err(ExecutionError::Retryable(msg).into())
             }
-            let delay = compute_backoff_delay(&retry_cfg.retry, attempt_num);
-            if let Err(err) = db::schedule_retry_delay(&pool, &id_str, delay).await {
-                tracing::warn!(queue = %queue.name, task_id = %id_str, error = %err, "failed to schedule retry backoff");
-            }
-            tracing::warn!(
-                queue = %queue.name,
-                task_id = %id_str,
-                attempt = attempt_num,
-                backoff_ms = delay.as_millis(),
-                error = %msg,
-                "job failed, scheduled retry"
-            );
-            Err(ExecutionError::Retryable(msg).into())
         }
-    }
+    };
+    // Its log lines belong to the trace too
+    settled.instrument(span).await
 }
 
 async fn handle_cron_tick(tick: Tick<Tz>, ctx: Data<CronJobContext>) -> Result<(), BoxDynError> {
@@ -520,6 +525,14 @@ where
             },
         ));
     }
+
+    #[cfg(feature = "otel")]
+    tokio::spawn(crate::metrics::export_queues(
+        pool.clone(),
+        config.worker.schema.clone(),
+        crate::server::dead_after(&config),
+        rx.clone(),
+    ));
 
     if runs_jobs {
         tokio::spawn(schedules::run(pool.clone(), config.clone(), rx.clone()));

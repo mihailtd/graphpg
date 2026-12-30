@@ -566,7 +566,7 @@ function ChangeFields({ change, tables, problem, onChange }) {
             <fieldset className="checks columns">
               <legend>Columns</legend>
               <p className="hint">
-                Steps get the row as .payload.new and .payload.old
+                Steps get the row as .payload.new and .payload.old, and who changed it as .payload.context
                 {operations.includes("update") && ". Tick columns to only run when one of them is changed."}
               </p>
               {table.columns.map(({ name, type, key, values }) => (

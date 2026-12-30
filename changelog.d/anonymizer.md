@@ -1,0 +1,1 @@
+- **PostgreSQL Anonymizer** is tested and documented: a request role labelled `MASKED` gets masked values (`06******78`) from every API, and filters and searches cannot reveal the real ones. See [the guide and its limits](docs/extensions.md#postgresql-anonymizer).

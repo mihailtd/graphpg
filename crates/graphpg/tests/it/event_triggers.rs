@@ -450,7 +450,9 @@ async fn an_event_adds_a_job_once_and_its_writer_needs_no_rights_on_events() {
     let write = |sql: &'static str| {
         let db = &db;
         async move {
-            db.batch_execute("SET ROLE evt_job_user").await.unwrap();
+            db.batch_execute("SET ROLE evt_job_user; SET request.traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'")
+                .await
+                .unwrap();
             let result = db.batch_execute(sql).await;
             db.batch_execute("RESET ROLE").await.unwrap();
             result
@@ -480,13 +482,13 @@ async fn an_event_adds_a_job_once_and_its_writer_needs_no_rights_on_events() {
 
     db.batch_execute(
         "CREATE SCHEMA evt_job_worker;
-         CREATE TABLE evt_job_worker.jobs (queue text, target text, payload jsonb, key text UNIQUE);
+         CREATE TABLE evt_job_worker.jobs (queue text, target text, payload jsonb, key text UNIQUE, trace text);
          CREATE FUNCTION evt_job_worker.enqueue(
              p_queue text, p_target text, p_payload jsonb DEFAULT '{}', p_run_at timestamptz DEFAULT now(),
              p_idempotency_key text DEFAULT NULL, p_priority integer DEFAULT 0, p_max_attempts integer DEFAULT 10,
              p_job_key_mode text DEFAULT 'dedupe', p_flags text[] DEFAULT ARRAY[]::text[]) RETURNS text
          LANGUAGE sql AS $$
-             INSERT INTO evt_job_worker.jobs VALUES (p_queue, p_target, p_payload, p_idempotency_key)
+             INSERT INTO evt_job_worker.jobs VALUES (p_queue, p_target, p_payload, p_idempotency_key, current_setting('request.traceparent', true))
              ON CONFLICT DO NOTHING RETURNING key $$;
          UPDATE evt_job_events.event SET deliver_at = now()",
     )
@@ -500,7 +502,7 @@ async fn an_event_adds_a_job_once_and_its_writer_needs_no_rights_on_events() {
     drain(&worker).await;
     let jobs = db
         .query(
-            "SELECT queue, target, payload FROM evt_job_worker.jobs",
+            "SELECT queue, target, payload, trace FROM evt_job_worker.jobs",
             &[],
         )
         .await
@@ -512,6 +514,12 @@ async fn an_event_adds_a_job_once_and_its_writer_needs_no_rights_on_events() {
     assert_eq!(payload["op"], "insert");
     assert_eq!(payload["new"]["id"], "1");
     assert_eq!(payload["new"]["comment"], "mine", "shaped as in REST");
+    assert_eq!(payload["context"]["role"], "evt_job_user");
+    assert_eq!(
+        jobs[0].get::<_, String>(3),
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "the job continues the trace"
+    );
     assert!(statuses("evt_job").await.iter().all(|r| r.1 == "delivered"));
 }
 
@@ -529,4 +537,116 @@ fn a_trigger_calls_a_webhook_or_adds_a_job() {
     assert!(problems(&format!("{worker}{url}"))
         .unwrap()
         .contains("not together with `worker`"));
+}
+
+/// The event says who made the change and in which request, over every API that writes; of a
+/// change made outside of graphpg it knows the login and the transaction.
+#[tokio::test]
+async fn an_event_says_who_made_the_change_and_in_which_request() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    const SECRET: &str = "super-secret-key-for-event-context-1234567890";
+    const TRACE: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    let (receiver, url) = Receiver::start(0).await;
+    let (state, config) = setup("evt_context", ORDERS, &url).await;
+    let db = client().await;
+    db.batch_execute(
+        "DO $$ BEGIN CREATE ROLE evt_context_user; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+         GRANT USAGE ON SCHEMA evt_context TO evt_context_user;
+         GRANT ALL ON evt_context.orders TO evt_context_user;",
+    )
+    .await
+    .unwrap();
+    // The claims under a name of their own: the event has the user all the same
+    let auth: graphpg::config::models::AuthConfig = serde_json::from_value(json!({
+        "enabled": true, "issuer": "https://issuer.test/", "audience": ["test"],
+        "roles": { "authenticated": "evt_context_user" },
+        "session_variables": { "claims_setting": "app.claims" }
+    }))
+    .unwrap();
+    let auth = graphpg::server::Authenticator::new(&auth, Some(SECRET))
+        .await
+        .unwrap();
+    let state = Arc::try_unwrap(state)
+        .unwrap_or_else(|_| panic!("the state is shared"))
+        .with_auth(auth);
+    let state = Arc::new(state);
+    let app = graphpg::server::create_router(state.clone());
+    let exp = chrono::Utc::now().timestamp() + 300;
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({ "iss": "https://issuer.test/", "aud": "test", "exp": exp, "sub": "ada" }),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
+    )
+    .unwrap();
+
+    let send = |id: &'static str, uri: &'static str, kind: &'static str, body: String| {
+        let request = Request::post(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", kind)
+            .header("x-request-id", id)
+            .header("traceparent", TRACE)
+            .body(Body::from(body))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            assert!(status.is_success() && !text.contains("errors"), "{text}");
+        }
+    };
+    let query = "mutation { createOrder(input: { id: \"2\", status: \"new\", total: \"1\" }) { order { id } } }";
+    send(
+        "by-rest",
+        "/rest/orders",
+        "application/json",
+        json!({ "id": "1", "status": "new", "total": "1" }).to_string(),
+    )
+    .await;
+    send(
+        "by-graphql",
+        "/graphql",
+        "application/json",
+        json!({ "query": query }).to_string(),
+    )
+    .await;
+    db.execute("DELETE FROM evt_context.orders WHERE id = 1", &[])
+        .await
+        .unwrap();
+
+    drain(&Worker::new(state, config.events.clone())).await;
+    let bodies = receiver.bodies();
+    assert_eq!(bodies.len(), 3, "{bodies:#?}");
+    let context = |id: &str, op: &str| {
+        let row = if op == "delete" { "old" } else { "new" };
+        let found = bodies.iter().find(|b| b["op"] == op && b[row]["id"] == id);
+        found.unwrap()["context"].clone()
+    };
+    for (id, request) in [("1", "by-rest"), ("2", "by-graphql")] {
+        let context = context(id, "insert");
+        assert_eq!(context["user"], "ada");
+        assert_eq!(context["role"], "evt_context_user");
+        assert_eq!(context["login"], "postgres");
+        assert_eq!(context["requestId"], request);
+        assert_eq!(context["traceId"], TRACE[3..35]);
+        assert!(context["transactionId"].is_string());
+    }
+    let outside = context("1", "delete");
+    for unknown in ["user", "role", "requestId", "traceId"] {
+        assert_eq!(outside[unknown], Value::Null, "{unknown}");
+    }
+    assert_eq!(outside["login"], "postgres");
+    // The receiver continues the trace
+    let seen = receiver.seen.lock().unwrap();
+    let traced = seen.iter().filter(|(h, ..)| {
+        h.get("traceparent")
+            .is_some_and(|value| value.as_bytes() == TRACE.as_bytes())
+    });
+    assert_eq!(traced.count(), 2);
 }

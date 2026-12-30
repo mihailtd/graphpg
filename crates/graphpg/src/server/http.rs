@@ -1957,6 +1957,7 @@ async fn run_authenticated(
             catalog.server_version >= 190000,
             is_mutation && !state.replicas.is_empty(),
         );
+        use crate::telemetry::request::carry;
         let task = {
             let compiled = compiled.clone();
             let auth_ctx = auth_ctx.clone();
@@ -1983,7 +1984,7 @@ async fn run_authenticated(
                 (result, explain, wal)
             }
         };
-        let (result, explain, wal) = match tokio::spawn(task.instrument(span)).await {
+        let (result, explain, wal) = match tokio::spawn(carry(task).instrument(span)).await {
             Ok(done) => done,
             Err(err) => {
                 tracing::error!(error = %err, "the operation's task failed");

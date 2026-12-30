@@ -1256,7 +1256,7 @@ impl Ctx {
                 .map_err(|e| self.unavailable(&e))?;
             let client = crate::execution::engine::PanicSafe::new(client);
             tokio::spawn(
-                async move {
+                crate::telemetry::request::carry(async move {
                     let mut plans = Vec::new();
                     let result = ExecutionEngine::run_with_options(
                         &*client,
@@ -1267,7 +1267,7 @@ impl Ctx {
                     )
                     .await;
                     (result, plans)
-                }
+                })
                 .instrument(span),
             )
             .await

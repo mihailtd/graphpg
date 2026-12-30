@@ -19,5 +19,6 @@ pub mod schema;
 pub mod server;
 pub mod signing;
 pub mod store;
+pub mod telemetry;
 pub mod worker;
 pub mod workflow;

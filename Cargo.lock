@@ -1527,6 +1527,10 @@ dependencies = [
  "jsonwebtoken",
  "lettre",
  "minijinja",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
  "quick-xml",
  "reqwest",
  "rusty-s3",
@@ -1539,6 +1543,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
 ]

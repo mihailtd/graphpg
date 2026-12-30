@@ -9,6 +9,7 @@ use crate::config::{
 };
 use crate::db::{self, quote_ident};
 use crate::store::{self, schedule_name};
+use crate::telemetry;
 use crate::{editor, schedules};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -110,6 +111,27 @@ pub struct Job {
     /// Only of a single job of a workflow: the steps that started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<StepRun>>,
+    /// Only of a single job: the trace of its run, and that of the request or run that added it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_trace: Option<TraceLink>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TraceLink {
+    pub id: String,
+    /// With `telemetry.traces.url`.
+    pub url: Option<String>,
+}
+
+fn trace_link(traceparent: &str, config: &WorkerConfig) -> Option<TraceLink> {
+    let id = telemetry::recorded_trace_id(traceparent)?;
+    let url = config.telemetry.traces.url.as_deref();
+    Some(TraceLink {
+        id: id.to_string(),
+        url: url.map(|url| url.replace("{trace_id}", id)),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -365,6 +387,8 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
         result,
         version: None,
         steps: None,
+        trace: None,
+        origin_trace: None,
     }
 }
 
@@ -416,7 +440,12 @@ pub async fn jobs(pool: &PgPool, schema: &str, query: &JobsQuery) -> Result<JobP
     Ok(JobPage { jobs, next })
 }
 
-pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<Job>, sqlx::Error> {
+pub async fn job_by_id(
+    pool: &PgPool,
+    config: &WorkerConfig,
+    id: &str,
+) -> Result<Option<Job>, sqlx::Error> {
+    let schema = &config.worker.schema;
     let sql = format!(
         "SELECT id, job_type, job, status, attempts, max_attempts, priority, run_at, lock_at,
                 lock_by, done_at, idempotency_key, last_result, {} AS waiting,
@@ -450,7 +479,12 @@ pub async fn job_by_id(pool: &PgPool, schema: &str, id: &str) -> Result<Option<J
             finished_at: row.get("finished_at"),
         })
         .collect();
+    let trace = telemetry::of_run(pool, schema, id).await?;
+    let envelope: Value = serde_json::from_slice(row.get::<&[u8], _>("job")).unwrap_or_default();
+    let link = |traceparent: &str| trace_link(traceparent, config);
     Ok(Some(Job {
+        trace: trace.as_deref().and_then(link),
+        origin_trace: envelope["traceparent"].as_str().and_then(link),
         version: row.get("version"),
         steps: (!steps.is_empty()).then_some(steps),
         ..job(&row, true)

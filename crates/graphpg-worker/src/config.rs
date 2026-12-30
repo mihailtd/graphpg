@@ -261,6 +261,64 @@ pub struct WorkerSection {
     pub s3: BTreeMap<String, S3Connection>,
     #[serde(default)]
     pub schedules: BTreeMap<String, ScheduleConfig>,
+    #[serde(default)]
+    pub changes: ChangesConfig,
+}
+
+/// What `on_change` saves with a change.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangesConfig {
+    /// The fields of `payload.context`, each with where its value comes from.
+    #[serde(default = "default_change_context")]
+    pub context: BTreeMap<String, String>,
+}
+
+impl Default for ChangesConfig {
+    fn default() -> Self {
+        Self {
+            context: default_change_context(),
+        }
+    }
+}
+
+/// The names that the events of graphpg have too.
+fn default_change_context() -> BTreeMap<String, String> {
+    [
+        ("user", "user"),
+        ("role", "role"),
+        ("login", "login"),
+        ("requestId", "request_id"),
+        ("traceId", "trace_id"),
+        ("transactionId", "transaction_id"),
+    ]
+    .map(|(name, source)| (name.to_string(), source.to_string()))
+    .into()
+}
+
+/// Whether `source` is one that `change_context()` of the database knows.
+fn is_context_source(source: &str) -> bool {
+    let word = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if let Some(claim) = source.strip_prefix("jwt.") {
+        return !claim.is_empty() && !claim.contains('\0');
+    }
+    if let Some(setting) = source.strip_prefix("setting.") {
+        // Of PostgreSQL's own only this: reading others can fail, and with it the change
+        return setting == "application_name"
+            || (setting.contains('.') && setting.split('.').all(word));
+    }
+    [
+        "user",
+        "role",
+        "login",
+        "request_id",
+        "trace_id",
+        "transaction_id",
+    ]
+    .contains(&source)
 }
 
 impl Default for WorkerSection {
@@ -285,6 +343,7 @@ impl Default for WorkerSection {
             smtp: BTreeMap::new(),
             s3: BTreeMap::new(),
             schedules: BTreeMap::new(),
+            changes: ChangesConfig::default(),
         }
     }
 }
@@ -1254,10 +1313,100 @@ pub struct TrustedHeaderAuth {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct TelemetryConfig {
+    /// `service.name` of what is exported. Unset: `OTEL_SERVICE_NAME`, else `graphpg-worker`.
+    #[serde(default)]
+    pub service_name: Option<String>,
     #[serde(default)]
     pub logs: LogsConfig,
     #[serde(default)]
     pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub traces: TracesConfig,
+    #[serde(default)]
+    pub otlp: OtlpConfig,
+}
+
+impl TelemetryConfig {
+    pub fn resolved_service_name(&self) -> String {
+        self.service_name
+            .clone()
+            .or_else(|| std::env::var("OTEL_SERVICE_NAME").ok())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "graphpg-worker".into())
+    }
+}
+
+/// One trace for each run of a job, with a span for each step.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracesConfig {
+    /// Share of runs whose trace is recorded, from 0 to 1.
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Where people look at a trace, with `{trace_id}` in it: the board links to it.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+impl Default for TracesConfig {
+    fn default() -> Self {
+        Self {
+            sample_ratio: default_sample_ratio(),
+            url: None,
+        }
+    }
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
+}
+
+/// OpenTelemetry export over OTLP/HTTP (protobuf), with the settings that graphpg has.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OtlpConfig {
+    /// Base URL, like `http://localhost:4318`. Unset: `OTEL_EXPORTER_OTLP_ENDPOINT`, else no export.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub traces: bool,
+    #[serde(default = "default_true")]
+    pub metrics: bool,
+    #[serde(default = "default_true")]
+    pub logs: bool,
+    /// How often metrics are pushed.
+    #[serde(default = "default_export_interval")]
+    pub interval: HumanDuration,
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            headers: BTreeMap::new(),
+            traces: true,
+            metrics: true,
+            logs: true,
+            interval: default_export_interval(),
+        }
+    }
+}
+
+fn default_export_interval() -> HumanDuration {
+    HumanDuration(Duration::from_secs(60))
+}
+
+impl OtlpConfig {
+    pub fn resolved_endpoint(&self) -> Option<String> {
+        self.endpoint
+            .clone()
+            .filter(|endpoint| !endpoint.is_empty())
+            .or_else(|| std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok())
+            .filter(|endpoint| !endpoint.is_empty())
+            .map(|endpoint| endpoint.trim_end_matches('/').to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -1865,6 +2014,20 @@ impl WorkerConfig {
             }
         }
 
+        for (name, source) in &self.worker.changes.context {
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                errors.push(format!(
+                    "worker.changes.context: `{name}` has to be of letters, digits and `_`"
+                ));
+            }
+            if !is_context_source(source) {
+                errors.push(format!(
+                    "worker.changes.context.{name}: `{source}` is none of user, role, login, \
+                     request_id, trace_id, transaction_id, jwt.<claim> and setting.<name.of_setting>"
+                ));
+            }
+        }
+
         let store = &self.telemetry.logs.store;
         let hours = store.retention.0.as_secs() / 3600;
         if !(1..=30 * 24).contains(&hours) {
@@ -1876,6 +2039,30 @@ impl WorkerConfig {
 
         if !self.telemetry.metrics.path.starts_with('/') {
             errors.push("telemetry.metrics.path must start with '/'".into());
+        }
+        let is_url = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+        let traces = &self.telemetry.traces;
+        if !(0.0..=1.0).contains(&traces.sample_ratio) {
+            errors.push("telemetry.traces.sample_ratio must be between 0 and 1".into());
+        }
+        if let Some(url) = &traces.url {
+            if !is_url(url) || !url.contains("{trace_id}") {
+                errors.push(
+                    "telemetry.traces.url must be an http:// or https:// URL with {trace_id}"
+                        .into(),
+                );
+            }
+        }
+        let otlp = &self.telemetry.otlp;
+        if otlp
+            .endpoint
+            .as_deref()
+            .is_some_and(|e| !e.is_empty() && !is_url(e))
+        {
+            errors.push("telemetry.otlp.endpoint must be an http:// or https:// URL".into());
+        }
+        if otlp.interval.0.is_zero() {
+            errors.push("telemetry.otlp.interval must be longer than 0".into());
         }
 
         if errors.is_empty() {
@@ -2138,6 +2325,33 @@ database:
             let err = load(bad).unwrap_err();
             assert!(err.contains(message), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn the_context_of_changes_is_checked() {
+        let load = |context: &str| {
+            load_from_str(&format!(
+                "worker: {{ changes: {{ context: {{ {context} }} }} }}"
+            ))
+            .map_err(|err| err.to_string())
+        };
+        for good in [
+            "",
+            "user: jwt.sub, clinic: jwt.org.id",
+            "app: setting.application_name, a: setting.my.name",
+        ] {
+            assert!(load(good).is_ok(), "{good}: {:?}", load(good));
+        }
+        for bad in [
+            "a: sub",
+            "a: jwt.",
+            "a: setting.data_directory",
+            "'a b': user",
+        ] {
+            assert!(load(bad).unwrap_err().contains("changes.context"), "{bad}");
+        }
+        let defaults = WorkerConfig::default().worker.changes.context;
+        assert_eq!(defaults["requestId"], "request_id");
     }
 
     #[test]

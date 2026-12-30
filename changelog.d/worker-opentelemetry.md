@@ -1,0 +1,1 @@
+- **OpenTelemetry for `graphpg-worker`**: traces, metrics and logs over OTLP, with the settings graphpg has. Every run is a trace with a span for each step, links to the request that started it, and goes on in the APIs it calls. The worker UI gets a *View trace* button. See [Observability](docs/observability.md#the-worker). With `install: manual`, run `graphpg-worker sql` again.

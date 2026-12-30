@@ -1,12 +1,21 @@
 # Observability
 
-graphpg reports on itself in the open formats monitoring stacks already read:
+graphpg and its [background worker](worker.md) report on themselves in the open formats monitoring stacks already read:
 
 - **Metrics** in the Prometheus text format at `/metrics`, and/or pushed over OTLP.
 - **Traces** over OTLP. A request carrying a W3C `traceparent` header continues the caller's trace.
-- **Logs** on standard output as text or JSON lines, and/or pushed over OTLP. Each line logged during a request carries the request's id and trace id.
+- **Logs** on standard output as text or JSON lines, and/or pushed over OTLP. Each line logged during a request, or a run of a job, carries its id and trace id.
 
 These formats plug into Prometheus, any OpenTelemetry collector, Grafana Alloy, the Grafana LGTM stack (Loki, Grafana, Tempo, Mimir), Grafana Cloud, Datadog, Honeycomb and other OTLP backends. Everything is set under `telemetry:` in [`graphpg.yaml`](configuration.md#graphpgyaml) and read at startup.
+
+| | graphpg | [graphpg-worker](#the-worker) |
+| :--- | :--- | :--- |
+| Set in | `graphpg.yaml` | `graphpg-worker.yaml` |
+| Metrics | `/metrics` and OTLP | `/metrics`, and OTLP since 1.10.0 |
+| Traces | one for each request, or the caller's | one for each run of a job, since 1.10.0 |
+| Logs | output and OTLP | output, the UI, and OTLP since 1.10.0 |
+
+This page describes graphpg first. The worker works the same way; what is its own is [below](#the-worker).
 
 ```yaml
 telemetry:
@@ -92,11 +101,89 @@ Spans carry the request's `request_id` (the `X-Request-Id` header). A failed req
 
 Statements also carry [sqlcommenter](https://google.github.io/sqlcommenter/) comments naming the GraphQL operation or REST resource (`database.sql_comments`). These show up in `pg_stat_activity`, slow-query logs and `auto_explain`. The comments do not include the trace id: a value that changes per request would defeat prepared-statement caching.
 
+Writes pass the trace on inside the database: in the [context of an event](events.md#change-events), as the `traceparent` header of its webhook, and to jobs that a mutation adds to the [worker](#the-worker).
+
 ## Logs
 
 `logs.format: json` writes one JSON object per line. Lines logged during a request list the request's spans, with its `request_id` and, when traces are exported, its `trace_id`. In Grafana, a Loki derived field on `"trace_id":"(\w+)"` links each line to its trace in Tempo.
 
 With `otlp.logs`, log events are also pushed over OTLP with their trace context attached. Do this where nothing collects standard output already: in Kubernetes, Alloy or another agent usually collects pod logs, and pushing too would store each line twice.
+
+## The worker
+
+> Traces and OTLP export since 1.10.0. Before that, the worker had Prometheus metrics and logs only.
+
+[`graphpg-worker`](worker.md) exports metrics, traces and logs in the same way, with the same `telemetry:` settings in `graphpg-worker.yaml`:
+
+```yaml
+telemetry:
+  service_name: orders-worker     # default: OTEL_SERVICE_NAME, else graphpg-worker
+  traces:
+    sample_ratio: 1
+    url: https://grafana.example.com/explore?…{trace_id}…     # adds "View trace" to each job in the UI
+  otlp:
+    endpoint: http://otel-collector:4318
+```
+
+### Traces of runs
+
+- **Every run is one trace**, `run <target>`, with a span for each step. Later tries, and what follows a wait of days, are in the same trace.
+- **It links to the request that started it**, when that was a mutation or a REST write of graphpg. It is a link and not the same trace, since a run may start or end long after the request.
+- **It goes on in what the run calls.** `http` targets, and `http` and `graphql` steps, send a `traceparent` header, and graphpg's spans join the run's trace. Jobs that a run adds link back to it. `graphql` steps also send the job's ID as `X-Request-Id`.
+- **Spans have no payloads or results in them**, only names, outcomes and the errors that the logs have too.
+- **Log lines** of a run carry its `trace_id`, also on the *Logs* page.
+- **The UI** shows *View trace* on the page of a job, and the trace of the request that started it.
+
+An order made over the API that starts a workflow becomes two traces with a link between them:
+
+```
+POST /graphql                      trace of the request (graphpg)
+└─ graphql.execute
+   └─ postgresql                   the change, whose trigger adds the run
+        ▲ link
+run order_approval                 trace of the run (graphpg-worker)
+├─ order                           a graphql step
+│  └─ POST /graphql                graphpg again, in the same trace
+├─ ask                             an email step
+└─ confirm                         days later, after a wait
+```
+
+![A job in the worker UI, with the button View trace and a link to the trace of the request](../packages/website/src/public/worker/trace-link.webp)
+
+![The same run in Grafana: the run, its step, and what graphpg did for it](../packages/website/src/public/worker/trace-grafana.webp)
+
+`traces.url` is an address of your tool with `{trace_id}` in it:
+
+| Tool | `telemetry.traces.url` |
+| :--- | :--- |
+| Grafana with Tempo | `https://<grafana>/explore?schemaVersion=1&panes={"t":{"datasource":"<uid of Tempo>","queries":[{"refId":"A","queryType":"traceql","query":"{trace_id}"}],"range":{"from":"now-7d","to":"now"}}}` (write it in single quotes in YAML) |
+| Datadog | `https://app.datadoghq.com/apm/trace/{trace_id}` |
+| Jaeger | `https://<jaeger>/trace/{trace_id}` |
+
+### Metrics of the worker
+
+| Prometheus name | OpenTelemetry name | Type | Labels |
+| :--- | :--- | :--- | :--- |
+| `graphpg_worker_jobs_total` | `graphpg_worker.jobs` | counter | `queue`, `target`, `outcome` (`completed`, `retry`, `dead`, `snoozed`) |
+| `graphpg_worker_job_duration_seconds` | `graphpg_worker.job.duration` | histogram | `queue`, `target` |
+| `graphpg_worker_queue_depth` | `graphpg_worker.queue.depth` | gauge | `queue`, `state` |
+| `graphpg_worker_active_workers` | `graphpg_worker.active_workers` | gauge | |
+| `graphpg_worker_build_info` | | gauge | `version` |
+
+The queue depth and the active workers describe the database, and every worker reports them: take the `max` over workers, not the `sum`.
+
+```promql
+# Jobs that failed for good, by target
+sum by (target) (increase(graphpg_worker_jobs_total{outcome="dead"}[1h]))
+# Jobs that wait, by queue
+max by (queue) (graphpg_worker_queue_depth{state="Pending"})
+# p95 duration of each target
+histogram_quantile(0.95, sum by (le, target) (rate(graphpg_worker_job_duration_seconds_bucket[5m])))
+```
+
+### Logs of the worker
+
+They go to standard output as text or JSON, over OTLP, and to PostgreSQL for the [*Logs* page](worker-ui.md#logs-of-all-containers). Lines of a run have its `job_id` and `trace_id`.
 
 ## OTLP export
 
@@ -107,8 +194,9 @@ graphpg exports over OTLP/HTTP with protobuf encoding, to `<endpoint>/v1/traces`
 | OpenTelemetry Collector, Grafana Alloy | `http://<collector>:4318` |
 | `grafana/otel-lgtm` (all of LGTM in one container, for development) | `http://localhost:4318` |
 | Grafana Cloud | The OTLP endpoint of the stack (`https://otlp-gateway-<region>.grafana.net/otlp`), with `Authorization: Basic <instance id:token, base64>` |
+| Datadog | An [Agent with OTLP ingestion](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest_in_the_agent/) (`http://<agent>:4318`). graphpg is tested with the Grafana stack, not with Datadog |
 
-The container image includes OTLP export. A binary built with `--no-default-features` leaves it out (the `otel` feature) and serves Prometheus metrics only.
+The container images include OTLP export. A binary built with `--no-default-features` leaves it out (the `otel` feature) and serves Prometheus metrics only.
 
 Try the whole stack locally:
 

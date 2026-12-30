@@ -437,7 +437,7 @@ curl 'localhost:4000/rest/rpc/popular_tags'
   </div>
   <div class="capability">
     <h3>Observability</h3>
-    <p>Prometheus metrics, OpenTelemetry traces, metrics and logs over OTLP, and JSON logs, ready for Grafana LGTM.</p>
+    <p>Prometheus metrics, OpenTelemetry traces, metrics and logs over OTLP, and JSON logs, ready for Grafana LGTM. A trace leads from a request to the workflows it started.</p>
   </div>
   <div class="capability">
     <h3>Pinned schemas</h3>

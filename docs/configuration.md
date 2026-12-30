@@ -447,6 +447,7 @@ Optional lines in SQL comments, versioned with your migrations:
 - `@deprecated [reason]` deprecates a column's field, a function's fields, or a table's root fields and the relation fields leading to it.
 - `@primaryKey <column>[, <column>...]` declares the key of a relation without one: a view, a materialized view or a foreign table (`COMMENT ON VIEW programme_adherence IS '@primaryKey patient_id'`). See [keys of views](views.md#keys).
 - `@metric <name>: <aggregate expression> [-- <description>]` on a table or view defines a [metric](metrics.md) every API serves.
+- `@mcp [description]` on a function makes it a [tool for AI agents](ai-agents.md#built-in-mcp-server-mcp).
 - `@notNull` declares a value that is never null where PostgreSQL cannot: a view's column, a composite type's attribute, a function's result (`COMMENT ON COLUMN invoice_total.amount IS '@notNull'`). See [nullability](nullability.md).
 
 The config (`deprecated:` and `primary_key:` on entities, columns and functions) wins over comment hints. A table or column's SQL comment is also its GraphQL description.

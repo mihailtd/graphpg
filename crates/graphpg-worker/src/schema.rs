@@ -321,6 +321,22 @@ fn worker_schema() -> Value {
                     "interval": dur
                 }
             },
+            "changes": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "What `on_change` of workflows saves with a change.",
+                "properties": {
+                    "context": {
+                        "type": "object",
+                        "description": "The fields of `payload.context`, each with where its value comes from. Replaces the default ones: user, role, login, requestId, traceId and transactionId.",
+                        "propertyNames": { "pattern": "^[a-zA-Z0-9_]+$" },
+                        "additionalProperties": {
+                            "type": "string",
+                            "pattern": "^(user|role|login|request_id|trace_id|transaction_id|jwt\\..+|setting\\..+)$"
+                        }
+                    }
+                }
+            },
             "queues": {
                 "type": "object",
                 "additionalProperties": queue_schema()
@@ -470,6 +486,29 @@ fn telemetry_schema() -> Value {
         "type": "object",
         "additionalProperties": false,
         "properties": {
+            "service_name": { "type": "string", "description": "`service.name` of what is exported (default: OTEL_SERVICE_NAME, else graphpg-worker)" },
+            "traces": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "One trace for each run of a job, with a span for each step",
+                "properties": {
+                    "sample_ratio": { "type": "number", "minimum": 0, "maximum": 1, "default": 1, "description": "Share of runs whose trace is recorded" },
+                    "url": { "type": "string", "pattern": "^https?://.*\\{trace_id\\}", "description": "Where people look at a trace, with {trace_id} in it: the board links to it" }
+                }
+            },
+            "otlp": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Push traces, metrics and logs over OTLP/HTTP (protobuf)",
+                "properties": {
+                    "endpoint": { "type": "string", "description": "Base URL, like http://localhost:4318: signals go to /v1/traces, /v1/metrics and /v1/logs (default: OTEL_EXPORTER_OTLP_ENDPOINT, else no export)" },
+                    "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Headers of every export request, like Authorization (use ${NAME} for credentials)" },
+                    "traces": { "type": "boolean", "default": true },
+                    "metrics": { "type": "boolean", "default": true },
+                    "logs": { "type": "boolean", "default": true },
+                    "interval": duration_schema()
+                }
+            },
             "logs": {
                 "type": "object",
                 "additionalProperties": false,

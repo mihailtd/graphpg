@@ -107,7 +107,17 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      # PostgreSQL Anonymizer (tests/it/anonymizer.rs): the project's own image
+      anonymizer:
+        image: registry.gitlab.com/dalibo/postgresql_anonymizer:3.4.0
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5437:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      ANONYMIZER_DATABASE_URL: postgres://postgres:postgres@localhost:5437/postgres
       DUCKDB_DATABASE_URL: postgres://postgres:postgres@localhost:5435/postgres
       PARADEDB_DATABASE_URL: postgres://postgres:postgres@localhost:5436/postgres
     steps:

@@ -123,6 +123,21 @@ impl Visit for Fields {
 
 /// The job a span is about.
 struct SpanJob(String);
+/// The trace of a run, of its span.
+struct SpanTrace(String);
+
+fn remember<S>(fields: &Fields, id: &Id, ctx: &Context<'_, S>)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let Some(span) = ctx.span(id) else { return };
+    if let Some(job) = job_of(fields) {
+        span.extensions_mut().replace(SpanJob(job));
+    }
+    if let Some(trace) = fields.0.get("trace_id").and_then(Value::as_str) {
+        span.extensions_mut().replace(SpanTrace(trace.to_string()));
+    }
+}
 
 fn job_of(fields: &Fields) -> Option<String> {
     ["task_id", "job_id"]
@@ -137,17 +152,13 @@ where
     fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
         let mut fields = Fields::default();
         attrs.record(&mut fields);
-        if let (Some(job), Some(span)) = (job_of(&fields), ctx.span(id)) {
-            span.extensions_mut().replace(SpanJob(job));
-        }
+        remember(&fields, id, &ctx);
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         let mut fields = Fields::default();
         values.record(&mut fields);
-        if let (Some(job), Some(span)) = (job_of(&fields), ctx.span(id)) {
-            span.extensions_mut().replace(SpanJob(job));
-        }
+        remember(&fields, id, &ctx);
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
@@ -161,6 +172,12 @@ where
             ctx.event_scope(event)?
                 .find_map(|span| span.extensions().get::<SpanJob>().map(|job| job.0.clone()))
         });
+        let trace = ctx.event_scope(event).and_then(|mut scope| {
+            scope.find_map(|span| Some(span.extensions().get::<SpanTrace>()?.0.clone()))
+        });
+        if let Some(trace) = trace {
+            fields.0.entry("trace_id").or_insert(Value::String(trace));
+        }
         let message = match fields.0.remove("message") {
             Some(Value::String(message)) => message,
             _ => String::new(),

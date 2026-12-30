@@ -19,6 +19,7 @@ Beyond types and indexes, graphpg **integrates** with popular extensions: it inf
 | `vectorchord` | VectorChord | a `vchordrq` / `vchordg` index | [Semantic search on its indexes](#pgvectorscale-and-vectorchord) |
 | `pgroonga` | PGroonga | a `pgroonga` index | [Full-text search in any language](#pgroonga) |
 | `paradedb` | ParadeDB (`pg_search`) | a `paradedb` or `bm25` index | [BM25 search, highlights, typos, filter counts from the index](#paradedb) |
+| – | PostgreSQL Anonymizer | a role labelled `MASKED` | [Masked values in every API](#postgresql-anonymizer); PostgreSQL does it, nothing to switch on |
 | `pg_stat_statements` | pg_stat_statements | (installed) | [`graphpg advise --statements`](#pg_stat_statements-and-hypopg) |
 | `postgres_fdw` | postgres_fdw | a foreign table on a `postgres_fdw` server | [Keys imported from the remote catalog](foreign-data.md#keys-and-relations) |
 
@@ -157,6 +158,34 @@ CREATE INDEX ON articles USING bm25 (id, title, body) WITH (key_field = 'id');
 - **Standby servers.** The free edition does not replicate its indexes to physical standbys: rebuild them after a failover.
 - **The index's first column** is the key graphpg matches on (`id` above). Each index is one value of `<Type>Bm25Field`.
 
+## PostgreSQL Anonymizer
+
+To hide a column from a role entirely, [column permissions](federation-and-rbac.md#pruning-rules) are enough, with no extension. To show **part** of a value (`06******78`), use the dynamic masking of [PostgreSQL Anonymizer](https://postgresql-anonymizer.readthedocs.io). PostgreSQL masks the values before graphpg sees them, so GraphQL, REST, exports and AI agents all get the masked ones.
+
+```sql
+-- For the connections opened from now on: restart graphpg afterwards
+ALTER DATABASE app SET session_preload_libraries = 'anon';
+ALTER DATABASE app SET anon.transparent_dynamic_masking = true;
+CREATE EXTENSION anon;
+
+SECURITY LABEL FOR anon ON COLUMN people.phone
+    IS 'MASKED WITH FUNCTION anon.partial(phone, 2, $$******$$, 2)';
+SECURITY LABEL FOR anon ON ROLE support IS 'MASKED';
+```
+
+Then let requests run as that role, with `auth.roles` in `graphpg.yaml`. An instance has one role for signed-in requests and one for those without a token. To serve full values to one team and masked ones to another, run an instance for each.
+
+Filters, sorting, grouping and searches use the masked value too: a masked role that searches for the full number finds nothing. The tests check this with both roles sharing one connection and its cached plans.
+
+**Know its limits:**
+
+- **Masked roles can only read.** Every write is refused.
+- **Views show real values.** A view reads its tables as its owner. Do not grant masked roles views over masked columns. Views with `security_invoker` do not work for masked roles at all.
+- **Functions** that run as the caller return masked values. `SECURITY DEFINER` functions return real ones.
+- **No estimated totals of a filter:** `totalCount(estimate: true)` with a filter is `PERMISSION_DENIED`, because the extension does not let masked roles use `EXPLAIN`. Exact totals work.
+- **Searches do not use the index** of a masked column, so they are slower.
+- **One schema is masked** by default: see the extension's documentation for more.
+
 ## pg_stat_statements and hypopg
 
 graphpg tags its statements with the GraphQL operation or REST route ([sqlcommenter](observability.md)), and [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html) keeps the tags, so its numbers say which operations cost the most:
@@ -195,4 +224,4 @@ One `graphpg` binary supports both PostgreSQL 18 and PostgreSQL 19, adapting aut
 
 ## Testing against the real extensions
 
-The integration tests run against `ghcr.io/mihailtd/graphpg-test-pg:18` (`docker/test-pg`): PostgreSQL 18 with every extension above, plus PostGIS, pg_cron, hypopg and pg_partman. `docker compose up` starts it. `docker/test-pg/Dockerfile.19` builds the PostgreSQL 19 counterpart with the extensions that have PostgreSQL 19 packages ([matrix](versioning.md#extension-compatibility)). Where an extension is missing (another `TEST_DATABASE_URL`), its tests are skipped, and the skip message names the extension.
+The integration tests run against `ghcr.io/mihailtd/graphpg-test-pg:18` (`docker/test-pg`): PostgreSQL 18 with every extension above, plus PostGIS, pg_cron, hypopg and pg_partman. `docker compose up` starts it. `docker/test-pg/Dockerfile.19` builds the PostgreSQL 19 counterpart with the extensions that have PostgreSQL 19 packages ([matrix](versioning.md#extension-compatibility)). PostgreSQL Anonymizer, ParadeDB and pg_duckdb are tested on servers of their own. Where an extension is missing (another `TEST_DATABASE_URL`), its tests are skipped, and the skip message names the extension.

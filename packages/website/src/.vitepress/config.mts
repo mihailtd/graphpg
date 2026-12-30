@@ -276,6 +276,7 @@ export default defineConfig({
             { text: "Overview", link: "/docs/worker" },
             { text: "Jobs and schedules", link: "/docs/worker-jobs" },
             { text: "Workflows", link: "/docs/worker-workflows" },
+            { text: "Audit", link: "/docs/audit" },
             { text: "Worker UI", link: "/docs/worker-ui" },
             { text: "Running in production", link: "/docs/worker-deployment" },
             { text: "Configuration", link: "/docs/worker-configuration" },

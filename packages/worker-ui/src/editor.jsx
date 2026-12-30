@@ -224,7 +224,7 @@ function Editor({ name, saved, copyOf, options, run }) {
     const steps = nodes.filter((node) => before.has(node.id)).map((node) => node.data.step.name);
     const inputs = Object.fromEntries((meta.inputs ?? []).map((i) => [i.name, i.default ?? null]));
     // The columns that the table has, whatever the last run was about
-    const change = table && examplePayload(meta.on_change, table);
+    const change = table && examplePayload(meta.on_change, table, options.context);
     const last = change && run?.payload?.table?.name === table.name ? run.payload : {};
     const row = (name) => change[name] && { ...change[name], ...last[name] };
     return {
@@ -232,7 +232,7 @@ function Editor({ name, saved, copyOf, options, run }) {
       steps: Object.fromEntries(steps.map((name) => [name, outputs[name] ?? null])),
       job: { id: "", workflow: name, attempt: 1 },
     };
-  }, [nodes, before, meta.inputs, meta.on_change, table, run, name]);
+  }, [nodes, before, meta.inputs, meta.on_change, table, options.context, run, name]);
   const after = useMemo(
     () => new Set(node ? nodes.filter((other) => ancestors(other.id, edges).has(node.id)).map((n) => n.id) : []),
     [node, nodes, edges],
@@ -302,7 +302,11 @@ function Editor({ name, saved, copyOf, options, run }) {
             </button>
           )}
           {name && !changed && (
-            <RunButton name={name} inputs={meta.inputs} example={table && examplePayload(meta.on_change, table)} />
+            <RunButton
+              name={name}
+              inputs={meta.inputs}
+              example={table && examplePayload(meta.on_change, table, options.context)}
+            />
           )}
           <a className="button" href={href(name ? `workflows/${encodeURIComponent(name)}` : "workflows")}>
             Close

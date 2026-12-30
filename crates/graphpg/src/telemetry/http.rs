@@ -46,8 +46,20 @@ pub async fn track(request: Request, next: Next) -> Response {
         span.record("trace_id", trace_id.as_str());
     }
 
+    let context = super::request::RequestContext {
+        id: request_id,
+        traceparent: request
+            .headers()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    };
+
     let active = metrics().active_request();
-    let response = next.run(request).instrument(span.clone()).await;
+    let response = context
+        .scope(next.run(request))
+        .instrument(span.clone())
+        .await;
     drop(active);
 
     let status = response.status().as_u16();

@@ -19,7 +19,7 @@ use tokio::sync::watch;
 
 const INTERVAL: Duration = Duration::from_secs(30);
 /// The fields of the payload that a change makes.
-const PAYLOAD: [&str; 6] = ["id", "createdAt", "table", "op", "old", "new"];
+const PAYLOAD: [&str; 7] = ["id", "createdAt", "table", "op", "old", "new", "context"];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Column {
@@ -130,7 +130,11 @@ fn resolve<'a>(tables: &'a [Table], name: &str) -> Result<&'a Table, String> {
 }
 
 /// What does not fit the database: the table, its columns, and the fields that steps read.
-pub fn problems(workflow: &WorkflowDefinition, tables: &[Table]) -> Vec<Problem> {
+pub fn problems(
+    workflow: &WorkflowDefinition,
+    tables: &[Table],
+    context: &BTreeMap<String, String>,
+) -> Vec<Problem> {
     let Some(change) = &workflow.on_change else {
         return Vec::new();
     };
@@ -164,6 +168,9 @@ pub fn problems(workflow: &WorkflowDefinition, tables: &[Table]) -> Vec<Problem>
                             "`payload.{row}.{column}`: `{}` has no such column",
                             table.name
                         )
+                    }
+                    ["context", name, ..] if !context.contains_key(*name) => {
+                        format!("`payload.context.{name}`: worker.changes.context has no such name")
                     }
                     [first, ..] if !PAYLOAD.contains(first) => format!(
                         "`payload.{first}`: a change has {}",
@@ -240,11 +247,20 @@ fn triggers(
     max_attempts: i32,
     change: &ChangeTrigger,
     (schema, table): (&str, &str),
+    context: &BTreeMap<String, String>,
 ) -> Vec<Trigger> {
-    let args: Vec<String> = [workflow, queue, &max_attempts.to_string(), schema, table]
-        .into_iter()
-        .map(literal)
-        .collect();
+    let context = serde_json::to_string(context).expect("names and texts are JSON");
+    let args: Vec<String> = [
+        workflow,
+        queue,
+        &max_attempts.to_string(),
+        schema,
+        table,
+        &context,
+    ]
+    .into_iter()
+    .map(literal)
+    .collect();
     let on = format!("{}.{}", quote_ident(schema), quote_ident(table));
     let run = format!(
         "EXECUTE FUNCTION {}.capture_change({})",
@@ -312,6 +328,7 @@ fn wanted(
         max_attempts,
         change,
         (&table.schema, &table.name),
+        &config.worker.changes.context,
     ))
 }
 
@@ -549,12 +566,16 @@ mod tests {
             operations: vec![Operation::Update, Operation::Insert, Operation::Update],
             columns: columns.iter().map(|c| c.to_string()).collect(),
         };
-        let make =
-            |columns: &[&str]| triggers("w", "it's", "q", 3, &change(columns), ("a", "b\"c"));
+        let make = |columns: &[&str]| {
+            let context = [("user".to_string(), "jwt.sub".to_string())].into();
+            let table = ("a", "b\"c");
+            triggers("w", "it's", "q", 3, &change(columns), table, &context)
+        };
         let all = make(&["x"]);
         assert_eq!(all.len(), 2);
         assert!(all[0].sql.contains("AFTER INSERT ON \"a\".\"b\"\"c\""));
         assert!(all[0].sql.contains("'it''s', 'q', '3'"));
+        assert!(all[0].sql.contains(r#"'{"user":"jwt.sub"}'"#));
         assert!(all[1].sql.contains("OLD.\"x\" IS DISTINCT FROM NEW.\"x\""));
         assert_eq!(all, make(&["x"]));
         assert_eq!(all[0], make(&[])[0]);

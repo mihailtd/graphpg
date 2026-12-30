@@ -118,11 +118,7 @@ pub fn build_router(
         editor: Arc::default(),
         pause_cache,
         health: worker_health,
-        dead_after: config
-            .worker
-            .heartbeat_interval
-            .0
-            .saturating_mul(u32::try_from(config.worker.missed_heartbeats).unwrap_or(u32::MAX)),
+        dead_after: dead_after(config),
     };
 
     let mut router = Router::new()
@@ -214,6 +210,12 @@ pub fn build_router(
     router
 }
 
+/// How long after its last heartbeat a worker counts as gone.
+pub(crate) fn dead_after(config: &WorkerConfig) -> Duration {
+    let missed = u32::try_from(config.worker.missed_heartbeats).unwrap_or(u32::MAX);
+    config.worker.heartbeat_interval.0.saturating_mul(missed)
+}
+
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
@@ -280,7 +282,7 @@ async fn jobs_handler(
 }
 
 async fn job_handler(Path(id): Path<String>, State(deps): State<ServerDeps>) -> Response {
-    match api::job_by_id(&deps.pool, &deps.schema, &id).await {
+    match api::job_by_id(&deps.pool, &deps.config, &id).await {
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "job not found" })),

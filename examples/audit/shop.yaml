@@ -1,0 +1,8 @@
+database:
+  schemas: [public]
+auth:
+  enabled: true
+  issuer: https://example.com
+  audience: shop
+  algorithms: [HS256]           # the secret of this example, see token.sh. In production, use your identity provider
+  roles: { authenticated: staff }
