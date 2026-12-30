@@ -1,6 +1,7 @@
 //! Access tokens of the worker's own account, for the APIs that its workflows call.
 
 use crate::config::ClientCredentials;
+use crate::secure_url::SecureUrl;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -18,7 +19,7 @@ struct Answer {
     expires_in: Option<u64>,
 }
 
-type Key = (String, String, String);
+type Key = (SecureUrl, String, String);
 
 /// By provider, account and scope.
 static TOKENS: LazyLock<Mutex<HashMap<Key, (String, Instant)>>> = LazyLock::new(Mutex::default);
@@ -45,7 +46,7 @@ pub(crate) async fn token(
         form.push(("scope", &provider.scope));
     }
     let answer = http
-        .post(&provider.token_url)
+        .post(provider.token_url.as_str())
         .timeout(TIMEOUT)
         .basic_auth(&provider.client_id, Some(&provider.client_secret))
         .form(&form)

@@ -1,5 +1,6 @@
 //! Configuration loading and validation for `graphpg-worker`.
 
+use crate::secure_url::SecureUrl;
 use crate::workflow::Step;
 use chrono_tz::Tz;
 use clap::ValueEnum;
@@ -1134,7 +1135,8 @@ pub struct GraphqlEndpoint {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientCredentials {
-    pub token_url: String,
+    /// Gets the secret of the worker.
+    pub token_url: SecureUrl,
     pub client_id: String,
     pub client_secret: String,
     #[serde(default)]
@@ -1354,7 +1356,7 @@ pub struct OidcBoardAuth {
     #[serde(deserialize_with = "deserialize_string_or_vec")]
     pub audience: Vec<String>,
     #[serde(default)]
-    pub jwks_uri: Option<String>,
+    pub jwks_uri: Option<SecureUrl>,
     #[serde(default = "default_leeway_seconds")]
     pub leeway_seconds: u64,
     #[serde(default)]
@@ -2025,13 +2027,6 @@ impl WorkerConfig {
                     endpoint.url
                 ));
             }
-            // The secret of the worker is sent there
-            let account = endpoint.oauth.as_ref();
-            if account.is_some_and(|account| !is_https_or_localhost(&account.token_url)) {
-                errors.push(format!(
-                    "worker.graphql.{name}.oauth.token_url must use https:// (except localhost/127.0.0.1)"
-                ));
-            }
         }
 
         for (name, connection) in &self.worker.http {
@@ -2068,7 +2063,7 @@ impl WorkerConfig {
         }
 
         if let Some(url) = &self.board.public_url {
-            if !is_https_or_localhost(url) || url.contains(['?', '#']) {
+            if SecureUrl::parse(url).is_err() || url.contains(['?', '#']) {
                 errors.push(format!(
                     "board.public_url `{url}` must be an https:// address (except localhost/127.0.0.1)"
                 ));
@@ -2093,7 +2088,7 @@ impl WorkerConfig {
                         "board.auth.oauth needs an issuer and a client_id (BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID)"
                             .into(),
                     );
-                } else if !is_https_or_localhost(&oauth.issuer) {
+                } else if SecureUrl::parse(&oauth.issuer).is_err() {
                     errors.push(format!(
                         "board.auth.oauth.issuer `{}` must use https:// (except localhost/127.0.0.1)",
                         oauth.issuer
@@ -2129,18 +2124,11 @@ impl WorkerConfig {
                 }
             }
             if let Some(oidc) = &auth.oidc {
-                if !is_https_or_localhost(&oidc.issuer) {
+                if SecureUrl::parse(&oidc.issuer).is_err() {
                     errors.push(format!(
                         "board.auth.oidc.issuer `{}` must use https:// (except localhost/127.0.0.1)",
                         oidc.issuer
                     ));
-                }
-                if let Some(jwks) = &oidc.jwks_uri {
-                    if !is_https_or_localhost(jwks) {
-                        errors.push(format!(
-                            "board.auth.oidc.jwks_uri `{jwks}` must use https:// (except localhost/127.0.0.1)"
-                        ));
-                    }
                 }
                 if oidc.audience.is_empty() || oidc.audience.iter().any(|a| a.trim().is_empty()) {
                     errors.push("board.auth.oidc.audience must contain at least one value".into());
@@ -2263,17 +2251,6 @@ pub fn normalize_cron(expr: &str) -> String {
 
 pub(crate) fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
-}
-
-pub fn is_https_or_localhost(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    match parsed.scheme() {
-        "https" => true,
-        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
 }
 
 pub fn is_valid_pg_ident(ident: &str) -> bool {
@@ -2442,7 +2419,7 @@ database:
         for url in ["http://idp.example.com/token", "idp.example.com/token"] {
             let err = load(url).unwrap_err().to_string();
             assert!(
-                err.contains("api.oauth.token_url must use https://"),
+                err.contains("graphql.api.oauth: the address must use https://"),
                 "{err}"
             );
         }
@@ -2581,25 +2558,6 @@ database:
         assert_eq!(auth.oauth.unwrap().scopes[0], "openid");
         let short = "board: { auth: { session_secret: short } }";
         assert!(load(short, &[]).is_err());
-    }
-
-    #[test]
-    fn only_localhost_may_do_without_https() {
-        for good in [
-            "https://a.example",
-            "http://localhost:8080",
-            "http://127.0.0.1/x",
-        ] {
-            assert!(is_https_or_localhost(good), "{good}");
-        }
-        for bad in [
-            "http://a.example",
-            "http://localhost.a.example",
-            "ftp://localhost",
-            "x",
-        ] {
-            assert!(!is_https_or_localhost(bad), "{bad}");
-        }
     }
 
     #[test]

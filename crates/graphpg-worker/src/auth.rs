@@ -1,6 +1,7 @@
 //! OIDC / JWKS JWT verification for the board and its API.
 
-use crate::config::{is_https_or_localhost, OidcBoardAuth, RequiredClaim};
+use crate::config::{OidcBoardAuth, RequiredClaim};
+use crate::secure_url::SecureUrl;
 use jsonwebtoken::jwk::{Jwk, PublicKeyUse};
 use jsonwebtoken::{decode, decode_header, Algorithm, AlgorithmFamily, DecodingKey, Validation};
 use serde_json::{Map, Value};
@@ -46,18 +47,27 @@ struct KeySet {
 pub struct OidcVerifier {
     issuer: String,
     audience: Vec<String>,
-    configured_jwks_uri: Option<String>,
+    configured_jwks_uri: Option<SecureUrl>,
     leeway_seconds: u64,
     required_claim: Option<RequiredClaim>,
     http: reqwest::Client,
     current: RwLock<Arc<KeySet>>,
-    refresh_state: tokio::sync::Mutex<(Option<String>, Option<Instant>)>,
+    refresh_state: tokio::sync::Mutex<(Option<SecureUrl>, Option<Instant>)>,
 }
 
 impl OidcVerifier {
     pub fn new(cfg: OidcBoardAuth) -> Self {
         let http = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() > 10 {
+                    attempt.error("too many redirects")
+                } else if SecureUrl::parse(attempt.url().as_str()).is_ok() {
+                    attempt.follow()
+                } else {
+                    attempt.error("a redirect to an address without https://")
+                }
+            }))
             .user_agent(concat!("graphpg-worker/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest HTTP client");
@@ -190,16 +200,13 @@ impl OidcVerifier {
         Ok(())
     }
 
-    async fn discover(&self) -> Result<String, String> {
+    async fn discover(&self) -> Result<SecureUrl, String> {
         let meta = self.metadata().await?;
         let jwks = meta
             .get("jwks_uri")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("`{}` announces no `jwks_uri`", self.issuer))?;
-        if !is_https_or_localhost(jwks) {
-            return Err(format!("discovered `jwks_uri` `{jwks}` must use https://"));
-        }
-        Ok(jwks.to_string())
+        SecureUrl::parse(jwks).map_err(|err| format!("discovered `jwks_uri` `{jwks}` {err}"))
     }
 
     /// The issuer's published metadata (OpenID Connect Discovery or RFC 8414).
@@ -216,6 +223,7 @@ impl OidcVerifier {
         ];
         let mut errors = Vec::new();
         for url in candidates {
+            let url = SecureUrl::parse(&url).map_err(|err| format!("`{url}` {err}"))?;
             let meta = match self.fetch_json(&url).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -235,14 +243,17 @@ impl OidcVerifier {
         ))
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Value, String> {
+    async fn fetch_json(&self, url: &SecureUrl) -> Result<Value, String> {
         let resp = self
             .http
-            .get(url)
+            .get(url.as_str())
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| format!("`{url}`: {e}"))?;
+            .map_err(|e| match e.is_redirect() {
+                true => format!("`{url}` redirects to an address without https://, or too often"),
+                false => format!("`{url}`: {e}"),
+            })?;
         if !resp.status().is_success() {
             return Err(format!("`{url}` returned HTTP {}", resp.status()));
         }
@@ -340,6 +351,34 @@ pub fn matches_required_claim(claims: &Map<String, Value>, req: &RequiredClaim) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn keys_never_come_from_an_unencrypted_address() {
+        let away = axum::response::Redirect::temporary("http://keys.example.com/");
+        let app = axum::Router::new().fallback(move || async move { away });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let verifier = |issuer: &str| {
+            OidcVerifier::new(OidcBoardAuth {
+                issuer: issuer.into(),
+                audience: vec!["a".into()],
+                jwks_uri: None,
+                leeway_seconds: 30,
+                required_claim: None,
+            })
+        };
+        let err = verifier(&issuer).metadata().await.unwrap_err();
+        assert!(
+            err.contains("redirects to an address without https://"),
+            "{err}"
+        );
+        let err = verifier("http://idp.example.com")
+            .metadata()
+            .await
+            .unwrap_err();
+        assert!(err.contains("must use https://"), "{err}");
+    }
 
     #[test]
     fn matches_required_claim_variants() {

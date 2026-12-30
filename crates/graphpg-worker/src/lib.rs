@@ -18,6 +18,7 @@ mod redirects;
 pub mod s3;
 pub mod schedules;
 pub mod schema;
+pub mod secure_url;
 pub mod server;
 pub mod session;
 pub mod signing;
