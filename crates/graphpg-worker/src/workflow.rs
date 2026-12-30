@@ -1101,8 +1101,8 @@ impl Workflows {
         let mut request = self.http.post(&endpoint.url).timeout(endpoint.timeout.0);
         let unauthorized = |err: String| StepError::retry("the worker could not sign in", err);
         let mut authorization = match &endpoint.oauth {
-            Some(account) => {
-                let token = crate::oauth::token(&self.http, account).await;
+            Some(provider) => {
+                let token = crate::oauth::token(&self.http, provider).await;
                 Some(format!("Bearer {}", token.map_err(unauthorized)?))
             }
             None => None,
