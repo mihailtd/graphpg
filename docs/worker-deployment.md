@@ -38,6 +38,7 @@ What to know when you add workers:
 - **Every job goes to one worker**, and [each schedule slot adds one job](worker-jobs.md#cron-schedules-and-backfill). A job whose worker crashes runs again, so targets should tolerate repeats.
 - **`concurrency` and `rate_limit` are per process.** Three workers with `max: 10, per: 1s` make up to 30 calls a second.
 - **Each process opens up to `database.pool_size` connections** (default 20). Lower it, or raise `max_connections` in PostgreSQL, before you run many.
+- **Connect the worker to PostgreSQL directly**, or through a pooler in session mode. The worker has a pool of its own, and uses `LISTEN` and session locks, which poolers such as PgBouncer do not support in transaction mode.
 - **A pause reaches every worker within 2 seconds.** Jobs already running finish.
 - **A worker for some queues only** has a configuration file with just those queues and their targets.
 

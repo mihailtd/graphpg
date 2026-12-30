@@ -8,8 +8,9 @@ It is built on [`apalis`](https://github.com/apalis-dev/apalis) (`apalis-postgre
 
 | Guide | What it covers |
 | :--- | :--- |
-| [Jobs and schedules](worker-jobs.md) | Add jobs from SQL, HTTP and SQL targets, retries, cron, pausing and replay |
+| [Jobs and schedules](worker-jobs.md) | Add jobs from SQL, HTTP, SQL and Rust targets, encrypted payloads, retries, cron, pausing and replay |
 | [Workflows](worker-workflows.md) | Jobs of several steps, made in a visual editor or as YAML: GraphQL, HTTP, email, S3, branches, approvals. Starts with an example to try |
+| [Files with the rights of the user](worker-user-storage.md) | A bucket for each customer without storage keys: the worker exchanges tokens with your identity provider. Setup, providers, and an example to run |
 | [Audit](audit.md) | Who changed what, in a database of its own, with old changes in Parquet files. An example to run |
 | [Worker UI](worker-ui.md) | The pages, signing in with a password or single sign-on, logs of all containers, the API |
 | [Running in production](worker-deployment.md) | Several containers, health checks, metrics, restricted database roles, upgrades, command line |
@@ -23,7 +24,7 @@ Run the published distroless image (`ghcr.io/mihailtd/graphpg-worker`):
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.11.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.12.0 --mode dev
 ```
 
 Or build from source:

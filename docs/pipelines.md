@@ -18,14 +18,7 @@ Jobs run on the runners named by the repository variable `CI_RUNS_ON` (GitHub-ho
 
 Runs on pull requests and manually, and is called by Publish before anything is released.
 
-```mermaid
-flowchart LR
-  check["check<br/>typecheck · lint · format<br/>(Rust + TypeScript)"]
-  check --> test["test<br/>cargo test against PostgreSQL 18 + pgvector"]
-  check --> e2e["e2e<br/>Drizzle migrates + seeds, built graphpg is queried"]
-  check --> example["example<br/>serve examples/blog and run a query"]
-  check --> image["image (PRs only)<br/>build the release image, start it, query it"]
-```
+![check runs first. Then test, e2e, example and, on pull requests, image run side by side](../packages/website/src/public/diagrams/pipeline-ci.svg)
 
 - **check** runs first and everything else waits for it, so a formatting or type error fails in about a minute rather than after the long jobs. It runs `moon run :typecheck :lint :format`: `cargo check`, `clippy -D warnings` and `cargo fmt --check` for Rust, `tsc` and Biome for TypeScript. Locally: `pnpm verify`, and `pnpm fix` to apply the fixes.
 - **test** runs the Rust integration tests against a real PostgreSQL service container.
@@ -37,16 +30,7 @@ flowchart LR
 
 Runs on pushes to `main` and on `v*` tags, and by hand to republish a tag. A run in progress is never cancelled: a newer push to `main` waits for it.
 
-```mermaid
-flowchart LR
-  vt["verify-tag<br/>(tags only)"] --> promote
-  plan["plan<br/>pick platforms"] --> promote
-  promote["promote<br/>(tags only)<br/>main's checked images"] -->|promoted| merge
-  promote -->|"not promoted,<br/>or main"| ci
-  ci["CI<br/>(the whole workflow above)"] --> build
-  build["build + scan<br/>one native job per platform<br/>push by digest, Trivy scan"] --> merge
-  merge["merge + sign<br/>multi-arch tags, cosign signature"] --> release["release<br/>(tags only)<br/>GitHub Release"]
-```
+![plan, then promote. Images that main has checked go straight to merge. Otherwise CI and build run first. After merge comes the release](../packages/website/src/public/diagrams/pipeline-publish.svg)
 
 1. **verify-tag** (tags only) refuses a tag that is not on `main` or whose version differs from `Cargo.toml`.
 2. **plan** chooses the platforms: `linux/amd64`, and `linux/arm64` when the repository variable `ARM_RUNS_ON` names a runner for it (`gh variable set ARM_RUNS_ON --body '"ubuntu-24.04-arm"'`; GitHub's are free for public repositories). It is not set: releases up to 1.7.0 have an arm64 image, later ones do not. `main` builds the same platforms as a release, so a tag can promote its images.

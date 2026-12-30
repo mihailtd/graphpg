@@ -103,7 +103,10 @@ export const KINDS = {
           ["get", "Read a file"],
           ["put", "Store a file"],
           ["list", "List files"],
+          ["export", "Store the rows of a query"],
+          ["import", "Load the rows of a file"],
           ["presign", "Make a link to download a file"],
+          ["presign_put", "Make a link to upload a file"],
           ["delete", "Delete a file"],
         ],
       },
@@ -132,15 +135,72 @@ export const KINDS = {
         label: "Content type",
         type: "text",
         placeholder: "application/json",
-        show: (step) => step.operation === "put",
+        show: (step) => ["put", "export"].includes(step.operation),
+      },
+      {
+        name: "query",
+        label: "Query",
+        type: "sql",
+        required: true,
+        show: (step) => step.operation === "export",
+      },
+      {
+        name: "table",
+        label: "Table",
+        type: "text",
+        placeholder: "public.orders",
+        hint: "The columns of the file go to those with the same names.",
+        show: (step) => step.operation === "import" && step.statement === undefined,
+      },
+      {
+        name: "statement",
+        label: "Or a statement",
+        type: "sql",
+        hint: "Instead of a table. $1 is a list of up to 1,000 rows (jsonb), and it runs for each such list.",
+        show: (step) => step.operation === "import" && step.table === undefined,
+      },
+      {
+        name: "params",
+        label: "Parameters (jsonb)",
+        type: "jq",
+        placeholder: "{id: .payload.id}",
+        hint: "$1 of the query, or $2 of the statement.",
+        show: (step) => step.query !== undefined || step.statement !== undefined,
+      },
+      {
+        name: "format",
+        label: "Format",
+        type: "select",
+        options: [
+          ["", "By the end of the key"],
+          ["csv", "CSV"],
+          ["jsonl", "JSON lines"],
+          ["parquet", "Parquet"],
+        ],
+        show: (step) => ["export", "import"].includes(step.operation),
       },
       {
         name: "expires",
         label: "The link works for",
         type: "duration",
         placeholder: "15m",
-        show: (step) => step.operation === "presign",
+        show: (step) => ["presign", "presign_put"].includes(step.operation),
       },
+    ],
+  },
+  rust: {
+    label: "Rust function",
+    group: "Connect",
+    start: { function: "" },
+    fields: [
+      {
+        name: "function",
+        label: "Function",
+        type: "text",
+        required: true,
+        hint: "Of your own worker program, which gives it this name.",
+      },
+      { name: "input", label: "Input", type: "jq", placeholder: ".payload" },
     ],
   },
   email: {
@@ -270,6 +330,8 @@ export function summary(step) {
       return step.statement?.trim().split(/\s+/).slice(0, 4).join(" ");
     case "s3":
       return `${step.operation} ${step.key}`;
+    case "rust":
+      return step.function;
     case "email":
       return step.subject;
     case "parse":

@@ -56,7 +56,7 @@ Writes (mutations, REST writes and imports) get four settings more, whatever the
 | `request.user` | `sub` of the token |
 | `request.id` | the `X-Request-Id` of the request |
 | `request.traceparent` | the W3C trace context of the request |
-| `request.session` | the names of the settings above that the request has, for jobs that go on [with the rights of the user](worker-workflows.md#run-with-the-rights-of-the-user) |
+| `request.session` | the names of the settings above that the request has, for jobs that go on [with the rights of the user](worker-workflows.md#run-with-the-rights-of-the-user), also [in an S3 storage](worker-user-storage.md) |
 
 graphpg checks the configuration at startup and refuses to start if it is invalid, listing every problem. Metadata and keys must be served over `https`, except from `localhost`.
 

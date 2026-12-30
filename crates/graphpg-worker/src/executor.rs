@@ -1,17 +1,22 @@
 //! Job envelope, exponential backoff, target pausing, and target execution (`http` and `sql`).
 
-use crate::config::{RetryConfig, TargetConfig, UnknownTargetPolicy, WorkerConfig};
+use crate::config::{HumanDuration, RetryConfig, TargetConfig, UnknownTargetPolicy, WorkerConfig};
 use crate::db::{self, quote_ident, PauseSnapshot};
+use crate::jobs::{Handlers, Run};
 use crate::metrics::{JobOutcome, WorkerMetrics};
 use crate::redirects::{self, Follow};
+use crate::sealing::{self, Sealer};
 use crate::session::Session;
 use crate::signing::sign_webhook;
 use crate::telemetry;
 use crate::workflow::Workflows;
 use chrono::Utc;
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -148,13 +153,22 @@ pub struct JobExecutor {
     pause_cache: Arc<PauseCache>,
     metrics: Arc<WorkerMetrics>,
     workflows: Workflows,
+    sealer: Sealer,
+    handlers: Handlers,
 }
 
 impl JobExecutor {
-    pub fn new(pool: PgPool, config: &WorkerConfig, metrics: Arc<WorkerMetrics>) -> Self {
+    pub fn new(
+        pool: PgPool,
+        config: &WorkerConfig,
+        metrics: Arc<WorkerMetrics>,
+        handlers: Handlers,
+    ) -> Self {
         let pause_cache = Arc::new(PauseCache::new(pool.clone(), config.worker.schema.clone()));
         Self {
-            workflows: Workflows::new(pool.clone(), config),
+            workflows: Workflows::new(pool.clone(), config, handlers.clone()),
+            sealer: Sealer::of(config),
+            handlers,
             pool,
             http: redirects::client(Follow::SameServerAndRequest),
             targets: config.worker.targets.clone(),
@@ -176,8 +190,9 @@ impl JobExecutor {
         &self.schema
     }
 
-    /// Runs a job. `first`: it did not start before. Also returns the span of the try, if it came
-    /// to one, for what is still to say about it.
+    /// Runs a job, for `timeout` at most. `first`: it did not start before. Also returns the span of
+    /// the try, if it came to one, for what is still to say about it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute(
         &self,
         queue: &str,
@@ -185,21 +200,38 @@ impl JobExecutor {
         attempt: usize,
         first: bool,
         max_attempts: i32,
+        timeout: Duration,
         envelope: JobEnvelope,
     ) -> (Span, Result<(), ExecutionError>) {
         let mut span = Span::none();
-        let result = self
-            .run(
-                queue,
-                task_id,
-                attempt,
-                first,
-                max_attempts,
-                envelope,
-                &mut span,
-            )
-            .await;
-        (span, result)
+        let (started, target) = (Instant::now(), envelope.target.clone());
+        let run = self.run(
+            queue,
+            task_id,
+            attempt,
+            first,
+            max_attempts,
+            timeout,
+            envelope,
+            &mut span,
+        );
+        let ended = tokio::time::timeout(timeout, AssertUnwindSafe(run).catch_unwind()).await;
+        let error = match ended {
+            Ok(Ok(result)) => return (span, result),
+            Ok(Err(panic)) => {
+                ExecutionError::Abort(format!("the job crashed: {}", message(&*panic)))
+            }
+            Err(_) => ExecutionError::Retryable(format!(
+                "the job took longer than the timeout of its queue, {}",
+                HumanDuration(timeout)
+            )),
+        };
+        let outcome = outcome(&error, attempt, max_attempts);
+        span.record("outcome", outcome.as_str());
+        span.record("otel.status_message", tracing::field::display(&error));
+        self.metrics
+            .record(queue, &target, outcome, started.elapsed());
+        (span, Err(error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -210,7 +242,8 @@ impl JobExecutor {
         attempt: usize,
         first: bool,
         max_attempts: i32,
-        envelope: JobEnvelope,
+        timeout: Duration,
+        mut envelope: JobEnvelope,
         span: &mut Span,
     ) -> Result<(), ExecutionError> {
         let started = Instant::now();
@@ -281,6 +314,16 @@ impl JobExecutor {
             )));
         }
 
+        envelope.payload = match self.open(task_id, envelope.payload).await {
+            Ok(payload) => payload,
+            Err(err) => {
+                let outcome = outcome(&err, attempt, max_attempts);
+                self.metrics
+                    .record(queue, &target_name, outcome, started.elapsed());
+                return Err(err);
+            }
+        };
+
         *span = tracing::info_span!(
             "job.run",
             otel.name = %format_args!("run {target_name}"),
@@ -297,7 +340,7 @@ impl JobExecutor {
         );
         let origin = envelope.traceparent.as_deref();
         telemetry::join_trace(span, &self.pool, &self.schema, task_id, first, origin).await;
-        // A run that takes too long is dropped
+        // A run that takes too long is dropped, one that crashes too
         let mut unfinished = Unfinished(Some(span.clone()));
 
         let work = async {
@@ -330,14 +373,29 @@ impl JobExecutor {
                     pass_payload,
                     ..
                 }) => {
+                    // Else PostgreSQL goes on with it after the job has timed out. Later than that,
+                    // so that the error names the timeout of the queue
+                    let limit = timeout + Duration::from_secs(1);
                     self.execute_sql(
+                        task_id,
                         role.as_deref(),
                         statement,
-                        statement_timeout.map(|d| d.0),
+                        statement_timeout.map_or(limit, |d| d.0.min(limit)),
                         *pass_payload,
                         &envelope.payload,
                     )
                     .await
+                }
+                Some(TargetConfig::Rust { .. }) => {
+                    let run = Run {
+                        job_id: task_id.to_string(),
+                        step: None,
+                        attempt,
+                        pool: self.pool.clone(),
+                    };
+                    self.handlers
+                        .run(&target_name, envelope.payload.clone(), run)
+                        .await
                 }
                 Some(TargetConfig::Workflow(_)) | None => match &found {
                     Some(found) => {
@@ -375,6 +433,21 @@ impl JobExecutor {
         self.metrics
             .record(queue, &target_name, outcome, started.elapsed());
         res
+    }
+
+    /// The payload as it was added. One that was added in SQL is encrypted in the database now.
+    async fn open(&self, task_id: &str, payload: Value) -> Result<Value, ExecutionError> {
+        if self.sealer.seals() && !sealing::is_sealed(&payload) {
+            sealing::seal_job(&self.pool, &self.sealer, task_id, &payload)
+                .await
+                .map_err(|err| {
+                    ExecutionError::Retryable(format!("the payload could not be encrypted: {err}"))
+                })?;
+            return Ok(payload);
+        }
+        // Tried again: the key may only be missing on this worker
+        let opened = self.sealer.open(payload);
+        opened.map_err(|err| ExecutionError::Retryable(err.into()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -445,11 +518,13 @@ impl JobExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_sql(
         &self,
+        task_id: &str,
         role: Option<&str>,
         statement: &str,
-        statement_timeout: Option<Duration>,
+        statement_timeout: Duration,
         pass_payload: bool,
         payload: &serde_json::Value,
     ) -> Result<(), ExecutionError> {
@@ -471,16 +546,14 @@ impl JobExecutor {
                 .map_err(|e| ExecutionError::Retryable(format!("SET LOCAL ROLE failed: {e}")))?;
         }
 
-        if let Some(timeout) = statement_timeout {
-            let ms = timeout.as_millis().max(1).min(i64::MAX as u128);
-            let set_timeout = format!("SET LOCAL statement_timeout = '{ms}ms'");
-            sqlx::query(AssertSqlSafe(set_timeout))
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    ExecutionError::Retryable(format!("SET LOCAL statement_timeout failed: {e}"))
-                })?;
-        }
+        let ms = statement_timeout.as_millis().clamp(1, i32::MAX as u128);
+        let set_timeout = format!("SET LOCAL statement_timeout = '{ms}ms'");
+        sqlx::query(AssertSqlSafe(set_timeout))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                ExecutionError::Retryable(format!("SET LOCAL statement_timeout failed: {e}"))
+            })?;
 
         let exec_res = if pass_payload {
             sqlx::query(AssertSqlSafe(statement.to_string()))
@@ -497,11 +570,34 @@ impl JobExecutor {
             return Err(classify_sql_error(err));
         }
 
+        // The work and the end of the job are stored together, so a crash cannot repeat the work
+        let first = db::finish_job(&mut tx, task_id)
+            .await
+            .map_err(|e| ExecutionError::Retryable(format!("the end of the job failed: {e}")))?;
+        if !first {
+            tracing::warn!(
+                task_id,
+                "another worker did this job already, its work is undone here"
+            );
+            return tx.rollback().await.map_err(|e| {
+                ExecutionError::Retryable(format!("the work could not be undone: {e}"))
+            });
+        }
+
         tx.commit()
             .await
             .map_err(|e| ExecutionError::Retryable(format!("commit tx failed: {e}")))?;
         Ok(())
     }
+}
+
+/// What a panic says.
+fn message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
 }
 
 fn outcome(err: &ExecutionError, attempt: usize, max_attempts: i32) -> JobOutcome {

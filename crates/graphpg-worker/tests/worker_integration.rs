@@ -1,6 +1,7 @@
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -15,11 +16,12 @@ use graphpg_worker::db::{
     enqueue_job_with_mode, enqueue_many_jobs, record_schedule_slot, replay_job, replay_queue,
     reschedule_job, setup_database, JobKeyMode, NewJob,
 };
+use graphpg_worker::jobs::{Handlers, Job, JobError, Jobs, Run};
 use graphpg_worker::logs;
 use graphpg_worker::metrics::WorkerMetrics;
 use graphpg_worker::server::{build_router, WorkerHealth};
 use graphpg_worker::signing::verify_webhook;
-use graphpg_worker::worker::{make_storage, run_with_logs, run_with_shutdown};
+use graphpg_worker::worker::{make_storage, run_with_handlers, run_with_logs, run_with_shutdown};
 use http_body_util::BodyExt;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
@@ -314,7 +316,7 @@ async fn sql_target_executes_and_serves_board_and_metrics() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(100)),
             queues,
             targets,
@@ -560,7 +562,7 @@ async fn http_target_signs_standard_webhooks_and_aborts_on_4xx() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(100)),
             queues,
             targets,
@@ -965,7 +967,7 @@ async fn retry_backoff_dead_letter_and_replay_via_api() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(60)),
             queues,
             targets,
@@ -1105,7 +1107,7 @@ async fn pause_and_resume_target_via_api() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(80)),
             pause_recheck_interval: HumanDuration(Duration::from_millis(150)),
             queues,
@@ -1305,7 +1307,7 @@ async fn cron_catch_up_and_retention_cleanup() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(80)),
             queues,
             targets,
@@ -1642,7 +1644,7 @@ async fn flag_and_queue_dynamic_pause_and_resume() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 10,
+            batch_size: Some(10),
             poll_interval: HumanDuration(Duration::from_millis(80)),
             pause_recheck_interval: HumanDuration(Duration::from_millis(120)),
             queues,
@@ -1903,7 +1905,7 @@ async fn unknown_target_snooze_and_abort() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(60)),
             unknown_target: UnknownTargetPolicy::Snooze,
             unknown_target_snooze: HumanDuration(Duration::from_millis(120)),
@@ -1995,7 +1997,7 @@ async fn unknown_target_snooze_and_abort() {
             shutdown_grace: HumanDuration(Duration::from_secs(5)),
             heartbeat_interval: HumanDuration(Duration::from_secs(5)),
             missed_heartbeats: 3,
-            batch_size: 5,
+            batch_size: Some(5),
             poll_interval: HumanDuration(Duration::from_millis(60)),
             unknown_target: UnknownTargetPolicy::Abort,
             queues: abort_queues,
@@ -3970,6 +3972,607 @@ async fn storage(
     }
 }
 
+/// `storage` with the requests for large files: parts go to `<key>?<number>` until they are put
+/// together, and `/broken/` keys take no second part.
+async fn large_storage(
+    State(files): State<Files>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let query = uri.query().unwrap_or_default().to_string();
+    let param = |name: &str| {
+        let mut all = query.split('&').filter_map(|p| p.split_once('='));
+        all.find(|(key, _)| *key == name)
+            .map(|(_, v)| v.to_string())
+    };
+    let key = uri.path().to_string();
+    let part = |n: usize| format!("{key}?{n:05}");
+    if method == "POST" && param("uploadId").is_none() {
+        let kind = headers["content-type"].to_str().unwrap().to_string();
+        let mut files = files.lock().unwrap();
+        files.insert(part(0), (kind, Vec::new()));
+        return "<InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>b</Bucket><Key>k</Key><UploadId>up</UploadId></InitiateMultipartUploadResult>".into_response();
+    }
+    if param("uploadId").is_some() {
+        let mut files = files.lock().unwrap();
+        let mine = |file: &String| file.starts_with(&format!("{key}?"));
+        return match method.as_str() {
+            "PUT" => {
+                let n: usize = param("partNumber").unwrap().parse().unwrap();
+                if key.contains("/broken/") && n == 2 {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                files.insert(part(n), (String::new(), body.to_vec()));
+                [("etag", format!("\"{n}\""))].into_response()
+            }
+            "POST" => {
+                let mut names: Vec<String> = files.keys().filter(|f| mine(f)).cloned().collect();
+                names.sort();
+                let kind = files[&names[0]].0.clone();
+                let parts: Vec<Vec<u8>> = names
+                    .iter()
+                    .map(|name| files.remove(name).unwrap().1)
+                    .collect();
+                assert!(parts.len() > 2, "more than one part");
+                files.insert(key, (kind, parts.concat()));
+                "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>l</Location><Bucket>b</Bucket><Key>k</Key><ETag>e</ETag></CompleteMultipartUploadResult>".into_response()
+            }
+            _ => {
+                files.retain(|file, _| !mine(file));
+                StatusCode::NO_CONTENT.into_response()
+            }
+        };
+    }
+    let range = headers.get("range").map(|range| {
+        let range = range.to_str().unwrap().trim_start_matches("bytes=");
+        let (from, to) = range.split_once('-').unwrap();
+        from.parse::<usize>().unwrap()..to.parse::<usize>().unwrap() + 1
+    });
+    if let Some(range) = range {
+        let bytes = files.lock().unwrap()[&key].1[range].to_vec();
+        return (StatusCode::PARTIAL_CONTENT, bytes).into_response();
+    }
+    storage(State(files), method, uri, headers, body).await
+}
+
+/// `sample` has a value of each type that is stored in a way of its own, and those that are easily
+/// changed on the way: NULL, a large number, quotes, line ends and commas.
+const SAMPLE: &str = r#"
+CREATE TABLE sample (
+    id bigint PRIMARY KEY, small smallint, yes boolean, ratio double precision, price numeric(30, 6),
+    name varchar(20), "a ""b\'" text, day date, at timestamptz, clock timestamp, bytes bytea,
+    data jsonb, tags text[], uid uuid, note text DEFAULT 'none');
+INSERT INTO sample VALUES
+    (9007199254740993, 1, true, 0.1, 123456789012345678901234.567891, 'Ann, "A"', E'two\nlines\r\n',
+     '1912-02-29', '2026-12-30 10:00:00.123456+02', '1812-06-24 01:02:03.000004', '\x00ff5c',
+     '{"a": [1, "x"], "b": null}', '{"a,b","c d",NULL}', '7d444840-9dc0-11d1-b245-5ffdce74fad2', 'x'),
+    (2, NULL, false, 'NaN', 0, ' ă 🎉 ', '\', NULL, NULL, NULL, '', '"text"', '{}', NULL, 'y'),
+    (3, NULL, NULL, '-Infinity', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+"#;
+
+#[tokio::test]
+async fn rows_are_exported_to_files_and_imported() {
+    let files = Files::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = listener.local_addr().unwrap();
+    let router = Router::new()
+        .fallback(large_storage)
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(files.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    // Also works with a real one: TEST_S3="http://127.0.0.1:8333 bucket id secret"
+    let real = std::env::var("TEST_S3").ok();
+    let fake = format!("http://{store} docs id key");
+    let to: Vec<&str> = real.as_deref().unwrap_or(&fake).split(' ').collect();
+
+    let queue = unique("q_rows");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ timeout: 60s, retry: {{ max_attempts: 1, backoff: 50ms }} }} }}
+  s3: {{ docs: {{ endpoint: '{}', bucket: '{}', access_key_id: '{}', secret_access_key: '{}' }} }}",
+        to[0], to[1], to[2], to[3]
+    ))
+    .await;
+    let pool = &worker.pool;
+    let schema = unique("rows");
+    let sql = async |sql: &str| {
+        let mut tx = pool.begin().await.unwrap();
+        let set = format!("SET LOCAL search_path = {schema}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(set))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    sql(&format!("CREATE SCHEMA {schema}; {SAMPLE}")).await;
+    let count = async |sql: String| -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let run = async |steps: String| {
+        let name = unique("rows");
+        worker
+            .save(&name, &format!("queue: {queue}\nsteps:\n{steps}"))
+            .await;
+        let id = worker.run(&name, json!({ "from": 0 })).await;
+        worker.finished(&id).await
+    };
+
+    for format in ["csv", "jsonl", "parquet"] {
+        sql(&format!(
+            "CREATE TABLE {format} (LIKE sample INCLUDING ALL)"
+        ))
+        .await;
+        let job = run(format!(
+            "  - {{ name: out, kind: s3, operation: export, key: '\"{schema}/all.{format}\"', params: .payload,
+      query: \"SELECT * FROM {schema}.sample WHERE id > ($1->>'from')::int ORDER BY id DESC; \" }}
+  - {{ name: in, kind: s3, operation: import, key: .steps.out.key, table: {schema}.{format} }}
+  - {{ name: each, kind: s3, operation: import, key: .steps.out.key, params: '{{add: 1}}',
+      statement: \"SELECT 1 / ($2->>'add')::int FROM jsonb_array_elements($1)\" }}"
+        ))
+        .await;
+        assert_eq!(job["status"], "Done", "{format}: {job}");
+        assert_eq!(step(&job, "out")["output"]["rows"], 3, "{job}");
+        assert!(step(&job, "out")["output"]["size"].as_i64().unwrap() > 100);
+        assert_eq!(step(&job, "in")["output"]["affected"], 3, "{job}");
+        assert_eq!(step(&job, "each")["output"]["rows"], 3, "{job}");
+        let different = format!(
+            "SELECT count(*) FROM ((SELECT s::text FROM {schema}.sample s EXCEPT SELECT t::text FROM {schema}.{format} t)
+             UNION ALL (SELECT t::text FROM {schema}.{format} t EXCEPT SELECT s::text FROM {schema}.sample s)) d"
+        );
+        assert_eq!(count(different).await, 0, "{format}");
+    }
+
+    // A file of several parts, and all of its rows
+    for format in ["csv", "parquet"] {
+        sql(&format!("CREATE TABLE large_{format} (id int, text text)")).await;
+        let job = run(format!(
+            "  - {{ name: out, kind: s3, operation: export, key: '\"{schema}/large.{format}\"',
+      query: \"SELECT n AS id, (SELECT string_agg(md5((n * i)::text), '') FROM generate_series(1, 20) i) AS text FROM generate_series(1, 30000) n\" }}
+  - {{ name: in, kind: s3, operation: import, key: .steps.out.key, table: {schema}.large_{format} }}"
+        ))
+        .await;
+        assert_eq!(job["status"], "Done", "{format}: {job}");
+        let whole = format!(
+            "SELECT count(DISTINCT id) FROM {schema}.large_{format} WHERE length(text) = 640"
+        );
+        assert_eq!(count(whole).await, 30_000, "{format}");
+    }
+
+    // Nothing is left of what fails: neither rows nor a part of a file
+    let put = async |file: &str, text: &str| {
+        let name = unique("put");
+        let step = format!(
+            "{{ name: put, kind: s3, operation: put, key: '\"{schema}/{file}\"', content: .payload }}"
+        );
+        worker
+            .save(&name, &format!("queue: {queue}\nsteps: [{step}]"))
+            .await;
+        let id = worker.run(&name, json!(text)).await;
+        let job = worker.finished(&id).await;
+        assert_eq!(job["status"], "Done", "{job}");
+    };
+    sql("CREATE TABLE strict (id int PRIMARY KEY, code varchar(3), n numeric DEFAULT 7)").await;
+    let many: String = (1..=1500).map(|n| format!("{n},abc\n")).collect();
+    put("long.csv", &format!("id,code\n{many}1501,abcd\n")).await;
+    put("other.csv", "id,nothing\n1,x\n").await;
+    put("uneven.csv", "id,code\n1\n").await;
+    put("twice.csv", "id,id\n1,2\n").await;
+    put("list.jsonl", "{\"id\": 1}\n[2]\n").await;
+    put("no.parquet", "this is not a Parquet file").await;
+    for (file, message) in [
+        ("long.csv", "rows 1001 to 1501"),
+        ("other.csv", "has no column `nothing`"),
+        ("uneven.csv", "not valid CSV"),
+        ("twice.csv", "a column twice"),
+        ("list.jsonl", "line 2 of the file"),
+        ("no.parquet", "not valid Parquet"),
+        ("missing.csv", "does not exist"),
+        ("missing.parquet", "does not exist"),
+        ("file.zip", "set `format`"),
+    ] {
+        let job = run(format!(
+            "  - {{ name: in, kind: s3, operation: import, key: '\"{schema}/{file}\"', table: {schema}.strict }}"
+        ))
+        .await;
+        assert_eq!(job["status"], "Killed", "{file}: {job}");
+        let error = step(&job, "in")["error"].to_string();
+        assert!(error.contains(message), "{file}: {error}");
+        assert_eq!(
+            count(format!("SELECT count(*) FROM {schema}.strict")).await,
+            0
+        );
+    }
+    // A missing column gets its default, and an explicit null does not
+    put(
+        "some.jsonl",
+        "{\"id\": 1}\n\n{\"id\": 2, \"n\": null}\n{\"n\": 12345678901234567890.5, \"id\": 3}",
+    )
+    .await;
+    let job = run(format!(
+        "  - {{ name: in, kind: s3, operation: import, key: '\"{schema}/some.jsonl\"', table: {schema}.strict }}"
+    ))
+    .await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let right = "(id, n) IS NOT DISTINCT FROM (1, 7) OR (id = 2 AND n IS NULL) OR n = 12345678901234567890.5";
+    assert_eq!(
+        count(format!(
+            "SELECT count(*) FROM {schema}.strict WHERE {right}"
+        ))
+        .await,
+        3
+    );
+
+    let job = run(format!(
+        "  - {{ name: out, kind: s3, operation: export, key: '\"{schema}/late.csv\"',
+      query: \"SELECT 1 / (200000 - n), repeat('x', 100) FROM generate_series(1, 200000) n\" }}"
+    ))
+    .await;
+    assert_eq!(job["status"], "Killed", "{job}");
+    let job = run(format!(
+        "  - {{ name: out, kind: s3, operation: export, key: '\"{schema}/write.csv\"',
+      query: \"WITH d AS (DELETE FROM {schema}.strict RETURNING *) SELECT * FROM d\" }}"
+    ))
+    .await;
+    assert_eq!(job["status"], "Killed", "{job}");
+    if real.is_none() {
+        let job = run(
+            "  - { name: out, kind: s3, operation: export, key: '\"broken/a.csv\"',
+      query: \"SELECT repeat('x', 1000) FROM generate_series(1, 20000)\" }"
+                .into(),
+        )
+        .await;
+        assert_eq!(job["status"], "Killed", "{job}");
+        for _ in 0..100 {
+            if !files.lock().unwrap().keys().any(|key| key.contains('?')) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let files = files.lock().unwrap();
+        let left: Vec<&String> = files
+            .keys()
+            .filter(|key| key.contains('?') || key.contains("late") || key.contains("broken"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+    worker.stop().await;
+}
+
+/// The storage gives keys for the token of the worker, which only allow what the step does.
+#[tokio::test]
+async fn buckets_are_reached_with_a_sign_in() {
+    type Asked = Arc<Mutex<Vec<HashMap<String, String>>>>;
+    let (files, asked) = (Files::default(), Asked::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let store = listener.local_addr().unwrap();
+    let note = asked.clone();
+    let router = Router::new()
+        .route(
+            "/token",
+            post(|headers: HeaderMap, axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                if form["grant_type"] == "client_credentials" {
+                    return Json(json!({ "access_token": "jwt", "expires_in": 3600 })).into_response();
+                }
+                // Only the application may exchange, and only the token of the worker
+                assert_eq!(headers["authorization"], "Basic YXBwOnNlY3JldA==");
+                assert_eq!(form["grant_type"], "urn:ietf:params:oauth:grant-type:token-exchange");
+                assert_eq!(form["actor_token"], "jwt");
+                assert_eq!(form["subject_token_type"], "urn:zitadel:params:oauth:token-type:user_id");
+                assert_eq!(form["scope"], "openid org");
+                match form["subject_token"].as_str() {
+                    "ann@example.com" => Json(json!({ "access_token": "of-ann" })).into_response(),
+                    _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid_request", "error_description": "User.NotActive" }))).into_response(),
+                }
+            }),
+        )
+        .route(
+            "/sts",
+            post(move |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                note.lock().unwrap().push(form);
+                "<R><Credentials><AccessKeyId>TEMP</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>session/1</SessionToken></Credentials></R>"
+            }),
+        )
+        .fallback(large_storage)
+        .with_state(files.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let pool = connect_and_setup().await;
+    let (schema, role) = (unique("tenant"), unique("tenant_user"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema}; CREATE ROLE {role} NOLOGIN;
+         CREATE TABLE {schema}.orders (id int, org text DEFAULT current_setting('request.jwt.claims', true)::jsonb ->> 'org');
+         INSERT INTO {schema}.orders VALUES (1, 'acme'), (2, 'acme'), (3, 'other');
+         ALTER TABLE {schema}.orders ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON {schema}.orders USING (org = current_setting('request.jwt.claims', true)::jsonb ->> 'org');
+         CREATE TABLE {schema}.requests (id int);
+         GRANT USAGE ON SCHEMA {schema} TO {role};
+         GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {schema} TO {role};"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let queue = unique("q_tenant");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ max_attempts: 1, backoff: 50ms }} }} }}
+  s3:
+    own:
+      endpoint: 'http://{store}'
+      user_bucket: \"SELECT 'files-' || (current_setting('request.jwt.claims')::jsonb ->> 'org')\"
+      access: \"SELECT $1 LIKE 'exports/%'\"
+      sign_in:
+        url: 'http://{store}/sts'
+        role_arn: 'arn:aws:iam::1:role/worker'
+        oauth: {{ token_url: 'http://{store}/token', client_id: worker, client_secret: s }}
+    exchanged:
+      endpoint: 'http://{store}'
+      user_bucket: \"SELECT 'files-acme'\"
+      access: \"SELECT true\"
+      sign_in:
+        url: 'http://{store}/sts'
+        oauth: {{ token_url: 'http://{store}/token', client_id: worker, client_secret: s }}
+        as_user: {{ client_id: app, client_secret: secret, scope: openid org }}"
+    ))
+    .await;
+    let name = unique("tenant");
+    let yaml = |steps: &str| {
+        format!("queue: {queue}\non_change: {{ table: {schema}.requests, operations: [insert] }}\nrun_as: user\nsteps:\n{steps}")
+    };
+    // As graphpg does for a mutation of the user
+    let start_as = async |user: &str, claims: Value| -> Value {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT set_config('request.jwt.claims', $1, true), set_config('request.user', $3, true),
+                    set_config('request.session', '[\"role\", \"request.jwt.claims\"]', true), set_config('role', $2, true)",
+        )
+        .bind(claims.to_string())
+        .bind(&role)
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let sql = format!("INSERT INTO {schema}.requests VALUES (1)");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM apalis.jobs WHERE job_type = $1 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&queue)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        worker.finished(&id).await
+    };
+    let start = async |claims: Value| start_as("ann@example.com", claims).await;
+    let steps = format!(
+        "  - {{ name: out, kind: s3, connection: own, operation: export, key: '\"exports/a*b.csv\"', query: 'SELECT id FROM {schema}.orders ORDER BY id' }}
+  - {{ name: in, kind: s3, connection: own, operation: import, key: .steps.out.key, table: {schema}.orders }}
+  - {{ name: link, kind: s3, connection: own, operation: presign_put, key: '\"exports/new.csv\"', expires: 2h }}
+  - {{ name: send, kind: http, run_as: system, method: PUT, link: .steps.link.url, body: '\"id\"', headers: {{ content-type: text/csv }} }}"
+    );
+    worker.save(&name, &yaml(&steps)).await;
+    let job = start(json!({ "org": "acme" })).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    {
+        let files = files.lock().unwrap();
+        let mut names: Vec<&String> = files.keys().collect();
+        names.sort();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with("/files-acme/exports/")),
+            "{names:?}"
+        );
+        let csv = files
+            .values()
+            .find(|(_, body)| body.starts_with(b"id\n"))
+            .unwrap();
+        assert_eq!(csv.1, b"id\n1\n2\n", "only the rows of the user");
+    }
+    assert_eq!(step(&job, "link")["output"]["url"], "(not stored)");
+    let theirs = format!("SELECT count(*) FROM {schema}.orders WHERE org = 'acme'");
+    let theirs: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(theirs))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(theirs, 4);
+    {
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked[0]["WebIdentityToken"], "jwt");
+        assert_eq!(asked[0]["RoleSessionName"], "ann@example.com");
+        assert_eq!(asked[0]["RoleArn"], "arn:aws:iam::1:role/worker");
+        let policy: Value = serde_json::from_str(&asked[0]["Policy"]).unwrap();
+        assert_eq!(
+            policy["Statement"],
+            json!([{
+                "Effect": "Allow",
+                "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+                "Resource": ["arn:aws:s3:::files-acme/exports/a${*}b.csv"]
+            }])
+        );
+        assert!(asked[1]["Policy"].contains("s3:GetObject"));
+        // The link does not outlive the keys
+        assert!(asked.iter().any(|form| form["DurationSeconds"] == "7200"));
+    }
+
+    // With `as_user`, the storage gets a token of the user, and never that of the worker instead
+    let exchanged = "  - { name: out, kind: s3, connection: exchanged, operation: export, key: '\"exports/x.csv\"', query: SELECT 1 }";
+    worker.save(&name, &yaml(exchanged)).await;
+    let before = asked.lock().unwrap().len();
+    let job = start(json!({ "org": "acme" })).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    {
+        let asked = asked.lock().unwrap();
+        assert!(asked.len() > before);
+        for form in &asked[before..] {
+            assert_eq!(form["WebIdentityToken"], "of-ann");
+            assert!(form["Policy"].contains("files-acme/exports/x.csv"));
+        }
+    }
+    let before = asked.lock().unwrap().len();
+    let job = start_as("locked@example.com", json!({ "org": "acme" })).await;
+    assert_eq!(job["status"], "Killed", "{job}");
+    let error = step(&job, "out")["error"].to_string();
+    assert!(
+        error.contains("as the user") && error.contains("User.NotActive"),
+        "{error}"
+    );
+    assert_eq!(asked.lock().unwrap().len(), before);
+
+    // Another file, no bucket, and one that would lead elsewhere
+    let step_of = |key: &str| {
+        format!(
+            "  - {{ name: out, kind: s3, connection: own, operation: export, key: '\"{key}\"', query: 'SELECT 1' }}"
+        )
+    };
+    let before = asked.lock().unwrap().len();
+    for (key, claims, message) in [
+        ("private/a.csv", json!({ "org": "acme" }), "no access"),
+        ("exports/a.csv", json!({}), "no bucket"),
+        (
+            "exports/a.csv",
+            json!({ "org": "a/../b" }),
+            "not the name of a bucket",
+        ),
+    ] {
+        worker.save(&name, &yaml(&step_of(key))).await;
+        let job = start(claims).await;
+        assert_eq!(job["status"], "Killed", "{job}");
+        let error = step(&job, "out")["error"].to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        before,
+        "refused before the sign-in"
+    );
+    worker.stop().await;
+}
+
+#[tokio::test]
+async fn steps_call_rust_functions() {
+    #[derive(serde::Deserialize)]
+    struct Order {
+        price: f64,
+        count: f64,
+    }
+    let pool = connect_and_setup().await;
+    let queue = unique("q_fn");
+    let config = |function: &str| {
+        let mut config = graphpg_worker::config::load_from_str(&format!(
+            "worker:
+  poll_interval: 100ms
+  queues: {{ {queue}: {{ retry: {{ max_attempts: 3, backoff: 50ms }} }} }}
+  targets:
+    order_{queue}:
+      kind: workflow
+      queue: {queue}
+      steps:
+        - {{ name: total, kind: rust, function: {function}, input: '{{price: .payload.price, count: 3}}' }}
+        - {{ name: twice, kind: map, expression: .steps.total.total * 2 }}
+        - {{ name: whole, kind: rust, function: echo }}
+telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}"
+        ))
+        .unwrap();
+        config.board.listen = free_addr();
+        config
+    };
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let note = keys.clone();
+    let handlers = Handlers::new()
+        .step("total", move |order: Order, run: Run| {
+            note.lock().unwrap().push(run.key());
+            async move {
+                if run.attempt == 1 {
+                    return Err(JobError::retry("not yet"));
+                }
+                Ok(json!({ "total": order.price * order.count }))
+            }
+        })
+        .step(
+            "echo",
+            |input: Value, _| async move { Ok::<_, JobError>(input) },
+        );
+    let run = |config: WorkerConfig, stop: oneshot::Receiver<()>| {
+        run_with_handlers(
+            pool.clone(),
+            config,
+            Mode::Dev,
+            handlers.clone(),
+            async move {
+                let _ = stop.await;
+            },
+        )
+    };
+    let (_stop, stopped) = oneshot::channel();
+    let err = run(config("missing"), stopped).await.unwrap_err();
+    assert!(err.to_string().contains("calls `missing`"), "{err}");
+
+    let (stop, stopped) = oneshot::channel();
+    let worker = tokio::spawn(run(config("total"), stopped));
+    let mut ids = Vec::new();
+    for payload in [json!({ "price": 2.5 }), json!({ "price": "much" })] {
+        let target = format!("order_{queue}");
+        let id = enqueue_job(
+            &pool,
+            "graphpg_worker",
+            &queue,
+            &target,
+            &payload,
+            Utc::now(),
+            None,
+            0,
+            3,
+        );
+        ids.push(id.await.unwrap());
+    }
+    for (id, status, attempts, error) in [
+        (&ids[0], "Done", 2, ""),
+        (&ids[1], "Killed", 1, "cannot read what it gets"),
+    ] {
+        let mut row = job_row(&pool, id).await;
+        for _ in 0..200 {
+            if ["Done", "Killed"].contains(&row.0.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            row = job_row(&pool, id).await;
+        }
+        assert_eq!((row.0.as_str(), row.1), (status, attempts), "{}", row.2);
+        assert!(row.2.contains(error), "{}", row.2);
+    }
+    let outputs: Vec<Value> = sqlx::query_scalar(
+        "SELECT output FROM graphpg_worker.workflow_steps WHERE job_id = $1 ORDER BY position",
+    )
+    .bind(&ids[0])
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        outputs,
+        [
+            json!({ "total": 7.5 }),
+            json!(15.0),
+            json!({ "price": 2.5 })
+        ]
+    );
+    assert_eq!(*keys.lock().unwrap(), vec![format!("{}:total", ids[0]); 2]);
+    let _ = stop.send(());
+    worker.await.unwrap().unwrap();
+}
+
 /// Takes emails over SMTP, refusing those to `refused@…`.
 async fn mail_server(mails: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -5030,4 +5633,533 @@ async fn requests_do_not_follow_to_another_server() {
     assert_eq!(seen.len(), 1);
     assert!(!seen[0].contains_key("referer"));
     worker.stop().await;
+}
+
+async fn job_row(pool: &PgPool, id: &str) -> (String, i32, String) {
+    let row = sqlx::query(
+        "SELECT status, attempts, coalesce(last_result::text, '') AS result FROM apalis.jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("job");
+    (row.get("status"), row.get("attempts"), row.get("result"))
+}
+
+async fn enqueue(worker: &EditableWorker, queue: &str, target: &str, priority: i32) -> String {
+    let (run_at, payload) = (Utc::now(), json!({}));
+    let pool = &worker.pool;
+    enqueue_job(
+        pool,
+        "graphpg_worker",
+        queue,
+        target,
+        &payload,
+        run_at,
+        None,
+        priority,
+        10,
+    )
+    .await
+    .expect("enqueue")
+}
+
+/// A job that takes longer than the timeout of its queue fails like any other: it is tried again
+/// after the backoff, counts in the metrics, and is dead after the last try.
+#[tokio::test]
+async fn jobs_that_time_out_are_tried_again() {
+    let (queue, target) = (unique("q_timeout"), unique("slow"));
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ timeout: 300ms, retry: {{ max_attempts: 2, backoff: 1s, jitter: false }} }} }}
+  targets: {{ {target}: {{ kind: sql, queue: {queue}, statement: 'SELECT pg_sleep(20)' }} }}"
+    ))
+    .await;
+    let id = enqueue(&worker, &queue, &target, 0).await;
+
+    let first = worker.job(&id, |job| job["attempts"] == 1).await;
+    assert_eq!(first["status"], "Failed", "{first}");
+    let wait = first["run_at"].as_str().unwrap();
+    let wait = chrono::DateTime::parse_from_rfc3339(wait).unwrap();
+    assert!(wait.with_timezone(&Utc) > Utc::now(), "no backoff: {first}");
+
+    let job = worker.finished(&id).await;
+    assert_eq!(
+        (&job["status"], &job["attempts"]),
+        (&json!("Killed"), &json!(2)),
+        "{job}"
+    );
+    let (_, _, result) = job_row(&worker.pool, &id).await;
+    assert!(result.contains("300ms"), "{result}");
+
+    let metrics = reqwest::get(worker.base.replace("/api/v1/graphpg", "/metrics"));
+    let metrics = metrics.await.unwrap().text().await.unwrap();
+    for outcome in ["retry", "dead"] {
+        let line = format!("{{queue=\"{queue}\",target=\"{target}\",outcome=\"{outcome}\"}} 1");
+        assert!(metrics.contains(&line), "no {outcome} in {metrics}");
+    }
+    // The statement does not go on without the job
+    let mut running = 1i64;
+    for _ in 0..40 {
+        running = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(20)' AND state = 'active'",
+        )
+        .fetch_one(&worker.pool)
+        .await
+        .unwrap();
+        if running == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(running, 0);
+    worker.stop().await;
+}
+
+/// A worker takes no more jobs than it has free slots for: the others stay for other workers, and
+/// for more urgent jobs.
+#[tokio::test]
+async fn workers_leave_jobs_they_cannot_run_yet() {
+    let (queue, target) = (unique("q_fair"), unique("nap"));
+    let config = format!(
+        "  queues: {{ {queue}: {{ concurrency: 2, batch_size: 50 }} }}
+  targets: {{ {target}: {{ kind: sql, queue: {queue}, statement: 'SELECT pg_sleep(0.7)' }} }}"
+    );
+    let worker = EditableWorker::start(&config).await;
+    sqlx::query("SELECT graphpg_worker.enqueue($1, $2) FROM generate_series(1, 8)")
+        .bind(&queue)
+        .bind(&target)
+        .execute(&worker.pool)
+        .await
+        .unwrap();
+    let taken =
+        "SELECT count(*) FROM apalis.jobs WHERE job_type = $1 AND status IN ('Queued', 'Running')";
+    let mut most = 0i64;
+    for _ in 0..20 {
+        let now: i64 = sqlx::query_scalar(taken)
+            .bind(&queue)
+            .fetch_one(&worker.pool)
+            .await
+            .unwrap();
+        most = most.max(now);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(most, 2);
+
+    // An urgent job is next, before those that were there first
+    let urgent = enqueue(&worker, &queue, &target, 10).await;
+    let job = worker.finished(&urgent).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM apalis.jobs WHERE job_type = $1 AND status = 'Pending'",
+    )
+    .bind(&queue)
+    .fetch_one(&worker.pool)
+    .await
+    .unwrap();
+    assert!(pending > 0, "the urgent job came last");
+
+    // A second worker shares the work
+    let second = EditableWorker::start(&config).await;
+    let mut workers = 0i64;
+    for _ in 0..100 {
+        workers = sqlx::query_scalar(
+            "SELECT count(DISTINCT lock_by) FROM apalis.jobs WHERE job_type = $1",
+        )
+        .bind(&queue)
+        .fetch_one(&worker.pool)
+        .await
+        .unwrap();
+        if workers == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(workers, 2);
+    second.stop().await;
+    worker.stop().await;
+}
+
+/// With `worker.encryption`, neither payloads nor results can be read in the database.
+#[tokio::test]
+async fn payloads_and_results_are_encrypted() {
+    let (queue, name) = (unique("q_seal"), unique("secret"));
+    let config = |keys: &str| {
+        format!(
+            "  encryption: {{ keys: [{keys}] }}
+  queues: {{ {queue}: {{ retry: {{ max_attempts: 2, backoff: 50ms, max_backoff: 50ms }} }} }}"
+        )
+    };
+    let (old, new) = (
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+        "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    );
+    let worker = EditableWorker::start(&config(old)).await;
+    let steps = "steps:
+  - { name: hello, kind: map, expression: '\"hello \" + .payload.name' }
+  - { name: answer, kind: wait, signal: '\"seal:\" + .payload.id' }
+  - { name: end, kind: map, expression: '.steps.hello + \" \" + .steps.answer.payload.word' }
+  - { name: write, kind: sql, statement: \"SELECT $1->>'end' AS text\", params: '{ end: .steps.end }', rows: true }";
+    worker
+        .save(&name, &format!("queue: {queue}\n{steps}"))
+        .await;
+
+    // Of the API, and of SQL, which has no key: one that starts, and one that waits
+    let payload = |id: &str| json!({ "id": format!("{queue}:{id}"), "name": "Ann-Secret" });
+    let by_api = worker.run(&name, payload("api")).await;
+    let add = |id: &str, after: &str| {
+        let sql = "SELECT graphpg_worker.enqueue($1, $2, $3, now() + $4::interval)";
+        sqlx::query_scalar::<_, String>(sql)
+            .bind(queue.clone())
+            .bind(name.clone())
+            .bind(payload(id))
+            .bind(after.to_string())
+            .fetch_one(&worker.pool)
+    };
+    let by_sql = add("sql", "0").await.unwrap();
+    for id in [&by_api, &by_sql] {
+        worker.job(id, |job| job["waiting"] == true).await;
+    }
+    let readable = |id: String| {
+        let sql = "SELECT concat(convert_from(j.job, 'UTF8'),
+                (SELECT string_agg(s.output::text, ' ') FROM graphpg_worker.workflow_steps s WHERE s.job_id = j.id),
+                (SELECT string_agg(w.payload::text, ' ') FROM graphpg_worker.workflow_waits w WHERE w.job_id = j.id))
+             FROM apalis.jobs j WHERE id = $1";
+        sqlx::query_scalar::<_, String>(sql)
+            .bind(id)
+            .fetch_one(&worker.pool)
+    };
+    for (id, signal) in [(&by_api, "api"), (&by_sql, "sql")] {
+        let body = json!({ "payload": { "word": "Word-Secret" } });
+        let path = format!("signals/{queue}:{signal}").replace("signals/", "signals/seal:");
+        assert_eq!(worker.send("POST", &path, body).await.1["runs"], 1);
+        let job = worker.finished(id).await;
+        assert_eq!(job["status"], "Done", "{job}");
+        assert_eq!(job["payload"], "(encrypted)", "{job}");
+        assert_eq!(step(&job, "write")["output"], "(encrypted)", "{job}");
+        let text = readable(id.clone()).await.unwrap();
+        assert!(
+            text.contains("$sealed") && !text.contains("Secret"),
+            "{text}"
+        );
+        assert!(text.contains(&name), "the target stays readable: {text}");
+    }
+    worker.stop().await;
+
+    // The next worker has a new key too: it seals what waits, and opens what is there
+    let waiting = sqlx::query_scalar::<_, String>(
+        "SELECT graphpg_worker.enqueue($1, $2, $3, now() + interval '1 hour')",
+    )
+    .bind(&queue)
+    .bind(&name)
+    .bind(payload("later"))
+    .fetch_one(&connect_and_setup().await)
+    .await
+    .unwrap();
+    let worker = EditableWorker::start(&config(&format!("{new}, {old}"))).await;
+    worker
+        .job(&waiting, |job| job["payload"] == "(encrypted)")
+        .await;
+    let output: Value = sqlx::query_scalar(
+        "SELECT output FROM graphpg_worker.workflow_steps WHERE job_id = $1 AND step = 'end'",
+    )
+    .bind(&by_api)
+    .fetch_one(&worker.pool)
+    .await
+    .unwrap();
+    let config = |keys: &[&str]| graphpg_worker::config::EncryptionConfig {
+        keys: keys.iter().map(|key| key.to_string()).collect(),
+        seal: true,
+    };
+    let sealer = |keys: &[&str]| graphpg_worker::sealing::Sealer::new(Some(&config(keys))).unwrap();
+    assert_eq!(
+        sealer(&[new, old]).open(output.clone()).unwrap(),
+        "hello Ann-Secret Word-Secret"
+    );
+    assert!(sealer(&[new]).open(output).is_err());
+    worker.stop().await;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Greet {
+    name: String,
+}
+
+impl Job for Greet {
+    const TARGET: &'static str = "greet";
+}
+
+/// Jobs can be functions of a program that has the worker as a library.
+#[tokio::test]
+async fn jobs_written_in_rust() {
+    let pool = connect_and_setup().await;
+    let queue = unique("q_rust");
+    let mut config = graphpg_worker::config::load_from_str(&format!(
+        "worker:
+  poll_interval: 100ms
+  encryption: {{ keys: [AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=] }}
+  queues: {{ {queue}: {{ timeout: 1s, retry: {{ max_attempts: 3, backoff: 50ms }} }} }}
+  targets: {{ greet: {{ kind: rust, queue: {queue} }} }}
+telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}"
+    ))
+    .unwrap();
+    config.board.listen = free_addr();
+
+    // Neither without the function nor without the target
+    let run = |config: &WorkerConfig, handlers| {
+        run_with_handlers(pool.clone(), config.clone(), Mode::Dev, handlers, async {})
+    };
+    let err = run(&config, Handlers::new()).await.unwrap_err();
+    assert!(err.to_string().contains("no handler"), "{err}");
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let note = seen.clone();
+    let handlers = Handlers::new().handle(move |job: Greet, run: Run| {
+        let note = note.clone();
+        async move {
+            note.lock().unwrap().push((job.name.clone(), run.attempt));
+            match (job.name.as_str(), run.attempt) {
+                ("flaky", 1) => Err("x".parse::<i32>().unwrap_err())?,
+                ("bad", _) => return Err(JobError::abort("no such person")),
+                ("crash", _) => panic!("it broke"),
+                _ => {}
+            }
+            Ok(())
+        }
+    });
+    let mut other = config.clone();
+    other.worker.targets.clear();
+    let err = run(&other, handlers.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("kind: rust"), "{err}");
+
+    let jobs = Jobs::new(&config);
+    let mut ids = Vec::new();
+    for name in ["Ann", "flaky", "bad", "crash"] {
+        let job = Greet { name: name.into() };
+        ids.push(jobs.add(&job).enqueue(&pool).await.unwrap());
+    }
+    // Only with the transaction
+    let mut tx = pool.begin().await.unwrap();
+    let job = Greet {
+        name: "nobody".into(),
+    };
+    let gone = jobs.add(&job).priority(5).enqueue(&mut *tx).await.unwrap();
+    tx.rollback().await.unwrap();
+    // Not what the function takes
+    let empty = json!({});
+    let wrong = enqueue_job(
+        &pool,
+        "graphpg_worker",
+        &queue,
+        "greet",
+        &empty,
+        Utc::now(),
+        None,
+        0,
+        3,
+    );
+    ids.push(wrong.await.unwrap());
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let worker = tokio::spawn(run_with_handlers(
+        pool.clone(),
+        config,
+        Mode::Dev,
+        handlers,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    for (id, status, attempts, error) in [
+        (&ids[0], "Done", 1, ""),
+        (&ids[1], "Done", 2, ""),
+        (&ids[2], "Killed", 1, "no such person"),
+        (&ids[3], "Killed", 1, "it broke"),
+        (&ids[4], "Killed", 1, "missing field"),
+    ] {
+        let mut row = job_row(&pool, id).await;
+        for _ in 0..100 {
+            if ["Done", "Killed"].contains(&row.0.as_str()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            row = job_row(&pool, id).await;
+        }
+        assert_eq!((row.0.as_str(), row.1), (status, attempts), "{}", row.2);
+        assert!(row.2.contains(error), "{}", row.2);
+    }
+    let there: i64 = sqlx::query_scalar("SELECT count(*) FROM apalis.jobs WHERE id = $1")
+        .bind(gone)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(there, 0);
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    let expected = [
+        ("Ann", 1),
+        ("bad", 1),
+        ("crash", 1),
+        ("flaky", 1),
+        ("flaky", 2),
+    ];
+    assert_eq!(seen, expected.map(|(name, n)| (name.to_string(), n)));
+    let _ = stop.send(());
+    worker.await.unwrap().unwrap();
+}
+
+/// Results are stored in the background: none may be lost when the worker stops or PostgreSQL
+/// fails, as the job would run again.
+#[tokio::test]
+async fn results_are_stored_whatever_happens() {
+    let pool = connect_and_setup().await;
+    let queue = unique("q_save");
+    let mut config = graphpg_worker::config::load_from_str(&format!(
+        "worker:
+  poll_interval: 100ms
+  queues: {{ {queue}: {{ concurrency: 20, retry: {{ max_attempts: 1 }} }} }}
+  targets: {{ greet: {{ kind: rust, queue: {queue} }} }}
+telemetry: {{ logs: {{ store: {{ enabled: false }} }} }}"
+    ))
+    .unwrap();
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let start = |mut config: WorkerConfig| {
+        config.board.listen = free_addr();
+        let runs = runs.clone();
+        let handlers = Handlers::new().handle(move |job: Greet, run: Run| {
+            runs.lock().unwrap().push(run.job_id);
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                match job.name.as_str() {
+                    "nul" => Err(JobError::retry("a\0b")),
+                    _ => Ok(()),
+                }
+            }
+        });
+        let (stop, stopped) = oneshot::channel::<()>();
+        let pool = pool.clone();
+        let worker = run_with_handlers(pool, config, Mode::Dev, handlers, async move {
+            let _ = stopped.await;
+        });
+        (stop, tokio::spawn(worker))
+    };
+    let count = |status: &'static str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM apalis.jobs WHERE job_type = $1 AND status = $2",
+        )
+        .bind(queue.clone())
+        .bind(status)
+        .fetch_one(&pool)
+    };
+    let add = |jobs: i32, name: &str| {
+        sqlx::query("SELECT graphpg_worker.enqueue($1, 'greet', $2) FROM generate_series(1, $3)")
+            .bind(queue.clone())
+            .bind(json!({ "name": name }))
+            .bind(jobs)
+            .execute(&pool)
+    };
+
+    // Stops in the middle
+    add(400, "Ann").await.unwrap();
+    let (stop, worker) = start(config.clone());
+    while runs.lock().unwrap().len() < 100 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let _ = stop.send(());
+    worker.await.unwrap().unwrap();
+    let ran = runs.lock().unwrap().len() as i64;
+    let (done, pending) = (
+        count("Done").await.unwrap(),
+        count("Pending").await.unwrap(),
+    );
+    assert!(ran < 400, "it stopped too late to tell");
+    assert_eq!((done, pending), (ran, 400 - ran));
+
+    // PostgreSQL refuses to store results for a while
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {queue}() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'not now' USING ERRCODE = '57P03'; END $$;
+         CREATE TRIGGER {queue} BEFORE UPDATE ON apalis.jobs FOR EACH ROW
+           WHEN (NEW.job_type = '{queue}' AND NEW.status = 'Done') EXECUTE FUNCTION {queue}();"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    config.worker.shutdown_grace = HumanDuration(Duration::from_secs(5));
+    let (stop, worker) = start(config);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let refused = count("Done").await.unwrap();
+    let sql = format!("DROP FUNCTION {queue} CASCADE");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(refused, done);
+
+    // Text that PostgreSQL cannot store does not stop the others
+    add(1, "nul").await.unwrap();
+    add(10, "Ann").await.unwrap();
+    for _ in 0..200 {
+        if count("Done").await.unwrap() == 410 && count("Killed").await.unwrap() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count("Done").await.unwrap(), 410);
+    assert_eq!(count("Killed").await.unwrap(), 1);
+    let _ = stop.send(());
+    worker.await.unwrap().unwrap();
+
+    let mut runs = runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 411);
+    runs.sort();
+    runs.dedup();
+    assert_eq!(runs.len(), 411, "jobs ran twice");
+}
+
+/// The work of a SQL job and its end are one transaction: if the end cannot be stored, the work is
+/// undone, so that trying again does not do it twice.
+#[tokio::test]
+async fn sql_jobs_do_their_work_once() {
+    let (queue, target) = (unique("q_once"), unique("add"));
+    let role = unique("clerk");
+    let pool = connect_and_setup().await;
+    // Also with a role that may not touch the jobs
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {target} (n int);
+         CREATE ROLE {role}; GRANT INSERT ON {target} TO {role};
+         CREATE FUNCTION {queue}() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'not now' USING ERRCODE = '57P03'; END $$;
+         CREATE TRIGGER {queue} BEFORE UPDATE ON apalis.jobs FOR EACH ROW
+           WHEN (NEW.job_type = '{queue}' AND NEW.status = 'Done') EXECUTE FUNCTION {queue}();"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ backoff: 300ms, jitter: false }} }} }}
+  targets: {{ {target}: {{ kind: sql, queue: {queue}, role: {role}, statement: 'INSERT INTO {target} VALUES (1)' }} }}"
+    ))
+    .await;
+    let id = enqueue(&worker, &queue, &target, 0).await;
+    let job = worker.job(&id, |job| job["status"] == "Failed").await;
+    assert!(job["result"].to_string().contains("not now"), "{job}");
+    let sql = format!("DROP FUNCTION {queue} CASCADE");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let sql = format!("SELECT count(*) FROM {target}");
+    let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    worker.stop().await;
+    let sql = format!("DROP TABLE {target}; DROP ROLE {role}");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await
+        .unwrap();
 }

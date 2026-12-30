@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineConfig } from "vitepress";
 import release from "./release.json" with { type: "json" };
@@ -196,6 +196,17 @@ export default defineConfig({
     anchor: { slugify: githubSlug },
     theme: { light: "github-light", dark: "github-dark" },
     config(md) {
+      // the drawings of diagrams/build.mjs become part of the page (see theme/components/Diagram.vue)
+      const image = md.renderer.rules.image;
+      md.renderer.rules.image = (tokens, idx, options, env, self) => {
+        const token = tokens[idx];
+        const src = token.attrGet("src") ?? "";
+        if (/^\/diagrams\/[\w-]+\.svg$/.test(src)) {
+          const svg = readFileSync(join(import.meta.dirname, "../public", src), "utf8").trim();
+          return `<Diagram svg="${encodeURIComponent(svg)}" alt="${md.utils.escapeHtml(token.content)}" />`;
+        }
+        return image ? image(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options);
+      };
       // ```mermaid blocks render as diagrams in the browser (see theme/components/Mermaid.vue)
       const fence = md.renderer.rules.fence;
       md.renderer.rules.fence = (tokens, idx, options, env, self) => {
@@ -276,6 +287,7 @@ export default defineConfig({
             { text: "Overview", link: "/docs/worker" },
             { text: "Jobs and schedules", link: "/docs/worker-jobs" },
             { text: "Workflows", link: "/docs/worker-workflows" },
+            { text: "Files with user rights", link: "/docs/worker-user-storage" },
             { text: "Audit", link: "/docs/audit" },
             { text: "Worker UI", link: "/docs/worker-ui" },
             { text: "Running in production", link: "/docs/worker-deployment" },

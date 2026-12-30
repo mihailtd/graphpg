@@ -386,13 +386,29 @@ worker:
 
 | Connection | `$1` | `$2` |
 | :--- | :--- | :--- |
-| `s3` | the key | `get`, `put`, `delete`, `presign`, or `list` for each object found: a list only has those that are allowed |
+| `s3` | the key | `get` (also `import`), `put` (also `export` and `presign_put`), `delete`, `presign`, or `list` for each object found: a list only has those that are allowed |
 | `smtp` | the address of each recipient | `send` |
 | `http` | the whole address | `GET`, `POST`, … |
 
 - Give each user a folder without a table: `SELECT starts_with($1, current_setting('request.jwt.claims')::jsonb ->> 'sub' || '/')`.
 - To store a new file, add its row first, or allow `put` by folder.
 - Without `access`, a step with `run_as: user` cannot use the connection. Steps that run as the system do not ask.
+
+### Buckets with single sign-on
+
+The worker can do without keys for the storage. It signs in at your identity provider, as the user or with its own account, and trades the token for keys that work for one file and end after an hour. `user_bucket` gives each customer a bucket of their own:
+
+```yaml
+worker:
+  s3:
+    customers:
+      endpoint: https://s3.example.com
+      user_bucket: "SELECT 'files-' || (current_setting('request.jwt.claims')::jsonb ->> 'org')"
+      access: "SELECT $1 LIKE 'exports/%'"
+      sign_in: { … }
+```
+
+[Files with the rights of the user](worker-user-storage.md) shows the whole setup, which providers and storages work, and an example to run. Steps that run as the system use `bucket`, not `user_bucket`.
 
 ### What it does not do
 
@@ -441,7 +457,8 @@ A signal may come up to 7 days before the run waits for it. It reaches every run
 | `map` | reshapes data | `expression` | the value of the expression |
 | `graphql` | runs a query or mutation of graphpg or another GraphQL API | `query`, `variables`, `endpoint` (when `worker.graphql` has several) | `data` of the answer |
 | `http` | calls an HTTP API | `method` (`POST`), `url`, or `link` for an address that another step got; `connection` (in `worker.http`), `params`, `headers`, `body`, `response` (`auto`, `text`, `base64`), `timeout` (`30s`) | `{ status, body }` |
-| `s3` | works on a bucket of S3 or a compatible storage | `operation` (`get`, `put`, `delete`, `list`, `presign`), `key`, `connection`, `as` (`auto`, `text`, `base64`), `content` and `content_type` for `put`, `expires` (`15m`) for `presign` | `get`: `{ key, size, content_type, content }`; `list`: `{ objects, truncated }`, up to 10,000; `presign`: `{ key, url, expires_at }` |
+| `s3` | works on a bucket of S3 or a compatible storage | `operation` (`get`, `put`, `delete`, `list`, `presign` and `presign_put` for links, `export` and `import` for [rows](#export-and-import-rows)), `key`, `connection`, `as` (`auto`, `text`, `base64`), `content` and `content_type` for `put`, `expires` (`15m`) for links | `get`: `{ key, size, content_type, content }`; `list`: `{ objects, truncated }`, up to 10,000; `presign`, `presign_put`: `{ key, url, expires_at }`; `export`: `{ key, rows, size }`; `import`: `{ key, rows, affected }` |
+| `rust` | calls a [function of your own worker program](worker-jobs.md#functions-in-workflows) | `function`, `input` (the payload when missing) | what the function returns |
 | `email` | sends an email over SMTP | `to`, `subject`, `text`, `html`, `cc`, `reply_to`, `attachments` (a list of `{ name, content, type, base64 }`), `connection` | `{ message_id, recipients }` |
 | `sql` | runs a statement on the worker's database | `statement`, `params` (bound as `$1`, jsonb), `role`, `statement_timeout`, `rows` | `{ affected }`, or the list of rows with `rows: true` |
 | `enqueue` | adds a job for each item of a list | `target`, `payloads` | `{ jobs }` |
@@ -449,7 +466,11 @@ A signal may come up to 7 days before the run waits for it. It reaches every run
 | `delay` | continues later | `for` (`2h`), or `until`: a time | – |
 | `wait` | waits for a [signal](#order-branches-and-waiting) | `signal`: its name, `timeout` (`7d`, at most 366 days) | `{ outcome, payload }`: `received` or `timeout`, and what came with the signal |
 
-`from`, `expression`, `variables`, `params`, `body`, `payloads`, `condition`, `link`, `key`, `content`, `to`, `cc`, `reply_to`, `attachments`, `until`, `signal` and `when` are [jq](https://jqlang.org/manual/) expressions, run inside the worker by [jaq](https://github.com/01mf02/jaq). Their input is:
+`from`, `expression`, `variables`, `input`, `params`, `body`, `payloads`, `condition`, `link`, `key`, `content`, `to`, `cc`, `reply_to`, `attachments`, `until`, `signal` and `when` are [jq](https://jqlang.org/manual/) expressions, run inside the worker by [jaq](https://github.com/01mf02/jaq). Their input is:
+
+An expression that does not end, or that calls itself too often, fails its step with a message. The limit is 1,000,000 steps, or 200,000 if the expression defines functions with arguments. Every round of a loop and every call of your functions is a step.
+
+Memory is limited too: 256 MB for an expression, 64 MB for a single text or list, 8 MB for a text that `fromjson` reads, and 100,000 matches for a regular expression (`gsub`, `scan`, `match`). For larger data, [export and import rows](#export-and-import-rows), which streams them.
 
 ```json
 { "payload": {}, "steps": { "message": {}, "purchase": {} }, "job": { "id": "…", "workflow": "import_purchase", "attempt": 1 } }
@@ -472,6 +493,44 @@ A signal may come up to 7 days before the run waits for it. It reaches every run
             <p>Hello {{ payload.name }},</p>
             <ul>{% for line in steps.order.orderById.lines %}<li>{{ line.name }}</li>{% endfor %}</ul>
 ```
+
+## Export and import rows
+
+`export` stores the rows of a query in a file, and `import` puts the rows of a file into a table. The worker passes them on as they come, so files can be much larger than its memory. The format is CSV, JSON lines or Parquet, by the end of the key (`.csv`, `.jsonl`, `.parquet`) or by `format`.
+
+```yaml
+      steps:
+        - name: export
+          kind: s3
+          operation: export
+          key: '"exports/orders-" + .payload.month + ".parquet"'
+          query: "SELECT * FROM orders WHERE month = $1->>'month' ORDER BY id"
+          params: "{month: .payload.month}"
+        - name: import
+          kind: s3
+          operation: import
+          key: '"incoming/prices.csv"'
+          table: public.prices
+```
+
+- **All or nothing.** A file appears once it is complete. An import is one transaction with the result of the step, so its rows are stored once, also when the job is tried again.
+- **Give the queue enough time.** The `timeout` of a queue is `30s` by default. A transfer that takes longer is stopped and starts again from the beginning.
+- `query` can only read. With `run_as: user` it finds the rows that the user may see, and an import can only add rows that they may add.
+- `import` matches columns by name, and a column that the table does not have is an error. Columns that the file does not have get their default.
+- To change the rows on the way, or to update existing ones, use `statement` instead of `table`. It runs for each group of up to 1,000 rows, with a list of them as `$1` (jsonb) and `params` as `$2`:
+
+  ```sql
+  INSERT INTO prices (sku, price)
+  SELECT r->>'sku', (r->>'price')::numeric FROM jsonb_array_elements($1) AS r
+  ON CONFLICT (sku) DO UPDATE SET price = excluded.price
+  ```
+
+- **CSV** has the names of the columns in the first line. An empty field is `NULL`, also with quotes around it.
+- **Parquet** keeps whole numbers, `float`, `boolean`, dates, times and `bytea` as such, and has the rest as text. That includes `numeric`, to keep all digits: write `price::float8` in the query for a number. Files to import can be compressed with Snappy, Zstandard, gzip or LZ4, with row groups of up to 256 MB.
+- A row can have up to 20 MB in CSV and JSON lines. Compressed files such as `.csv.gz` are not read.
+- An export of more than 8 MB is sent in parts, and the worker removes them when it fails. If the worker itself crashes, they stay: let a lifecycle rule of the bucket delete incomplete uploads after a day.
+
+To let a person upload a file, give them the link of `presign_put`. Their browser sends the file with `PUT` straight to the storage. The link does not limit the size.
 
 ## Connections
 
@@ -572,7 +631,7 @@ All values but those of `json` are texts: use `tonumber` in a `map` step.
 
 ## What is stored
 
-The payload and the result of every step are in PostgreSQL, and everyone who may use the board can read them. They are deleted with the job ([retention](worker-configuration.md)); with `keep_outputs: false`, the results are deleted as soon as the run succeeds. Files read with `s3` (`get`), links made with `presign`, and `base64` answers of `GET` requests are not stored: a run that continues reads them again when it needs them. Errors in jobs and logs name the step and what went wrong. Their details, which can quote your data, are only stored with the step.
+The payload and the result of every step are in PostgreSQL, and everyone who may use the board can read them, unless you [encrypt them](worker-jobs.md#encrypted-payloads). They are deleted with the job ([retention](worker-configuration.md)); with `keep_outputs: false`, the results are deleted as soon as the run succeeds. Files read with `s3` (`get`), links made with `presign` and `presign_put`, and `base64` answers of `GET` requests are not stored: a run that continues reads them again when it needs them. Errors in jobs and logs name the step and what went wrong. Their details, which can quote your data, are only stored with the step.
 
 The job also has the role and the claims of the user whose request led to it. They are removed as soon as the job is done; only the user's ID stays, which is what the UI shows. A failed or cancelled job keeps them, so that it can be run again as that user, until `worker.users.max_age` (7 days) has passed.
 

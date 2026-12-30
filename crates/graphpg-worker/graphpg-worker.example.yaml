@@ -13,7 +13,6 @@ worker:
   shutdown_grace: 30s
   heartbeat_interval: 15s
   missed_heartbeats: 4
-  batch_size: 20
   poll_interval: 1s
   unknown_target: snooze        # snooze (rolling-deploy safe) | abort
   unknown_target_snooze: 15s

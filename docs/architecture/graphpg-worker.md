@@ -268,7 +268,7 @@ Because `apalis-board` displays queued payloads and failure messages to ops engi
 
 ### Non-Goals
 
-- **No embedded user-authored JS/WASM/Python scripts inside `graphpg-worker`.** Domain logic lives in SQL functions or downstream HTTP services, preserving GraphPG's determinism and auditability ([Extending graphpg](../extending.md)).
+- **No embedded user-authored JS/WASM/Python scripts inside `graphpg-worker`.** Domain logic lives in SQL functions, downstream HTTP services, or Rust functions compiled into a worker of your own, preserving GraphPG's determinism and auditability ([Extending graphpg](../extending.md)).
 - **No tenant-facing multi-tenant RBAC inside `apalis-board`.** Tenant-facing workflow runs (e.g. a clinic viewing its own patient follow-ups) belong in the application UI backed by GraphPG's PostgreSQL RLS.
 
 ### Status & Next Steps

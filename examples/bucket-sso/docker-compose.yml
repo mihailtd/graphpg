@@ -1,0 +1,77 @@
+# People of two companies, each company with a bucket of its own, and ZITADEL as the identity provider.
+#   ./setup-zitadel.py > .env      see README.md
+#   docker compose up
+# API: http://localhost:4000/graphiql   Worker UI: http://localhost:8081   S3: http://localhost:8333
+#
+# All share one network address. So the worker reaches the storage at `localhost`, the only place
+# where it may send a token without encryption, and its links work in your browser.
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    ports: ["127.0.0.1:4000:4000", "127.0.0.1:8081:8081", "127.0.0.1:8333:8333"]
+
+  graphpg:
+    image: ghcr.io/mihailtd/graphpg:${GRAPHPG_VERSION:-latest}
+    command: ["--mode", "dev"]
+    network_mode: "service:db"
+    depends_on:
+      db: { condition: service_healthy }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    volumes:
+      - ./graphpg.yaml:/app/graphpg.yaml:ro
+
+  worker:
+    image: ghcr.io/mihailtd/graphpg-worker:${GRAPHPG_VERSION:-latest}
+    command: ["--mode", "dev"]
+    network_mode: "service:db"
+    depends_on:
+      db: { condition: service_healthy }
+      buckets: { condition: service_completed_successfully }
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+      S3_URL: http://localhost:8333
+    volumes:
+      - ./graphpg-worker.yaml:/app/graphpg-worker.yaml:ro
+
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    network_mode: "service:db"
+    env_file: .env
+    environment:
+      # An administrator. Without one, SeaweedFS lets everybody in
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: only-for-this-example
+    volumes:
+      - ./iam.json:/iam.json:ro
+    entrypoint: ["/bin/sh", "-c"]
+    # Fills in the values of .env
+    command:
+      - |
+        eval "cat <<END
+        $$(cat /iam.json)
+        END" > /tmp/iam.json
+        exec weed server -ip=127.0.0.1 -ip.bind=0.0.0.0 -dir=/data -s3 -s3.iam.config=/tmp/iam.json
+
+  buckets:
+    image: chrislusf/seaweedfs:4.59
+    network_mode: "service:db"
+    depends_on: [storage]
+    env_file: .env
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        for org in $$ACME_ORG $$GLOBEX_ORG; do
+          until echo "s3.bucket.create -name files-$$org" | weed shell -master=127.0.0.1:9333 | tee /dev/stderr | grep -q files-$$org; do sleep 1; done
+        done

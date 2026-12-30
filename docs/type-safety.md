@@ -6,17 +6,7 @@ It matters most when a coding agent makes the change. Asked to "rename this ever
 
 ## The chain
 
-```mermaid
-flowchart LR
-  A["Migration<br/>(SQL or Drizzle)"] --> B["PostgreSQL<br/>catalog"]
-  B -->|"dev mode reload"| C["graphpg"]
-  C --> D["schema.graphql"]
-  C --> E["openapi.json"]
-  D -->|"GraphQL Code Generator"| F["Typed documents"]
-  E -->|"openapi-typescript"| G["paths types"]
-  F --> H["tsc / editor"]
-  G --> H
-```
+![Your migration changes PostgreSQL. graphpg reads its catalog and writes the contract, generators make types from it, and the type checker shows what broke](../packages/website/src/public/diagrams/type-chain.svg)
 
 1. **The schema is SQL.** Write it by hand or with a migration tool such as Drizzle; graphpg reads the catalog, not the tool.
 2. **graphpg writes the contract.** In dev mode it watches DDL and rewrites the files named under `export:` after every change (`watch.export`, on by default).

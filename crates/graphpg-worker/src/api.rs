@@ -8,6 +8,7 @@ use crate::config::{
     WorkerConfig, WorkflowDefinition,
 };
 use crate::db::{self, quote_ident};
+use crate::sealing::{self, Sealer};
 use crate::store::{self, schedule_name};
 use crate::telemetry;
 use crate::{editor, schedules};
@@ -314,6 +315,7 @@ pub async fn overview(
                 TargetConfig::Http { .. } => "http",
                 TargetConfig::Sql { .. } => "sql",
                 TargetConfig::Workflow(_) => "workflow",
+                TargetConfig::Rust { .. } => "rust",
             }),
             queue: Some(target.queue().to_string()),
             paused: paused_targets.remove(name),
@@ -386,7 +388,8 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
             .collect(),
         payload: with_payload
             .then(|| envelope.get_mut("payload").map(Value::take))
-            .flatten(),
+            .flatten()
+            .map(sealing::shown),
         result,
         version: None,
         steps: None,
@@ -477,7 +480,7 @@ pub async fn job_by_id(
             name: row.get("step"),
             status: row.get("status"),
             attempts: row.get("attempts"),
-            output: row.get("output"),
+            output: row.get::<Option<Value>, _>("output").map(sealing::shown),
             error: row.get("error"),
             started_at: row.get("started_at"),
             finished_at: row.get("finished_at"),
@@ -561,6 +564,7 @@ fn step_overview(step: &StepConfig, config: &WorkerConfig) -> StepOverview {
                 operation.as_str().unwrap_or_default()
             ))
         }
+        StepAction::Rust { function, .. } => Some(function.clone()),
         StepAction::Delay { duration, .. } => duration.map(|duration| duration.to_string()),
         StepAction::Wait { timeout, .. } => Some(format!("up to {timeout}")),
     };
@@ -718,7 +722,7 @@ pub async fn run_workflow(
         &config.worker.schema,
         &workflow.queue,
         name,
-        &payload,
+        &Sealer::of(config).seal(&payload),
         Utc::now(),
         key,
         0,

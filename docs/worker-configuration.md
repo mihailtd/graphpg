@@ -13,7 +13,6 @@ worker:
   shutdown_grace: 30s
   heartbeat_interval: 15s
   missed_heartbeats: 4
-  batch_size: 20
   poll_interval: 1s
   unknown_target: snooze        # snooze (rolling-deploy safe) | abort
   unknown_target_snooze: 15s
@@ -30,7 +29,6 @@ worker:
       concurrency: 4            # default: 4
       timeout: 30s              # per-attempt timeout (default: 30s)
       max_attempts: 10          # optional override for retry.max_attempts
-      batch_size: 20            # optional override for worker.batch_size
       retry:
         max_attempts: 10
         backoff: 10s
@@ -56,6 +54,9 @@ worker:
       statement: "SELECT app.run_job($1)"
       statement_timeout: 15s    # optional SET LOCAL statement_timeout
       pass_payload: true        # binds payload as $1 (jsonb)
+    <rust_target>:              # a function of your own worker program: see Jobs written in Rust
+      kind: rust
+      queue: <queue>
     <workflow>:                 # see Workflows
       kind: workflow
       queue: <queue>
@@ -67,10 +68,14 @@ worker:
       on_change: { table: orders, operations: [insert, update], columns: [status] }     # optional: runs when rows change
       steps:
         - name: <step>          # letters, digits and _
-          kind: map             # parse | map | graphql | http | s3 | email | sql | enqueue | if | delay | wait
+          kind: map             # parse | map | graphql | http | s3 | email | sql | rust | enqueue | if | delay | wait
           needs: [<step>]       # optional: the step above when missing
           when: .payload.ready  # optional
           expression: .payload
+
+  encryption:                   # optional: see Encrypted payloads
+    keys: ["${WORKER_KEY}"]     # 32 bytes in base64 each; the first encrypts, all decrypt
+    seal: true                  # false only decrypts, to turn encryption off
 
   changes:                      # what on_change says about the origin of a change: see audit.md
     context: { user: user, role: role, login: login, requestId: request_id, traceId: trace_id, transactionId: transaction_id }
@@ -98,6 +103,12 @@ worker:
       access_key_id: ${S3_KEY}
       secret_access_key: ${S3_SECRET}
       path_style: true          # false for bucket.endpoint/key
+      # user_bucket: "SELECT …"   # the bucket of the user, for steps with run_as: user
+      # sign_in:                  # instead of keys, see worker-user-storage.md
+      #   url: https://s3.example.com
+      #   role_arn: arn:aws:iam::000000000000:role/files
+      #   oauth: { token_url: …, client_id: …, client_secret: …, scope: openid }
+      #   as_user: { client_id: …, client_secret: …, scope: openid }   # a token of the user, for run_as: user
 
   schedules:
     <name>:

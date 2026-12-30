@@ -39,7 +39,7 @@ curl -X POST localhost:4000/rest/documents/search/hybrid -H 'content-type: appli
      -d '{"query": "refund policy", "vector": [0.012, -0.034, ...], "first": 5}'
 ```
 
-![Hybrid search: a lexical and a vector ranking, fused by reciprocal rank in one statement](../packages/website/src/public/diagrams/search-vectors.webp)
+![Hybrid search: a lexical and a vector ranking, fused by reciprocal rank in one statement](../packages/website/src/public/diagrams/search-vectors.svg)
 
 - **Hybrid search** takes each ranking's best candidates and fuses them by reciprocal rank (`lexicalWeight`, `vectorWeight`, `rrfK`), in one SQL statement. The `filter` and `condition` scope the candidates before they are ranked, and Row-Level Security applies as for any read.
 - **graphpg does not compute embeddings.** The caller embeds the query with the model that embedded the rows and passes the `vector`. An agent cannot produce a vector itself, so for an agent's tool either embed in your tool code, or expose a function: a `STABLE` SQL function that embeds in the database (an extension such as pgai) and searches becomes a query field like any other.

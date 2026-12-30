@@ -1,0 +1,15 @@
+- **graphpg-worker: fixes, encrypted payloads and jobs in Rust.**
+  - **Fixed: jobs that took longer than the `timeout` of their queue stayed `Running` for ever.** They are tried again now, and end as dead jobs when no attempts are left. SQL statements of such jobs are stopped in PostgreSQL too.
+  - **Fixed: a worker took more jobs than it could run**, so they waited although other workers were free, and urgent jobs came after them. A worker now takes jobs only for its free slots, and leaves a part of a small burst to others. `batch_size` is not needed any more; it still limits how many a worker takes at once.
+  - **Fixed: a job that a worker took while it stopped waited a minute** for the next worker.
+  - **Faster:** results are stored in the background, many at once, while the worker takes the next jobs.
+  - **`kind: sql` jobs change the database once:** the statement and the end of the job are one transaction.
+  - **[Encrypted payloads](docs/worker-jobs.md#encrypted-payloads):** `worker.encryption` encrypts the payloads of jobs and the results of workflow steps in the database. Keys can be replaced without downtime.
+  - **[Jobs in Rust](docs/worker-jobs.md#kind-rust):** with the crate as a library, `kind: rust` targets run functions of your own program.
+  - **[Export and import rows](docs/worker-workflows.md#export-and-import-rows):** `s3` steps store the rows of a query as CSV, JSON lines or Parquet, and load such files into tables, however large they are. `presign_put` makes links to upload a file.
+  - **[Files with the rights of the user](docs/worker-user-storage.md):** the worker can do without storage keys. It exchanges its token for one of the user at your identity provider, and trades that for keys that work for one file. Each customer can have a bucket (`user_bucket`). With an [example](examples/bucket-sso) to run.
+  - **Fixed: a very long jq expression could end the whole worker**, such as a text with thousands of line breaks. Such expressions work now, and those with more than 20,000 parts are refused with a message.
+  - **Fixed: a jq expression without an end could end the worker or hold it for ever**, such as a function that calls itself. The step fails with a message now. An expression may take 1,000,000 steps (loops and calls), or 200,000 if it defines functions with arguments, and work on values nested up to 1,000 deep.
+  - **Fixed: a jq expression could take all memory of the computer**, for example by doubling a text in a loop. An expression may use 256 MB, a single text or list 64 MB, and a regular expression may match 100,000 times. More than that fails the step with a message.
+  - **[Rust functions in workflows](docs/worker-jobs.md#functions-in-workflows):** `kind: rust` steps call functions of your own worker program.
+  - A [benchmark](benchmarks/worker/README.md) of the worker, and a [comparison with River](docs/comparison.md#compared-with-river).

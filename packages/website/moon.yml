@@ -10,6 +10,7 @@ fileGroups:
     - "!src/.vitepress/release.json"
     - "!src/.vitepress/cache/**/*"
     - "!src/.vitepress/dist/**/*"
+    - diagrams/**/*
     - sync.mjs
     - seo.mjs
     - package.json
@@ -35,6 +36,7 @@ tasks:
     command: pnpm exec biome lint --no-errors-on-unmatched
     inputs:
       - "@globs(sources)"
+      - "!src/public/**/*.webp" # biome fails on a deleted file, which the commit hook passes to it
       - /biome.json
     options:
       affectedFiles: true
@@ -42,6 +44,7 @@ tasks:
     command: pnpm exec biome format --no-errors-on-unmatched
     inputs:
       - "@globs(sources)"
+      - "!src/public/**/*.webp" # biome fails on a deleted file, which the commit hook passes to it
       - /biome.json
     options:
       affectedFiles: true

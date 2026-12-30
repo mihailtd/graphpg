@@ -13,6 +13,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
+#[global_allocator]
+static ALLOCATOR: graphpg_worker::memory::Counted = graphpg_worker::memory::Counted;
+
 #[derive(Parser)]
 #[command(
     name = "graphpg-worker",

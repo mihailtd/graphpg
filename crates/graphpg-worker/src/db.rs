@@ -7,7 +7,7 @@ use apalis_postgres::PostgresStorage;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
+use sqlx::{AssertSqlSafe, PgConnection, PgExecutor, PgPool, Row};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use thiserror::Error;
@@ -1195,7 +1195,7 @@ pub async fn enqueue_job_with_mode(
 /// Enqueues a job through the SQL façade with an explicit [`JobKeyMode`] and dynamic pause flags.
 #[allow(clippy::too_many_arguments)]
 pub async fn enqueue_job_with_flags(
-    pool: &PgPool,
+    executor: impl PgExecutor<'_>,
     schema: &str,
     queue: &str,
     target: &str,
@@ -1222,7 +1222,7 @@ pub async fn enqueue_job_with_flags(
         .bind(max_attempts)
         .bind(mode.as_str())
         .bind(flags_vec)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await
 }
 
@@ -1619,6 +1619,22 @@ pub async fn record_schedule_slot(
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Marks a job as done in the transaction of its work. False if it is done already, by another
+/// worker that took this one for dead: then the work must not count again.
+pub async fn finish_job(tx: &mut PgConnection, id: &str) -> Result<bool, sqlx::Error> {
+    // The work may have had the role of its target
+    sqlx::query("RESET ROLE").execute(&mut *tx).await?;
+    let done = sqlx::query(
+        "UPDATE apalis.jobs
+         SET status = 'Done', attempts = attempts + 1, done_at = now(), last_result = '{\"Ok\": null}'
+         WHERE id = $1 AND status <> 'Done'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 pub async fn cleanup_jobs(

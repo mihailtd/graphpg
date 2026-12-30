@@ -195,6 +195,11 @@ export const seo = {
     description:
       "Keep who changed which row, in which request, in a separate PostgreSQL database, and move old changes to Parquet files in S3. With an example to run.",
   },
+  "docs/worker-user-storage.md": {
+    title: "S3 access with the user's own token",
+    description:
+      "Exchange OAuth tokens for temporary S3 keys limited to one file: a bucket for each customer with ZITADEL, SeaweedFS and PostgreSQL Row-Level Security.",
+  },
   "docs/worker-ui.md": {
     title: "Worker UI: jobs, workflows, logs and single sign-on",
     description:

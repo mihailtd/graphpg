@@ -13,16 +13,19 @@
 //! can hold data of the run and are only stored with the step.
 
 use crate::config::{
-    below, connection, ContentKind, GraphqlEndpoint, HttpMethod, QueueConfig, RunAs, S3Operation,
-    StepAction, StepConfig, WorkerConfig, WorkflowDefinition,
+    below, connection, ContentKind, FileFormat, GraphqlEndpoint, HttpMethod, QueueConfig, RunAs,
+    S3Operation, StepAction, StepConfig, WorkerConfig, WorkflowDefinition,
 };
 use crate::db::{self, quote_ident, JobKeyMode, NewJob};
 use crate::executor::ExecutionError;
+use crate::jobs::{self, Handlers};
 use crate::jq::Program;
 use crate::redirects::{self, Follow};
+use crate::s3::Store;
+use crate::sealing::Sealer;
 use crate::session::Session;
 use crate::store::{self, Received};
-use crate::{mail, parse, s3, telemetry};
+use crate::{mail, parse, s3, telemetry, transfer};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -64,9 +67,9 @@ const RETRYABLE_CODES: [&str; 8] = [
 
 #[derive(Debug)]
 pub(crate) struct StepError {
-    retry: bool,
+    pub(crate) retry: bool,
     summary: String,
-    details: String,
+    pub(crate) details: String,
 }
 
 impl StepError {
@@ -91,6 +94,8 @@ impl std::fmt::Display for StepError {
         write!(f, "{}: {}", self.summary, self.details)
     }
 }
+
+impl std::error::Error for StepError {}
 
 impl From<sqlx::Error> for StepError {
     fn from(err: sqlx::Error) -> Self {
@@ -262,7 +267,12 @@ impl Step {
             StepAction::S3 { .. } => Inputs::S3 {
                 key: self.text("key", context)?,
                 content: self.eval("content", context)?,
+                params: self.eval("params", context)?,
             },
+            StepAction::Rust { .. } => Inputs::One(Some(match self.eval("input", context)? {
+                Some(input) => input,
+                None => context["payload"].clone(),
+            })),
             StepAction::Delay { duration, .. } => {
                 Inputs::Until(match (duration, self.eval("until", context)?) {
                     (Some(duration), _) => Utc::now() + duration.0,
@@ -289,6 +299,7 @@ enum Inputs {
     S3 {
         key: String,
         content: Option<Value>,
+        params: Option<Value>,
     },
     Until(DateTime<Utc>),
     Signal(String),
@@ -421,6 +432,7 @@ impl Found {
 struct Run<'a> {
     workflow: &'a Workflow,
     job_id: &'a str,
+    attempt: usize,
     /// The user whose request led to it.
     session: Option<&'a Session>,
     /// Results that cost nothing to make again: stored with the next write.
@@ -468,16 +480,20 @@ pub struct Workflows {
     config: Arc<WorkerConfig>,
     /// By name and version.
     compiled: SyncMutex<Compiled>,
+    sealer: Sealer,
+    handlers: Handlers,
 }
 
 impl Workflows {
-    pub fn new(pool: PgPool, config: &WorkerConfig) -> Self {
+    pub fn new(pool: PgPool, config: &WorkerConfig, handlers: Handlers) -> Self {
         Self {
+            handlers,
             pool,
             schema: config.worker.schema.clone(),
             http: redirects::client(Follow::SameServer),
             anywhere: redirects::client(Follow::Anywhere),
             config: Arc::new(config.clone()),
+            sealer: Sealer::of(config),
             compiled: SyncMutex::default(),
         }
     }
@@ -569,9 +585,16 @@ impl Workflows {
             .start(name, job_id, found.version)
             .await
             .map_err(state_error)?;
+        for before in stored.values_mut() {
+            before.output = self
+                .sealer
+                .open(before.output.take())
+                .map_err(|err| ExecutionError::Retryable(err.into()))?;
+        }
         let run = Run {
             workflow,
             job_id,
+            attempt,
             session,
             unsaved: SyncMutex::default(),
             saving: Mutex::default(),
@@ -863,21 +886,8 @@ impl Workflows {
                     };
                     json!({ "affected": result.rows_affected() })
                 };
-                let output = storable(output)?;
-                if user.is_some() {
-                    // Triggers put off to the commit would have the rights of the worker
-                    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                if role.is_some() || user.is_some() {
-                    sqlx::query("SET LOCAL ROLE NONE").execute(&mut *tx).await?;
-                }
-                row.finish("done", Some(output.clone()));
-                self.save(&mut *tx, job_id, std::slice::from_ref(row))
-                    .await?;
-                tx.commit().await?;
-                return Ok(Outcome::Done(output));
+                let rights = role.is_some() || user.is_some();
+                return self.commit(tx, job_id, row, output, user, rights).await;
             }
             (StepAction::Enqueue { target, .. }, Inputs::One(payloads)) => {
                 self.enqueue(job_id, &step.name, target, payloads, user)
@@ -906,9 +916,17 @@ impl Workflows {
                     r#as,
                     content_type,
                     expires,
+                    format,
+                    query,
+                    table,
+                    statement,
                     ..
                 },
-                Inputs::S3 { key, content },
+                Inputs::S3 {
+                    key,
+                    content,
+                    params,
+                },
             ) => {
                 let bucket = connection(&self.config.worker.s3, "s3", name.as_deref())
                     .map_err(|err| StepError::abort(err, ""))?;
@@ -917,18 +935,68 @@ impl Workflows {
                 if let Some(user) = user {
                     // Of a list, what it has is checked
                     let things = if listing { vec![] } else { vec![key.as_str()] };
-                    let name = operation.name();
+                    let name = operation.access();
                     user.check(&self.pool, access, name, &things).await?;
                 }
-                let operation = s3::Operation {
-                    operation: *operation,
-                    key: &key,
-                    content,
-                    kind: *r#as,
-                    content_type: content_type.as_deref(),
-                    expires: expires.map(|e| e.0),
+                let own = match (user, &bucket.user_bucket) {
+                    (Some(user), Some(query)) => Some(user.value(&self.pool, query).await?),
+                    _ => None,
                 };
-                let mut output = s3::run(&self.http, bucket, operation).await?;
+                let store = Store::open(
+                    &self.http,
+                    bucket,
+                    own.as_deref(),
+                    user.map(|user| user.user.as_str()),
+                    *operation,
+                    &key,
+                    expires.map(|e| e.0),
+                )
+                .await?;
+                let format = || {
+                    format.or_else(|| FileFormat::of(&key)).ok_or_else(|| {
+                        let message =
+                            "set `format`: the key does not end in .csv, .jsonl or .parquet";
+                        StepError::abort(message, &key)
+                    })
+                };
+                if *operation == S3Operation::Import {
+                    let into = match (table, statement) {
+                        (Some(table), _) => transfer::Destination::Table(table),
+                        (_, Some(statement)) => transfer::Destination::Statement(statement, params),
+                        _ => return Err(StepError::abort("set `table` or `statement`", "")),
+                    };
+                    // The result is stored with the rows: a file is not imported twice
+                    let format = format()?;
+                    let mut tx = self.pool.begin().await?;
+                    db::set_origin(&mut tx).await?;
+                    if let Some(user) = user {
+                        user.apply(&mut tx).await?;
+                    }
+                    let import = transfer::import(&mut tx, &store, &key, format, into);
+                    let output = import.await?;
+                    let rights = user.is_some();
+                    return self.commit(tx, job_id, row, output, user, rights).await;
+                }
+                let mut output = if let (S3Operation::Export, Some(query)) = (operation, query) {
+                    let export = transfer::Export {
+                        key: &key,
+                        query,
+                        params,
+                        format: format()?,
+                        content_type: content_type.as_deref(),
+                    };
+                    transfer::export(&self.pool, user, &store, export).await?
+                } else {
+                    let operation = s3::Operation {
+                        operation: *operation,
+                        key: &key,
+                        content,
+                        kind: *r#as,
+                        content_type: content_type.as_deref(),
+                        expires: expires.map(|e| e.0),
+                    };
+                    s3::run(&store, operation).await?
+                };
                 if let (Some(user), Some(access), true) = (user, access, listing) {
                     if let Some(objects) = output["objects"].as_array_mut() {
                         let keys: Vec<&str> =
@@ -939,6 +1007,25 @@ impl Workflows {
                     }
                 }
                 output
+            }
+            (StepAction::Rust { function, .. }, Inputs::One(input)) => {
+                let of = jobs::Run {
+                    job_id: job_id.to_string(),
+                    step: Some(step.name.clone()),
+                    attempt: run.attempt,
+                    pool: self.pool.clone(),
+                };
+                let input = input.unwrap_or_default();
+                match self.handlers.run_step(function, input, of).await {
+                    Ok(output) => output,
+                    Err(ExecutionError::Snooze { delay, .. }) => {
+                        let delay = chrono::Duration::from_std(delay)
+                            .unwrap_or(chrono::Duration::days(366));
+                        return Ok(Outcome::Waiting(Utc::now() + delay));
+                    }
+                    Err(ExecutionError::Abort(err)) => return Err(StepError::abort(err, "")),
+                    Err(err) => return Err(StepError::retry(err.to_string(), "")),
+                }
             }
             _ => return Err(StepError::abort("the step has the wrong inputs", "")),
         };
@@ -1004,7 +1091,11 @@ impl Workflows {
         let (pool, schema) = (&self.pool, &self.schema);
         let output = match store::wait(pool, schema, run.job_id, &row.step, key, timeout).await? {
             Received::Waiting(until) => return Ok(Outcome::Waiting(until)),
-            Received::Signal(payload) => json!({ "outcome": "received", "payload": payload }),
+            Received::Signal(payload) => {
+                let opened = self.sealer.open(payload);
+                let payload = opened.map_err(|err| StepError::retry(err, ""))?;
+                json!({ "outcome": "received", "payload": payload })
+            }
             Received::Timeout => json!({ "outcome": "timeout", "payload": null }),
         };
         let output = storable(output)?;
@@ -1056,6 +1147,32 @@ impl Workflows {
         Ok((stored, replayed))
     }
 
+    async fn commit(
+        &self,
+        mut tx: sqlx::Transaction<'_, Postgres>,
+        job_id: &str,
+        row: &mut StepRow,
+        output: Value,
+        user: Option<&Session>,
+        other_rights: bool,
+    ) -> Result<Outcome, StepError> {
+        let output = storable(output)?;
+        if user.is_some() {
+            // Triggers put off to the commit would have the rights of the worker
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut *tx)
+                .await?;
+        }
+        if other_rights {
+            sqlx::query("SET LOCAL ROLE NONE").execute(&mut *tx).await?;
+        }
+        row.finish("done", Some(output.clone()));
+        self.save(&mut *tx, job_id, std::slice::from_ref(row))
+            .await?;
+        tx.commit().await?;
+        Ok(Outcome::Done(output))
+    }
+
     async fn save<'e>(
         &self,
         connection: impl Executor<'e, Database = Postgres>,
@@ -1065,6 +1182,13 @@ impl Workflows {
         if rows.is_empty() {
             return Ok(());
         }
+        let rows: Vec<StepRow> = rows
+            .iter()
+            .map(|row| StepRow {
+                output: row.output.as_ref().map(|output| self.sealer.seal(output)),
+                ..row.clone()
+            })
+            .collect();
         // A step can be in `rows` twice, as running and as failed: only the last counts
         let sql = format!(
             "INSERT INTO {}.workflow_steps AS s
@@ -1319,7 +1443,7 @@ impl Workflows {
             .map(|(payload, key)| NewJob {
                 queue,
                 target,
-                payload,
+                payload: self.sealer.seal(&payload),
                 run_at,
                 idempotency_key: Some(key),
                 priority: 0,
@@ -1384,30 +1508,39 @@ pub(crate) fn status_error(who: &str, status: StatusCode, body: &Value) -> StepE
     }
 }
 
-/// The answer, with a body of at most `limit`.
-pub(crate) async fn send(
+/// The beginning of the answer.
+pub(crate) async fn start(
     request: reqwest::RequestBuilder,
-    limit: usize,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>), StepError> {
-    let failed = |err: reqwest::Error| {
-        // A link can be a secret by itself
-        let err = err.without_url();
-        if err.is_builder() {
-            StepError::abort("the request is not valid", err)
-        } else {
-            StepError::retry("the request failed", err)
-        }
-    };
-    let mut response = request.send().await.map_err(failed)?;
-    let (status, headers) = (response.status(), std::mem::take(response.headers_mut()));
-    if let Some(to) = redirects::target(status, response.url(), &headers) {
+) -> Result<reqwest::Response, StepError> {
+    let response = request.send().await.map_err(not_sent)?;
+    if let Some(to) = redirects::target(response.status(), response.url(), response.headers()) {
         return Err(StepError::abort(
             format!("the server sends the request on to {to}, where the worker does not follow: use that address if it is right"),
             "",
         ));
     }
+    Ok(response)
+}
+
+fn not_sent(err: reqwest::Error) -> StepError {
+    // A link can be a secret by itself
+    let err = err.without_url();
+    if err.is_builder() {
+        StepError::abort("the request is not valid", err)
+    } else {
+        StepError::retry("the request failed", err)
+    }
+}
+
+/// The answer, with a body of at most `limit`.
+pub(crate) async fn send(
+    request: reqwest::RequestBuilder,
+    limit: usize,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), StepError> {
+    let mut response = start(request).await?;
+    let (status, headers) = (response.status(), std::mem::take(response.headers_mut()));
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+    while let Some(chunk) = response.chunk().await.map_err(not_sent)? {
         if body.len() + chunk.len() > limit {
             let limit = limit / 1024 / 1024;
             return Err(StepError::abort(

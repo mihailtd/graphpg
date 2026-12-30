@@ -27,6 +27,7 @@ uuid = { version = "1.16", features = ["v7", "serde"] }
 hmac = "0.13"
 sha2 = "0.11"
 base64 = "0.23"
+crypto_secretbox = "0.1.1"
 getrandom = "0.3"
 clap = { version = "4.5", features = ["derive"] }
 dotenvy = "0.15"
@@ -35,12 +36,20 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures = "0.3"
+stacker = "0.1"
 jaq-core = "3"
 jaq-std = "3"
+regex-bites = "0.1"
 csv = "1"
 quick-xml = "0.43"
 jaq-json = { version = "2", features = ["sync"] }
 rusty-s3 = "0.12"
+parquet = { version = "60", default-features = false, features = ["arrow", "async", "snap", "zstd", "flate2-rust_backend", "lz4"] }
+arrow-array = { version = "60", features = ["chrono-tz"] }
+arrow-schema = "60"
+arrow-cast = "60"
+arrow-json = "60"
+bytes = "1"
 minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "fuel", "json"] }
 lettre = { version = "0.11.27", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
 

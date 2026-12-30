@@ -9,6 +9,7 @@ use crate::executor::{JobEnvelope, PauseCache};
 use crate::login::{CallbackQuery, Login, PasswordError};
 use crate::logs;
 use crate::metrics::WorkerMetrics;
+use crate::sealing::Sealer;
 use crate::store;
 use apalis_board::axum::framework::{ApiBuilder, RegisterRoute};
 use apalis_board::axum::sse::TracingBroadcaster;
@@ -536,7 +537,8 @@ async fn signal_handler(
     State(deps): State<ServerDeps>,
     Json(body): Json<SignalBody>,
 ) -> Response {
-    let runs = store::signal(&deps.pool, &deps.schema, &key, &body.payload).await;
+    let payload = Sealer::of(&deps.config).seal(&body.payload);
+    let runs = store::signal(&deps.pool, &deps.schema, &key, &payload).await;
     json_or_error(runs.map(|runs| json!({ "runs": runs })))
 }
 
