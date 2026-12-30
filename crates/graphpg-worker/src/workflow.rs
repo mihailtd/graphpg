@@ -13,12 +13,14 @@
 //! can hold data of the run and are only stored with the step.
 
 use crate::config::{
-    below, connection, ContentKind, GraphqlEndpoint, HttpMethod, QueueConfig, StepAction,
-    StepConfig, WorkerConfig, WorkflowDefinition,
+    below, connection, ContentKind, GraphqlEndpoint, HttpMethod, QueueConfig, RunAs, S3Operation,
+    StepAction, StepConfig, WorkerConfig, WorkflowDefinition,
 };
 use crate::db::{self, quote_ident, JobKeyMode, NewJob};
 use crate::executor::ExecutionError;
 use crate::jq::Program;
+use crate::redirects::{self, Follow};
+use crate::session::Session;
 use crate::store::{self, Received};
 use crate::{mail, parse, s3, telemetry};
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -26,7 +28,7 @@ use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{redirect, StatusCode, Url};
+use reqwest::{StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sqlx::{AssertSqlSafe, Executor, PgPool, Postgres, Row};
@@ -419,6 +421,8 @@ impl Found {
 struct Run<'a> {
     workflow: &'a Workflow,
     job_id: &'a str,
+    /// The user whose request led to it.
+    session: Option<&'a Session>,
     /// Results that cost nothing to make again: stored with the next write.
     unsaved: SyncMutex<Vec<StepRow>>,
     /// One step stores at a time. Only steps may wait for it: `run` does not poll them while it
@@ -457,33 +461,22 @@ type Compiled = HashMap<(String, Option<i32>), Arc<Workflow>>;
 pub struct Workflows {
     pool: PgPool,
     schema: String,
+    /// Stays on the server it was sent to, along with what is secret in the request.
     http: reqwest::Client,
-    /// Stays on the server it was sent to, along with the headers of the connection.
-    connected: reqwest::Client,
+    /// Follows a redirect to any server.
+    anywhere: reqwest::Client,
     config: Arc<WorkerConfig>,
     /// By name and version.
     compiled: SyncMutex<Compiled>,
 }
 
 impl Workflows {
-    pub fn new(pool: PgPool, http: reqwest::Client, config: &WorkerConfig) -> Self {
-        let same_server = redirect::Policy::custom(|attempt| {
-            let first = attempt.previous().first().map(Url::origin);
-            if attempt.previous().len() < 10 && first == Some(attempt.url().origin()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        });
+    pub fn new(pool: PgPool, config: &WorkerConfig) -> Self {
         Self {
             pool,
             schema: config.worker.schema.clone(),
-            http,
-            connected: reqwest::Client::builder()
-                .user_agent(concat!("graphpg-worker/", env!("CARGO_PKG_VERSION")))
-                .redirect(same_server)
-                .build()
-                .expect("reqwest HTTP client"),
+            http: redirects::client(Follow::SameServer),
+            anywhere: redirects::client(Follow::Anywhere),
             config: Arc::new(config.clone()),
             compiled: SyncMutex::default(),
         }
@@ -563,6 +556,7 @@ impl Workflows {
         job_id: &str,
         attempt: usize,
         payload: &Value,
+        session: Option<&Session>,
     ) -> Result<(), ExecutionError> {
         let workflow = &*found.workflow;
         let payload = workflow
@@ -578,6 +572,7 @@ impl Workflows {
         let run = Run {
             workflow,
             job_id,
+            session,
             unsaved: SyncMutex::default(),
             saving: Mutex::default(),
         };
@@ -795,6 +790,15 @@ impl Workflows {
             Some(input) => input,
         };
 
+        let definition = &run.workflow.definition;
+        let run_as = definition.steps[position].run_as;
+        let user = match run_as.unwrap_or(definition.run_as) {
+            RunAs::System => None,
+            RunAs::User => {
+                let max_age = self.config.worker.users.max_age.0;
+                Some(Session::usable(run.session, max_age)?)
+            }
+        };
         self.save_with(run, row.clone()).await?;
         let output = match (&step.action, input) {
             (
@@ -806,11 +810,13 @@ impl Workflows {
                 let endpoints = &self.config.worker.graphql;
                 let endpoint = connection(endpoints, "graphql", endpoint.as_deref())
                     .map_err(|err| StepError::abort(err, ""))?;
-                self.graphql(endpoint, query, variables).await?
+                self.graphql(endpoint, query, variables, user.is_some())
+                    .await?
             }
             (StepAction::Http { .. }, Inputs::Http { link, params, body }) => {
                 let key = format!("{job_id}:{}", step.name);
-                self.request(&step.action, &key, link, params, body).await?
+                self.request(&step.action, &key, link, params, body, user)
+                    .await?
             }
             (
                 StepAction::Sql {
@@ -825,7 +831,9 @@ impl Workflows {
                 // The result is stored in the transaction of the statement: both happen, or neither
                 let mut tx = self.pool.begin().await?;
                 db::set_origin(&mut tx).await?;
-                if let Some(role) = role {
+                if let Some(user) = user {
+                    user.apply(&mut tx).await?;
+                } else if let Some(role) = role {
                     let sql = format!("SET LOCAL ROLE {}", quote_ident(role));
                     sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
                 }
@@ -856,7 +864,13 @@ impl Workflows {
                     json!({ "affected": result.rows_affected() })
                 };
                 let output = storable(output)?;
-                if role.is_some() {
+                if user.is_some() {
+                    // Triggers put off to the commit would have the rights of the worker
+                    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                if role.is_some() || user.is_some() {
                     sqlx::query("SET LOCAL ROLE NONE").execute(&mut *tx).await?;
                 }
                 row.finish("done", Some(output.clone()));
@@ -866,7 +880,8 @@ impl Workflows {
                 return Ok(Outcome::Done(output));
             }
             (StepAction::Enqueue { target, .. }, Inputs::One(payloads)) => {
-                self.enqueue(job_id, &step.name, target, payloads).await?
+                self.enqueue(job_id, &step.name, target, payloads, user)
+                    .await?
             }
             (
                 StepAction::Email {
@@ -876,6 +891,12 @@ impl Workflows {
             ) => {
                 let server = connection(&self.config.worker.smtp, "smtp", name.as_deref())
                     .map_err(|err| StepError::abort(err, ""))?;
+                if let Some(user) = user {
+                    let to = mail::recipients(&email)?;
+                    let to: Vec<&str> = to.iter().map(String::as_str).collect();
+                    let access = server.access.as_deref();
+                    user.check(&self.pool, access, "send", &to).await?;
+                }
                 mail::send(server, &format!("{job_id}.{}", step.name), *email).await?
             }
             (
@@ -891,6 +912,14 @@ impl Workflows {
             ) => {
                 let bucket = connection(&self.config.worker.s3, "s3", name.as_deref())
                     .map_err(|err| StepError::abort(err, ""))?;
+                let access = bucket.access.as_deref();
+                let listing = *operation == S3Operation::List;
+                if let Some(user) = user {
+                    // Of a list, what it has is checked
+                    let things = if listing { vec![] } else { vec![key.as_str()] };
+                    let name = operation.name();
+                    user.check(&self.pool, access, name, &things).await?;
+                }
                 let operation = s3::Operation {
                     operation: *operation,
                     key: &key,
@@ -899,7 +928,17 @@ impl Workflows {
                     content_type: content_type.as_deref(),
                     expires: expires.map(|e| e.0),
                 };
-                s3::run(&self.http, bucket, operation).await?
+                let mut output = s3::run(&self.http, bucket, operation).await?;
+                if let (Some(user), Some(access), true) = (user, access, listing) {
+                    if let Some(objects) = output["objects"].as_array_mut() {
+                        let keys: Vec<&str> =
+                            objects.iter().filter_map(|o| o["key"].as_str()).collect();
+                        let allowed = user.allowed(&self.pool, access, "list", &keys).await?;
+                        let mut allowed = allowed.into_iter();
+                        objects.retain(|_| allowed.next() == Some(true));
+                    }
+                }
+                output
             }
             _ => return Err(StepError::abort("the step has the wrong inputs", "")),
         };
@@ -1057,13 +1096,46 @@ impl Workflows {
         endpoint: &GraphqlEndpoint,
         query: &str,
         variables: Option<Value>,
+        as_user: bool,
     ) -> Result<Value, StepError> {
         let mut request = self.http.post(&endpoint.url).timeout(endpoint.timeout.0);
+        let unauthorized = |err: String| StepError::retry("the worker could not sign in", err);
+        let mut authorization = match &endpoint.oauth {
+            Some(provider) => {
+                let token = crate::oauth::token(&self.http, provider).await;
+                Some(format!("Bearer {}", token.map_err(unauthorized)?))
+            }
+            None => None,
+        };
         for (name, value) in &endpoint.headers {
-            request = request.header(name, value);
+            if name.eq_ignore_ascii_case("authorization") {
+                authorization.get_or_insert_with(|| value.clone());
+            } else {
+                request = request.header(name, value);
+            }
         }
         if let Some(traceparent) = telemetry::traceparent() {
             request = request.header("traceparent", traceparent);
+        }
+        if as_user {
+            // graphpg finds the user of the run itself. A scheme of its own, so that an API that
+            // does not know it refuses, instead of answering with the rights of the worker
+            let token = authorization
+                .as_deref()
+                .and_then(|value| value.split_once(' '))
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+                .map(|(_, token)| token.trim())
+                .ok_or_else(|| {
+                    StepError::abort(
+                        "the step runs as the user, for which the worker has to sign in to graphpg: set `oauth` of the endpoint",
+                        "",
+                    )
+                })?;
+            authorization = Some(format!("GraphpgRun {token}"));
+            request = request.header("x-graphpg-run", telemetry::run_id().unwrap_or_default());
+        }
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
         }
         // What graphpg logs, and tells the triggers of what it writes
         let configured = endpoint.headers.keys();
@@ -1112,6 +1184,7 @@ impl Workflows {
         link: Option<Value>,
         params: Option<Value>,
         body: Option<Value>,
+        user: Option<&Session>,
     ) -> Result<Value, StepError> {
         let StepAction::Http {
             connection: name,
@@ -1125,7 +1198,9 @@ impl Workflows {
         else {
             return Err(StepError::abort("the step has the wrong inputs", ""));
         };
-        let mut client = &self.http;
+        // Such as a link to a file, which many servers keep elsewhere
+        let plain = name.is_none() && headers.is_empty() && body.is_none();
+        let client = if plain { &self.anywhere } else { &self.http };
         let mut all = HeaderMap::new();
         let mut set = |headers: &BTreeMap<String, String>| -> Result<(), StepError> {
             for (name, value) in headers {
@@ -1137,10 +1212,11 @@ impl Workflows {
             Ok(())
         };
         set(headers)?;
+        let mut access = None;
         let url = if let Some(name) = name {
             let base = connection(&self.config.worker.http, "http", Some(name))
                 .map_err(|err| StepError::abort(err, ""))?;
-            client = &self.connected;
+            access = base.access.as_deref();
             set(&base.headers)?;
             let url =
                 below(&base.url, url).map_err(|err| StepError::abort("`url` is wrong", err))?;
@@ -1163,6 +1239,10 @@ impl Workflows {
             HttpMethod::Patch => reqwest::Method::PATCH,
             HttpMethod::Delete => reqwest::Method::DELETE,
         };
+        if let Some(user) = user {
+            user.check(&self.pool, access, method.as_str(), &[url.as_str()])
+                .await?;
+        }
         let mut request = client
             .request(method, url)
             .timeout(timeout.map_or(HTTP_TIMEOUT, |t| t.0))
@@ -1208,6 +1288,7 @@ impl Workflows {
         step: &str,
         target: &str,
         payloads: Option<Value>,
+        user: Option<&Session>,
     ) -> Result<Value, StepError> {
         let payloads = match payloads {
             Some(Value::Array(payloads)) => payloads,
@@ -1248,7 +1329,7 @@ impl Workflows {
             })
             .collect();
         for chunk in jobs.chunks(ENQUEUE_CHUNK) {
-            db::enqueue_many_jobs(&self.pool, &self.schema, chunk).await?;
+            db::enqueue_many_jobs(&self.pool, &self.schema, chunk, user).await?;
         }
         Ok(json!({ "jobs": count }))
     }
@@ -1319,6 +1400,12 @@ pub(crate) async fn send(
     };
     let mut response = request.send().await.map_err(failed)?;
     let (status, headers) = (response.status(), std::mem::take(response.headers_mut()));
+    if let Some(to) = redirects::target(status, response.url(), &headers) {
+        return Err(StepError::abort(
+            format!("the server sends the request on to {to}, where the worker does not follow: use that address if it is right"),
+            "",
+        ));
+    }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
         if body.len() + chunk.len() > limit {

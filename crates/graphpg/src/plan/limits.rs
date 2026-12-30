@@ -13,7 +13,9 @@
 //! - **Cost.** An estimate of the rows the operation reads: each step's rows (its page size, 1
 //!   for a single row) times the rows of the steps it hangs from, summed. Fetching 100
 //!   forums with their last 100 messages and each message's author costs
-//!   `100 + 100 × 100 + 100 × 100`.
+//!   `100 + 100 × 100 + 100 × 100`. A total or an aggregate over the rows of a root connection
+//!   or search reads every matching row, however many are returned: each counts as a hundredth
+//!   of the limit, so that no more than a hundred fit in one operation.
 //! - **Bulk rows.** The rows one write inserts, nested writes included.
 
 use super::operation_plan::OperationPlan;
@@ -22,6 +24,9 @@ use super::step::{
     TypedFieldSet,
 };
 use std::collections::HashSet;
+
+/// Totals and aggregates over whole tables that fit in the cost limit.
+const SCANS_PER_OPERATION: u64 = 100;
 
 /// The limits of one deployment. `None` means no limit; [`Limits::default`] has none, so a
 /// planner used on its own behaves as it always did.
@@ -219,6 +224,15 @@ impl Measure<'_> {
         self.stats.cost = self.stats.cost.saturating_add(rows);
     }
 
+    /// `count` results that read every matching row. Below other rows, they read those of one
+    /// parent each, which are few.
+    fn scans(&mut self, count: usize, depth: usize) {
+        if depth == 1 {
+            let each = self.limits.cost.map_or(0, |max| max / SCANS_PER_OPERATION);
+            self.add_cost(each.saturating_mul(count as u64));
+        }
+    }
+
     fn step(&mut self, id: StepId, parents: u64, depth: usize) {
         // A step several fields lead to is planned (and costs) once
         if !self.seen.insert(id) {
@@ -242,6 +256,20 @@ impl Measure<'_> {
                 let page = first.or(*last).map_or(default, |n| n as u64);
                 let rows = parents.saturating_mul(page);
                 self.add_cost(rows);
+                let totals = if selections.total_counts.is_empty() {
+                    usize::from(selections.include_total_count && !selections.estimate_total)
+                } else {
+                    // One count answers all that are exact
+                    let exact = selections
+                        .total_counts
+                        .iter()
+                        .any(|(_, estimate)| !estimate);
+                    usize::from(exact)
+                };
+                self.scans(
+                    totals + selections.aggregates.len() + selections.grouped.len(),
+                    depth,
+                );
                 self.fields(&selections.node_fields, rows, depth + 1);
                 if let Some(p) = &selections.node_polymorphism {
                     self.polymorphism(p, rows, depth + 1);
@@ -271,6 +299,12 @@ impl Measure<'_> {
             } => {
                 let rows = parents.saturating_mul(*limit as u64);
                 self.add_cost(rows);
+                self.scans(
+                    usize::from(!selections.total_counts.is_empty())
+                        + selections.aggregates.len()
+                        + selections.grouped.len(),
+                    depth,
+                );
                 self.fields(&selections.node_fields, rows, depth + 1);
             }
             Step::PgGlobalSearch { limit, .. } => {
@@ -454,6 +488,43 @@ mod tests {
             bulk_rows: Some(5),
             require_filter: false,
         }
+    }
+
+    #[test]
+    fn whole_table_totals_have_a_price() {
+        let plan = |fields: usize| {
+            let mut plan = OperationPlan::new();
+            for n in 0..fields {
+                let mut forums = Step::pg_connection("s", "forums", "f");
+                if let Step::PgConnection {
+                    first, selections, ..
+                } = &mut forums
+                {
+                    *first = Some(1);
+                    selections.include_total_count = true;
+                    selections.total_counts = vec![("totalCount".to_string(), false)];
+                }
+                let forums = plan.add_step(forums);
+                plan.add_root_field(format!("f{n}"), forums);
+            }
+            plan
+        };
+        assert_eq!(enforce(&mut plan(3), &limits()).unwrap().cost, 30_003);
+        assert!(matches!(
+            enforce(&mut plan(101), &limits()),
+            Err(LimitError::Cost { .. })
+        ));
+        // Totals of the rows below others stay cheap: they are read by the parent's key
+        let mut nested = nested_plan(Some(10), Some(10));
+        for step in nested.steps_mut() {
+            if let Step::PgConnection {
+                table, selections, ..
+            } = step
+            {
+                selections.include_total_count = table == "messages";
+            }
+        }
+        assert_eq!(enforce(&mut nested, &limits()).unwrap().cost, 210);
     }
 
     #[test]

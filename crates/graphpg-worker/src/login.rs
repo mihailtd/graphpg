@@ -6,6 +6,7 @@
 
 use crate::auth::{OidcError, OidcVerifier};
 use crate::config::{BoardAuthConfig, BoardConfig, OAuthLogin, OidcBoardAuth, PasswordLogin};
+use crate::secure_url::SecureUrl;
 use axum::http::{header, HeaderMap, HeaderValue};
 use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
@@ -335,9 +336,9 @@ fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 struct Endpoints {
-    authorization: String,
-    token: String,
-    userinfo: Option<String>,
+    authorization: SecureUrl,
+    token: SecureUrl,
+    userinfo: Option<SecureUrl>,
     /// Whether the client secret goes into the form instead of a Basic header.
     secret_in_form: bool,
 }
@@ -384,8 +385,9 @@ impl OAuthClient {
             .get_or_try_init(|| async {
                 let metadata = self.verifier.metadata().await?;
                 let endpoint = |name: &str| match metadata.get(name).and_then(Value::as_str) {
-                    Some(url) if crate::config::is_https_or_localhost(url) => Ok(url.to_string()),
-                    Some(url) => Err(format!("`{name}` `{url}` must use https://")),
+                    Some(url) => {
+                        SecureUrl::parse(url).map_err(|err| format!("`{name}` `{url}` {err}"))
+                    }
                     None => Err(format!("the provider announces no `{name}`")),
                 };
                 let methods = metadata
@@ -408,7 +410,7 @@ impl OAuthClient {
     async fn authorization_url(&self, flow: &Flow) -> Result<String, OAuthError> {
         let endpoints = self.endpoints().await?;
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(flow.verifier.as_bytes()));
-        let mut url = reqwest::Url::parse(&endpoints.authorization)
+        let mut url = reqwest::Url::parse(endpoints.authorization.as_str())
             .map_err(|e| OAuthError::Failed(format!("authorization_endpoint: {e}")))?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
@@ -433,7 +435,7 @@ impl OAuthClient {
             ("client_id", &self.config.client_id),
             ("code_verifier", &flow.verifier),
         ];
-        let mut request = self.http.post(&endpoints.token);
+        let mut request = self.http.post(endpoints.token.as_str());
         if let Some(secret) = &self.config.client_secret {
             if endpoints.secret_in_form {
                 form.push(("client_secret", secret));
@@ -493,8 +495,14 @@ impl OAuthClient {
             .unwrap_or(subject))
     }
 
-    async fn userinfo(&self, url: &str, token: &str) -> Option<Map<String, Value>> {
-        let response = self.http.get(url).bearer_auth(token).send().await.ok()?;
+    async fn userinfo(&self, url: &SecureUrl, token: &str) -> Option<Map<String, Value>> {
+        let response = self
+            .http
+            .get(url.as_str())
+            .bearer_auth(token)
+            .send()
+            .await
+            .ok()?;
         response.error_for_status().ok()?.json().await.ok()
     }
 }

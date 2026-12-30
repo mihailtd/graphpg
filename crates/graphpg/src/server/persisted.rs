@@ -58,6 +58,15 @@ impl Rejection {
         }
     }
 
+    /// For what is not in the allow-list.
+    pub(crate) fn not_allowed() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "OPERATION_NOT_ALLOWED",
+            "the operation is not in the allow-list of persisted queries",
+        )
+    }
+
     fn not_found() -> Self {
         // Apollo clients look for this message, or the code, to send the text
         Self::new(
@@ -356,13 +365,7 @@ pub fn resolve(
             .map(Into::into)
             .ok_or_else(|| bad("the request has no `query`"));
     };
-    let not_allowed = || {
-        Rejection::new(
-            StatusCode::FORBIDDEN,
-            "OPERATION_NOT_ALLOWED",
-            "the operation is not in the allow-list of persisted queries",
-        )
-    };
+    let not_allowed = Rejection::not_allowed;
     match (query, hash, document_id) {
         (Some(text), Some(hash), _) => {
             if sha256_hex(text) != hash {

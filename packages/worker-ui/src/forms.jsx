@@ -4,7 +4,7 @@ import { findTable, OPERATIONS, tableName } from "./changes.js";
 import { Code } from "./code.jsx";
 import { EXITS } from "./graph.js";
 import { operations, useSchema, variablesOf, writeOperation } from "./graphql.js";
-import { KINDS } from "./kinds.js";
+import { KINDS, WITH_RIGHTS } from "./kinds.js";
 import { readValue, writeValue } from "./values.js";
 
 /** `value` without the field when that is empty and not required. */
@@ -452,7 +452,19 @@ function RunsAfter({ node, nodes, edges, blocked, onConnect, onDisconnect }) {
   );
 }
 
-export function StepForm({ node, nodes, options, data, problems, onChange, onRename, onRemove, onInputs, ...graph }) {
+export function StepForm({
+  node,
+  nodes,
+  runAs,
+  options,
+  data,
+  problems,
+  onChange,
+  onRename,
+  onRemove,
+  onInputs,
+  ...graph
+}) {
   const { step } = node.data;
   const { label, fields } = KINDS[step.kind];
   const problem = (name) =>
@@ -466,7 +478,7 @@ export function StepForm({ node, nodes, options, data, problems, onChange, onRen
       ? "Another step has this name"
       : null;
   };
-  const known = new Set(["name", "needs", "when", ...fields.map((field) => field.name)]);
+  const known = new Set(["name", "needs", "when", "run_as", ...fields.map((field) => field.name)]);
   const others = problems.filter(({ field }) => !known.has(field?.split(".")[0]));
   return (
     <div className="form">
@@ -504,6 +516,26 @@ export function StepForm({ node, nodes, options, data, problems, onChange, onRen
         {...{ step, options, data, onChange }}
         problem={problem("when")}
       />
+      {(WITH_RIGHTS.includes(step.kind) || step.run_as) && (
+        <Field
+          label="Has the rights of"
+          problem={problem("run_as")}
+          hint="The user is the one whose request led to the run. Without one, the step fails."
+        >
+          {(id) => (
+            <Select
+              id={id}
+              value={step.run_as ?? ""}
+              options={[
+                ["", `As the workflow (${runAs === "user" ? "the user" : "the system"})`],
+                ["user", "The user"],
+                ["system", "The system"],
+              ]}
+              onChange={(run_as) => onChange(set(step, "run_as", run_as || undefined))}
+            />
+          )}
+        </Field>
+      )}
       <RunsAfter node={node} nodes={nodes} {...graph} />
       {problem("needs") && <p className="bad">{problem("needs")}</p>}
     </div>
@@ -748,6 +780,11 @@ export function WorkflowForm({ meta, options, problems, onChange }) {
           </Field>
         </>
       )}
+      <Switch
+        label="Steps have the rights of the user whose request led to the run"
+        value={meta.run_as === "user"}
+        onChange={(on) => onChange(set(meta, "run_as", on ? "user" : undefined))}
+      />
       <Switch
         label="Keep the results of the steps when a run succeeds"
         value={meta.keep_outputs ?? true}

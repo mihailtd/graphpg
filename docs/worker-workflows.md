@@ -287,14 +287,118 @@ Policies decide **which changes can happen**, not what the workflow gets to see:
 | :--- | :--- |
 | Whether the change happens | **Yes.** A user can only start the workflow with rows that their policies let them write. A refused write starts nothing. |
 | What is in the payload | **No.** It is the whole row, also columns that the user may not read. |
-| What the steps do | **No.** They run as the worker, or as the identity of their connection. |
+| What the steps do | **With [`run_as: user`](#run-with-the-rights-of-the-user).** Otherwise they run as the worker, or as the identity of their connection. |
 | Who can start it | Users need no rights on the worker's tables, and so cannot make runs up. |
 
 So when a workflow acts for a user:
 
 - Do not send `.payload.new` on as it is. Pick the fields: `{ id: .payload.new.id, status: .payload.new.status }`.
-- Limit what steps read to that user, with a filter such as `patientId: { eq: $patient }` and `.payload.new.patient_id`, or `.payload.context.user` for whoever made the change.
+- Give the steps [the rights of the user](#run-with-the-rights-of-the-user). Where that is not possible, limit what they read with a filter such as `patientId: { eq: $patient }` and `.payload.new.patient_id`, or `.payload.context.user` for whoever made the change.
 - Payloads and results are [stored](#what-is-stored), and shown to everybody who can open the [UI](worker-ui.md).
+
+## Run with the rights of the user
+
+With `run_as: user`, the steps of a run can do what the user who caused it can do, and nothing else. `SELECT * FROM appointments` returns the user's appointments, because Row-Level Security applies as it does to their own requests:
+
+```yaml
+worker:
+  targets:
+    appointment_cancelled:
+      kind: workflow
+      queue: default
+      on_change: { table: appointments, operations: [delete] }
+      run_as: user                 # for every step that does not say otherwise
+      steps:
+        - name: mine               # only what the user may see
+          kind: graphql
+          query: "{ appointments { id startsAt } }"
+        - name: next_in_line       # an exception: other people's data
+          kind: sql
+          run_as: system
+          rows: true
+          statement: "SELECT id FROM waiting_list ORDER BY since LIMIT 1"
+```
+
+The user is the one whose request to graphpg made the change, or called the function that added the job. The job keeps their role and claims, not their token, so a run can wait for days after the token expired. Jobs that an `enqueue` step adds belong to the same user, when the step runs as the user.
+
+| Step | What limits it |
+| :--- | :--- |
+| `sql`, `graphql` | Row-Level Security and the grants of the role |
+| `s3`, `email`, `http` | the [`access` query](#who-may-use-a-connection) of the connection |
+| `enqueue` | nothing: it passes the user on |
+| the others | they reach nothing outside of the run |
+
+**A step never falls back to more rights.** It fails when no signed-in user led to the run: with a schedule, a run started in the UI, a change made in `psql`, or an [event trigger](events.md) of graphpg. It also fails when the request is older than `worker.users.max_age` (7 days). A replayed run still belongs to its user.
+
+The claims are those of the time of the request. If your policies look up what may change, such as whether an account is blocked, in a table instead of a claim, it counts for runs at once.
+
+### Set it up
+
+1. graphpg gives signed-in users a role: [`auth.roles.authenticated`](authentication.md#configuration).
+2. For `sql` steps and `access` queries, the worker's database user can take that role: `GRANT authenticated TO graphpg_worker_login;`
+3. For `graphql` steps, the worker has an account of its own at your identity provider, for example a machine user with a client secret in ZITADEL. Its access tokens have to be JWTs for the `audience` of graphpg:
+
+    ```yaml
+    # graphpg-worker.yaml
+    worker:
+      graphql:
+        graphpg:
+          url: http://graphpg:4000/graphql
+          oauth:
+            token_url: https://idp.example.com/oauth/v2/token
+            client_id: ${WORKER_CLIENT_ID}
+            client_secret: ${WORKER_CLIENT_SECRET}
+            scope: openid
+    ```
+
+    The `token_url` must be `https://` (except on `localhost`), because the worker's secret is sent there.
+
+    ```yaml
+    # graphpg.yaml
+    auth:
+      worker:
+        subject: "281472300000000001"   # `sub` of the worker's tokens
+    ```
+
+    ```sql
+    -- to the database user of graphpg; both use the same database
+    GRANT USAGE ON SCHEMA graphpg_worker TO authenticator;
+    GRANT EXECUTE ON FUNCTION graphpg_worker.run_session(text) TO authenticator;
+    ```
+
+The worker then tells graphpg which run a request belongs to. graphpg checks the worker's token, reads the user's claims from the job, and applies them with the role that every user has. It refuses once the run is over. So nobody needs a key that can sign in as anyone, and whoever steals the worker's token can only act for users who have a run at that moment.
+
+### Who may use a connection
+
+A bucket or a mail server knows nothing of your users. `access` is a query that says what they may do, run with the rights of the user. `$1` is what they want to use and `$2` how:
+
+```yaml
+worker:
+  s3:
+    documents:
+      # …
+      access: "SELECT EXISTS (SELECT 1 FROM files WHERE key = $1)"
+  smtp:
+    mail:
+      # …
+      access: "SELECT $2 = 'send' AND EXISTS (SELECT 1 FROM patients WHERE email = $1)"
+```
+
+| Connection | `$1` | `$2` |
+| :--- | :--- | :--- |
+| `s3` | the key | `get`, `put`, `delete`, `presign`, or `list` for each object found: a list only has those that are allowed |
+| `smtp` | the address of each recipient | `send` |
+| `http` | the whole address | `GET`, `POST`, … |
+
+- Give each user a folder without a table: `SELECT starts_with($1, current_setting('request.jwt.claims')::jsonb ->> 'sub' || '/')`.
+- To store a new file, add its row first, or allow `put` by folder.
+- Without `access`, a step with `run_as: user` cannot use the connection. Steps that run as the system do not ask.
+
+### What it does not do
+
+- **It limits what a workflow does by mistake, or with bad input. It does not limit who controls the worker.** The worker's database user and its secrets can do what they could before, so give that user no more rights than it needs.
+- The payload of a change is still the whole row.
+- A user can still do harm within their own rights, such as send a wrong email. Let a [`wait`](#order-branches-and-waiting) step ask first, above all when an AI agent makes the request.
 
 ## Order, branches and waiting
 
@@ -391,6 +495,7 @@ worker:
 ```
 
 - `SMTP_URL` is `smtps://user:password@host:465`, or `smtp://user:password@host:587?tls=required` for STARTTLS.
+- Requests of steps follow redirects only on the same server (or from `http://` to `https://` of the same host), so that keys and data do not reach another one. The error names the new address. An `http` step without a connection, headers or body has nothing to protect, and follows anywhere: links to files often need that.
 - `graphql.<name>.schema` is a file with the schema (SDL), for the editor when the API does not allow introspection.
 
 ## Example: embed new documents
@@ -469,4 +574,6 @@ All values but those of `json` are texts: use `tonumber` in a `map` step.
 
 The payload and the result of every step are in PostgreSQL, and everyone who may use the board can read them. They are deleted with the job ([retention](worker-configuration.md)); with `keep_outputs: false`, the results are deleted as soon as the run succeeds. Files read with `s3` (`get`), links made with `presign`, and `base64` answers of `GET` requests are not stored: a run that continues reads them again when it needs them. Errors in jobs and logs name the step and what went wrong. Their details, which can quote your data, are only stored with the step.
 
-Every run of a workflow uses the `headers` of its GraphQL endpoint, so graphpg sees one user for all of them. Give it a role with just the permissions the workflows need.
+The job also has the role and the claims of the user whose request led to it. They are removed as soon as the job is done; only the user's ID stays, which is what the UI shows. A failed or cancelled job keeps them, so that it can be run again as that user, until `worker.users.max_age` (7 days) has passed.
+
+Steps that run as the system use the account of their GraphQL endpoint, so graphpg sees one user for all of them. Give it just the permissions the workflows need.

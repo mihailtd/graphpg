@@ -268,3 +268,37 @@ async fn manifest_operations_are_checked_against_the_schema() {
     });
     assert!(missing.is_err());
 }
+
+#[tokio::test]
+async fn the_allow_list_covers_mcp_unless_it_may_run_any_query() {
+    let ask = async |settings: &str, query: &str| -> Value {
+        let config = graphpg::config::Config::from_yaml(settings).unwrap();
+        let listed = json!({ "forums": FORUMS }).to_string();
+        let persisted = PersistedQueries::with_manifest(&self::config(false, true), Some(&listed));
+        let state = forum_state()
+            .await
+            .with_config(config)
+            .with_persisted_queries(Some(Arc::new(persisted.unwrap())));
+        state.rebuild_mcp_index();
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "execute_query", "arguments": { "query": query } }
+        });
+        let app = create_router(Arc::new(state));
+        send(&app, "POST", "/mcp", Some(call)).await.body["result"].clone()
+    };
+    let other = "{ forums { id } }";
+    let refused = ask("mcp: { enabled: true }", other).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("OPERATION_NOT_ALLOWED"), "{text}");
+    let listed = ask("mcp: { enabled: true }", FORUMS).await;
+    assert_ne!(listed["isError"], true, "{listed}");
+    let any = "mcp: { enabled: true, any_query: true }";
+    let allowed = ask(any, other).await;
+    assert_ne!(allowed["isError"], true, "{allowed}");
+    // What an agent needs to correct itself
+    let wrong = ask(any, "{ forums { nam } }").await;
+    let text = wrong["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Did you mean `name`?"), "{text}");
+}

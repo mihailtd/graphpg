@@ -74,6 +74,7 @@ Sends an HTTP `POST` JSON payload with [Standard Webhooks](https://www.standardw
 - Any `2xx` status marks the job `Done`.
 - `408`, `429`, `5xx`, and network/timeout errors are retried with exponential backoff.
 - Other `4xx` responses abort and dead-letter immediately unless `retry_4xx: true` is set on the target.
+- Redirects are followed on the same server, or from `http://` to `https://` of the same host, and only with `307` or `308`, which send the job again. Any other redirect fails the job, with the new address in the error: the headers and the data are meant for the server you named.
 
 ### `kind: sql`
 

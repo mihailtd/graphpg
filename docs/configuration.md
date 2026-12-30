@@ -64,9 +64,32 @@ Secrets are strictly environment-only. They are never kept in `graphpg.yaml`, ne
 
 | Variable | Required | Description |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | yes | PostgreSQL connection string |
+| `DATABASE_URL` | yes | PostgreSQL connection string, with [`sslmode`](#encrypted-connections-to-postgresql) |
 | `DATABASE_REPLICA_URLS` | no | Comma-separated read replica connection URLs ([details](performance.md#operations)) |
 | `AUTH_JWT_SECRET` | no | Shared HMAC secret for JWT verification ([guide](authentication.md)) |
+
+### Encrypted connections to PostgreSQL
+
+`sslmode` in `DATABASE_URL` (and in each of `DATABASE_REPLICA_URLS`) means what it means for `psql`:
+
+| `sslmode` | Encrypted | Protects against |
+| :--- | :--- | :--- |
+| `disable` | Never | |
+| `prefer` (default) | When the server offers it | Someone who only listens, if the server offers it |
+| `require` | Always, or graphpg does not start | Someone who only listens |
+| `verify-ca` | Always, and the certificate is from a trusted authority | Someone who pretends to be the server |
+| `verify-full` | Always, and the certificate is also for this host name | The same, also with another certificate of that authority |
+
+```bash
+DATABASE_URL='postgres://api:...@db.example.com/app?sslmode=verify-full&sslrootcert=/etc/ssl/db-ca.pem'
+```
+
+`sslrootcert` is a file with the authority's certificate, or the server's own when it signed it itself. Without it, the authorities of the system count. As in `psql`, `sslmode=require` with an `sslrootcert` is `verify-ca`.
+
+- Use `verify-full` when the database is reached over a network you do not control. Managed databases offer their authority's certificate as a download.
+- graphpg warns at startup when the connection to another machine is not encrypted.
+- Before 1.11, graphpg never encrypted the connection, and `sslmode=require` stopped it from starting. Now it encrypts whenever the server offers it. `sslmode=disable` gives the old behaviour.
+- The certificate needs the host in its *subject alternative names*; the older *common name* alone is not read.
 
 ### Command-line flags and environment
 
@@ -155,6 +178,7 @@ mcp:                            # built-in automatic Streamable HTTP MCP endpoin
   path: /mcp
   server_name: graphpg
   mutations: false              # read-only by default (search_schema + execute_query + STABLE @mcp functions)
+  any_query: false              # true: execute_query may run queries that are not on the allow-list
   max_sdl_chars: 4500           # longest SDL of a search_schema match: raise it for very wide tables
   # instructions: "..."         # optional domain guidance appended to initialize.instructions & graphpg_usage
 
@@ -389,10 +413,10 @@ In dev mode the watcher rewrites the files on every schema change (`watch.export
 | `page_size.default` | 100 | Rows of a connection asked for neither `first` nor `last` |
 | `page_size.max` | 1000 | Largest `first` / `last` (`PAGE_SIZE_EXCEEDED`). Lists that have no page size (plain list fields, to-many relations) are **cut at this many rows**: page through a connection to read more |
 | `depth` | 10 | How many levels of rows an operation nests: a root list is 1, the rows of a relation under it 2, … (`DEPTH_LIMIT_EXCEEDED`). A REST `include` path counts too |
-| `cost` | 10 000 000 | An estimate of the rows an operation reads: each step's rows (its page size, 1 for a single row) times the rows it hangs from, summed. 100 forums with their last 100 messages and each message's author cost `100 + 100 × 100 + 100 × 100` (`COST_LIMIT_EXCEEDED`) |
+| `cost` | 10 000 000 | An estimate of the rows an operation reads: each step's rows (its page size, 1 for a single row) times the rows it hangs from, summed. 100 forums with their last 100 messages and each message's author cost `100 + 100 × 100 + 100 × 100` (`COST_LIMIT_EXCEEDED`). A `totalCount`, an aggregate or a grouped aggregate of a root connection or search reads every matching row, so each costs a hundredth of the limit: fewer than 100 fit in one operation. `totalCount(estimate: true)` is free, and those of relations count as the rows they hang from |
 | `bulk_rows` | 1000 | Rows one write inserts, nested writes included (GraphQL `create<Types>`, REST bulk creates and upserts), and rows an update or delete by filter may affect (GraphQL `update<Types>(where:)`, `delete<Types>(where:)`, REST `PATCH` / `DELETE` on a collection): above it the write is rolled back (`BULK_LIMIT_EXCEEDED`, HTTP 413) |
 | `groups` | 10 000 | Groups an aggregate request may return (`TOO_MANY_GROUPS`) |
-| `request_body_bytes` | 1 MiB | Largest request body of `/graphql` and `/rest`, and largest `variables` or `extensions` of `GET /graphql` (413). `/import` streams and is not limited |
+| `request_body_bytes` | 1 MiB | Largest request body of `/graphql` and `/rest`, and largest `variables` or `extensions` of `GET /graphql` (413), and largest message over a WebSocket. `/import` streams and is not limited |
 | `require_filter` | `false` | GraphQL `update<Types>(where:)` and `delete<Types>(where:)` with no condition (`where: {}`, every row) need `unfiltered: true`. REST always asks for it (`unfiltered=true`) |
 | `count_threshold` | 10 000 | Threshold for `Prefer: count=estimated`: exact count below it, planner estimate above |
 | `statement_timeout` | `30s` | `statement_timeout` of every connection: a statement running longer is cancelled and the request fails with `STATEMENT_TIMEOUT` (HTTP 503), without the database's message. A role's own lower `statement_timeout` applies first. Use a unit: `500ms`, `30s`, `2m`, `1h` |
@@ -418,6 +442,7 @@ prod:
 
 - **Who a client is.** A request with an access token that verifies is counted against its `key_claim` (`sub` by default; a claim name or a dot-separated path), at the `authenticated` rate. Anything else, a missing or invalid token included, is counted against its IP address at the `anonymous` rate. The address is the connection's peer; when the peer is in `trusted_proxies`, it is the last `X-Forwarded-For` entry no trusted proxy added, so a client cannot choose its own address. `requests_per_minute: off` leaves a kind of client unlimited.
 - **How.** Each client has a token bucket (the Generic Cell Rate Algorithm): it holds `burst` requests and refills at `requests_per_minute`. A request is counted before it is parsed, planned or sent to the database; a refused one does not use up the bucket.
+- **WebSocket.** Each operation sent over a socket counts as a request of the client that opened it. A refused one gets an `error` message with the code `RATE_LIMITED`; the socket stays open.
 - **Headers.** Every answer carries `RateLimit-Limit` (the burst), `RateLimit-Remaining` and `RateLimit-Reset` (seconds until the bucket is full). A refused request is `429 Too Many Requests` with `Retry-After` and the code `RATE_LIMITED`: a GraphQL error (`extensions: { code: "RATE_LIMITED", retryAfter }`), or a REST problem document.
 - **Documented and readable.** With rate limits on, the OpenAPI document gives every operation a `429` response and every success the `RateLimit-*` headers; off, the document is unchanged. Cross-origin pages can read the headers: `server.cors.expose_headers` exposes them by default.
 - **Per instance.** Buckets live in each instance's memory (at most `max_clients` of them; full buckets are dropped first), so behind a load balancer with N instances a client gets up to N times the rate. Divide the rates by the number of instances, or use sticky sessions.

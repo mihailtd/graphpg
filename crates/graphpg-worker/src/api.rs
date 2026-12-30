@@ -116,6 +116,9 @@ pub struct Job {
     pub trace: Option<TraceLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_trace: Option<TraceLink>,
+    /// Only of a single job: the user whose request led to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -389,6 +392,7 @@ fn job(row: &PgRow, with_payload: bool) -> Job {
         steps: None,
         trace: None,
         origin_trace: None,
+        user: None,
     }
 }
 
@@ -485,6 +489,7 @@ pub async fn job_by_id(
     Ok(Some(Job {
         trace: trace.as_deref().and_then(link),
         origin_trace: envelope["traceparent"].as_str().and_then(link),
+        user: envelope["session"]["user"].as_str().map(str::to_string),
         version: row.get("version"),
         steps: (!steps.is_empty()).then_some(steps),
         ..job(&row, true)

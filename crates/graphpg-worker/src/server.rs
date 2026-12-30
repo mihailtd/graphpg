@@ -202,7 +202,10 @@ pub fn build_router(
             }
             None => page_router = page_router.route("/auth/session", get(open_session_handler)),
         }
-        board_router = board_router.merge(page_router);
+        let public = config.board.public_url.as_deref().and_then(host_of);
+        board_router = board_router
+            .merge(page_router)
+            .layer(middleware::from_fn_with_state(public, same_site_middleware));
 
         router = router.merge(board_router);
     }
@@ -860,6 +863,57 @@ async fn oauth_callback_handler(
             (AppendHeaders([NO_STORE, done]), Redirect::to(&page)).into_response()
         }
     }
+}
+
+/// The host and port of an address.
+fn host_of(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// Refuses changes that a page of another site asks the browser for. The browser adds the session,
+/// the password or the network's access by itself, whoever asks.
+async fn same_site_middleware(
+    State(public): State<Option<String>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    if req.method().is_safe() || headers.contains_key(PAGE_HEADER) || same_site(headers, public) {
+        return next.run(req).await;
+    }
+    let message = format!(
+        "this change was asked for by a page of another site; scripts can add the header {PAGE_HEADER}"
+    );
+    (StatusCode::FORBIDDEN, message).into_response()
+}
+
+fn same_site(headers: &HeaderMap, public: Option<String>) -> bool {
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(site) = text("sec-fetch-site") {
+        return ["same-origin", "none"].contains(&site);
+    }
+    // Older browsers, and those that use the board without encryption
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(origin) = origin.to_str().ok().and_then(host_of) else {
+        return false;
+    };
+    let asked = [text("host"), text("x-forwarded-host"), public.as_deref()];
+    let default = |host: &str| {
+        let host = host.trim().to_ascii_lowercase();
+        let short = host.strip_suffix(":443").or(host.strip_suffix(":80"));
+        short.map(str::to_string).unwrap_or(host)
+    };
+    asked
+        .into_iter()
+        .flatten()
+        .any(|host| default(host) == origin)
 }
 
 async fn board_auth_middleware(

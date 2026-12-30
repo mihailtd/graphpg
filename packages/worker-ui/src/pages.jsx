@@ -375,6 +375,7 @@ export function JobDetail({ id }) {
             <Field name="Trace">
               {job.trace && (job.trace.url ? <TraceLink trace={job.trace} /> : <code>{job.trace.id}</code>)}
             </Field>
+            <Field name="User">{job.user}</Field>
             <Field name="Started by">
               {job.origin_trace &&
                 (job.origin_trace.url ? (

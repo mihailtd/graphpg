@@ -26,7 +26,7 @@ docker run -d -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -e BOARD_USERNAME=ops -e BOARD_PASSWORD="$BOARD_PASSWORD" \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.10.0 --mode prod
+  ghcr.io/mihailtd/graphpg-worker:1.11.0 --mode prod
 ```
 
 | You want | Set |
@@ -83,13 +83,14 @@ BOARD_OAUTH_CLIENT_SECRET=...                    # leave out for a public client
 
 At the provider, register a web application with the redirect URI `<BOARD_PUBLIC_URL>/auth/callback`. In ZITADEL: *Project → New application → Web*, method *PKCE* (no secret) or *Code*.
 
-> **Everyone who can sign in to that client can use the board**, including its buttons: there are no roles yet. Limit who that is at the provider, in ZITADEL with *Check authorization on authentication* in the project's settings. Do not use a provider where anyone can make an account, such as Google, without such a limit.
+> **Everyone who can sign in to that client can use the board**, including its buttons: there are no roles yet. Whoever can change workflows can run any SQL that the worker's database user may run, and send requests with the worker's connections. So treat a sign-in like that user's password, and give the worker [a restricted role](worker-deployment.md#installing-with-a-restricted-role). Limit who that is at the provider, in ZITADEL with *Check authorization on authentication* in the project's settings. Do not use a provider where anyone can make an account, such as Google, without such a limit.
 
 ### Sessions
 
 - A session is a signed cookie that lasts `board.auth.session_ttl` (12 hours). Signing out removes it from the browser, but does not sign out at the provider. Someone removed at the provider keeps access until their session ends.
 - Without `BOARD_SESSION_SECRET`, a restart signs everyone out. Set it (`openssl rand -hex 32`) to keep sessions, and to the same value when several `board` containers run behind one address.
 - To end all sessions at once, change the secret or the password.
+- Changes asked for by a page of another site are refused, also with a password, a proxy's sign-in or no sign-in at all.
 - Scripts that use a session cookie must send the header `x-graphpg-board: 1` with requests that change something.
 
 The same settings exist in the [configuration file](worker-configuration.md) (`board.public_url`, `board.auth.password`, `board.auth.oauth`); the variables win. Prefer the variables for secrets: `${VAR}` in the file breaks when a value has characters that mean something in YAML.

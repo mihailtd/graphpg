@@ -142,6 +142,13 @@ fn token(sub: &str, ttl: u64) -> String {
 async fn app_with(
     tweak: impl FnOnce(&mut SubscriptionsConfig),
 ) -> (axum::Router, Arc<ServerState>) {
+    app_limited(tweak, Default::default()).await
+}
+
+async fn app_limited(
+    tweak: impl FnOnce(&mut SubscriptionsConfig),
+    limits: graphpg::config::models::LimitsConfig,
+) -> (axum::Router, Arc<ServerState>) {
     ensure_fixture().await;
     let mut subscriptions = SubscriptionsConfig {
         enabled: true,
@@ -155,6 +162,7 @@ async fn app_with(
             ..Default::default()
         },
         subscriptions,
+        limits,
         ..Config::default()
     };
     let c = client().await;
@@ -954,4 +962,41 @@ async fn a_type_name_chosen_in_the_config_cannot_be_one_of_graphpgs_own() {
         .iter()
         .any(|r| r.wanted == "Subscription"));
     assert!(SchemaBuilder::generate_sdl(&catalog).contains("type Topic implements Node"));
+}
+
+#[tokio::test]
+async fn operations_over_websocket_count_as_requests() {
+    let limits = Config::from_yaml(
+        "limits: { rate_limit: { enabled: true, authenticated: { requests_per_minute: 1, burst: 3 } } }",
+    )
+    .unwrap()
+    .limits;
+    let (app, _) = app_limited(|_| {}, limits).await;
+    let mut socket = connect(&serve(app).await, "graphql-transport-ws").await;
+    let init = json!({ "Authorization": format!("Bearer {}", token("rated", 300)) });
+    send(
+        &mut socket,
+        json!({ "type": "connection_init", "payload": init }),
+    )
+    .await;
+    assert_eq!(
+        receive(&mut socket).await.unwrap()["type"],
+        "connection_ack"
+    );
+    for n in 0..5 {
+        send(
+            &mut socket,
+            json!({ "id": format!("q{n}"), "type": "subscribe", "payload": { "query": "{ __typename }" } }),
+        )
+        .await;
+        let answer = receive(&mut socket).await.unwrap();
+        if n < 3 {
+            assert_eq!(answer["type"], "next", "{answer}");
+            receive(&mut socket).await.unwrap();
+        } else {
+            assert_eq!(answer["type"], "error", "{answer}");
+            assert_eq!(answer["id"], format!("q{n}"));
+            assert_eq!(answer["payload"][0]["extensions"]["code"], "RATE_LIMITED");
+        }
+    }
 }

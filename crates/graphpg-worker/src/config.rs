@@ -1,5 +1,6 @@
 //! Configuration loading and validation for `graphpg-worker`.
 
+use crate::secure_url::SecureUrl;
 use crate::workflow::Step;
 use chrono_tz::Tz;
 use clap::ValueEnum;
@@ -263,6 +264,8 @@ pub struct WorkerSection {
     pub schedules: BTreeMap<String, ScheduleConfig>,
     #[serde(default)]
     pub changes: ChangesConfig,
+    #[serde(default)]
+    pub users: UsersConfig,
 }
 
 /// What `on_change` saves with a change.
@@ -279,6 +282,44 @@ impl Default for ChangesConfig {
         Self {
             context: default_change_context(),
         }
+    }
+}
+
+/// The users that runs belong to.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsersConfig {
+    /// How long after the request of a user its runs have their rights.
+    #[serde(default = "default_users_max_age")]
+    pub max_age: HumanDuration,
+}
+
+impl Default for UsersConfig {
+    fn default() -> Self {
+        Self {
+            max_age: default_users_max_age(),
+        }
+    }
+}
+
+fn default_users_max_age() -> HumanDuration {
+    HumanDuration(Duration::from_secs(7 * 24 * 3600))
+}
+
+/// Whose rights a step has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAs {
+    /// Those of the worker and its connections.
+    #[default]
+    System,
+    /// Those of the signed-in user whose request led to the run.
+    User,
+}
+
+impl RunAs {
+    fn is_system(&self) -> bool {
+        *self == Self::System
     }
 }
 
@@ -344,6 +385,7 @@ impl Default for WorkerSection {
             s3: BTreeMap::new(),
             schedules: BTreeMap::new(),
             changes: ChangesConfig::default(),
+            users: UsersConfig::default(),
         }
     }
 }
@@ -525,6 +567,9 @@ pub struct WorkflowDefinition {
     pub schedule: Option<WorkflowSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_change: Option<ChangeTrigger>,
+    /// Of the steps that do not say it themselves.
+    #[serde(default, skip_serializing_if = "RunAs::is_system")]
+    pub run_as: RunAs,
     pub steps: Vec<StepConfig>,
     /// Whether the results of the steps stay in the database once the run succeeds.
     #[serde(default = "default_true")]
@@ -720,6 +765,9 @@ pub struct StepConfig {
     /// Skips the step (its result is `null`) unless this is neither `false` nor `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// That of the workflow when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<RunAs>,
     #[serde(flatten)]
     pub action: StepAction,
 }
@@ -853,6 +901,18 @@ pub enum S3Operation {
     List,
     /// A link to download the object, which works for a while.
     Presign,
+}
+
+impl S3Operation {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Put => "put",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Presign => "presign",
+        }
+    }
 }
 
 /// How bytes become JSON.
@@ -1063,9 +1123,24 @@ pub struct GraphqlEndpoint {
     pub headers: BTreeMap<String, String>,
     #[serde(default = "default_queue_timeout")]
     pub timeout: HumanDuration,
+    /// Signs the worker in with its own account, instead of an `Authorization` header.
+    #[serde(default)]
+    pub oauth: Option<ClientCredentials>,
     /// A file with the schema (SDL), for the editor when the API allows no introspection.
     #[serde(default)]
     pub schema: Option<std::path::PathBuf>,
+}
+
+/// An account of the worker at an OAuth 2.0 provider (the client credentials grant).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCredentials {
+    /// Gets the secret of the worker.
+    pub token_url: SecureUrl,
+    pub client_id: String,
+    pub client_secret: String,
+    #[serde(default)]
+    pub scope: String,
 }
 
 /// An HTTP API that workflows call, with the secrets it needs.
@@ -1076,6 +1151,10 @@ pub struct HttpConnection {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Whether a user may use `$1` (the address) for `$2` (the method): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1085,6 +1164,10 @@ pub struct SmtpConnection {
     pub url: String,
     /// The sender, such as `Shop <orders@example.com>`.
     pub from: String,
+    /// Whether a user may use `$1` (an address) for `$2` (`send`): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1099,6 +1182,10 @@ pub struct S3Connection {
     /// `endpoint/bucket/key` instead of `bucket.endpoint/key`, as MinIO and others want.
     #[serde(default = "default_true")]
     pub path_style: bool,
+    /// Whether a user may use `$1` (the key) for `$2` (the operation): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 fn default_s3_region() -> String {
@@ -1269,7 +1356,7 @@ pub struct OidcBoardAuth {
     #[serde(deserialize_with = "deserialize_string_or_vec")]
     pub audience: Vec<String>,
     #[serde(default)]
-    pub jwks_uri: Option<String>,
+    pub jwks_uri: Option<SecureUrl>,
     #[serde(default = "default_leeway_seconds")]
     pub leeway_seconds: u64,
     #[serde(default)]
@@ -1560,6 +1647,12 @@ impl WorkerConfig {
             for (field, message) in schedule_problems(&schedule.cron, &schedule.timezone) {
                 fail(None, &format!("schedule.{field}"), message);
             }
+            let user_step =
+                |step: &StepConfig| step.run_as.unwrap_or(workflow.run_as) == RunAs::User;
+            if workflow.steps.iter().any(user_step) {
+                let message = "starts runs without a user, which steps with `run_as: user` need";
+                fail(None, "schedule", message.into());
+            }
             if let Err(err) = workflow.payload(schedule.payload.clone()) {
                 fail(None, "schedule.payload", err);
             }
@@ -1605,6 +1698,9 @@ impl WorkerConfig {
                 fail(field, message);
             }
             self.check_action(&config.action, &is_target, &mut fail);
+            if config.run_as.unwrap_or(workflow.run_as) == RunAs::User {
+                self.check_user_step(&config.action, &mut fail);
+            }
         }
         match workflow.needs() {
             Err(problem) => problems.push(problem),
@@ -1629,6 +1725,47 @@ impl WorkerConfig {
             }
         }
         problems
+    }
+
+    /// What a step needs so that it can have the rights of a user.
+    fn check_user_step(&self, action: &StepAction, fail: &mut impl FnMut(&str, String)) {
+        let worker = &self.worker;
+        let (kind, access) = match action {
+            StepAction::Sql { role: Some(_), .. } => {
+                fail("role", "is that of the user, with `run_as: user`".into());
+                return;
+            }
+            StepAction::Http {
+                connection: None, ..
+            } => {
+                let message = "needs a `connection` with an `access` query, or `run_as: system`";
+                fail("run_as", message.into());
+                return;
+            }
+            StepAction::Http {
+                connection: Some(name),
+                ..
+            } => ("http", worker.http.get(name).map(|c| &c.access)),
+            StepAction::Email {
+                connection: name, ..
+            } => {
+                let found = connection(&worker.smtp, "smtp", name.as_deref());
+                ("smtp", found.ok().map(|c| &c.access))
+            }
+            StepAction::S3 {
+                connection: name, ..
+            } => {
+                let found = connection(&worker.s3, "s3", name.as_deref());
+                ("s3", found.ok().map(|c| &c.access))
+            }
+            _ => return,
+        };
+        if let Some(None) = access {
+            let message = format!(
+                "needs an `access` query at its connection in worker.{kind}, or `run_as: system`"
+            );
+            fail("run_as", message);
+        }
     }
 
     fn check_action(
@@ -1926,7 +2063,7 @@ impl WorkerConfig {
         }
 
         if let Some(url) = &self.board.public_url {
-            if !is_https_or_localhost(url) || url.contains(['?', '#']) {
+            if SecureUrl::parse(url).is_err() || url.contains(['?', '#']) {
                 errors.push(format!(
                     "board.public_url `{url}` must be an https:// address (except localhost/127.0.0.1)"
                 ));
@@ -1951,7 +2088,7 @@ impl WorkerConfig {
                         "board.auth.oauth needs an issuer and a client_id (BOARD_OAUTH_ISSUER, BOARD_OAUTH_CLIENT_ID)"
                             .into(),
                     );
-                } else if !is_https_or_localhost(&oauth.issuer) {
+                } else if SecureUrl::parse(&oauth.issuer).is_err() {
                     errors.push(format!(
                         "board.auth.oauth.issuer `{}` must use https:// (except localhost/127.0.0.1)",
                         oauth.issuer
@@ -1987,18 +2124,11 @@ impl WorkerConfig {
                 }
             }
             if let Some(oidc) = &auth.oidc {
-                if !is_https_or_localhost(&oidc.issuer) {
+                if SecureUrl::parse(&oidc.issuer).is_err() {
                     errors.push(format!(
                         "board.auth.oidc.issuer `{}` must use https:// (except localhost/127.0.0.1)",
                         oidc.issuer
                     ));
-                }
-                if let Some(jwks) = &oidc.jwks_uri {
-                    if !is_https_or_localhost(jwks) {
-                        errors.push(format!(
-                            "board.auth.oidc.jwks_uri `{jwks}` must use https:// (except localhost/127.0.0.1)"
-                        ));
-                    }
                 }
                 if oidc.audience.is_empty() || oidc.audience.iter().any(|a| a.trim().is_empty()) {
                     errors.push("board.auth.oidc.audience must contain at least one value".into());
@@ -2121,17 +2251,6 @@ pub fn normalize_cron(expr: &str) -> String {
 
 pub(crate) fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
-}
-
-pub fn is_https_or_localhost(url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(url) else {
-        return false;
-    };
-    match parsed.scheme() {
-        "https" => true,
-        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")),
-        _ => false,
-    }
 }
 
 pub fn is_valid_pg_ident(ident: &str) -> bool {
@@ -2285,6 +2404,28 @@ database:
     }
 
     #[test]
+    fn the_secret_of_the_worker_is_only_sent_encrypted() {
+        let load = |token_url: &str| {
+            load_from_str(&format!(
+                "worker: {{ graphql: {{ api: {{ url: 'http://graphpg:4000/graphql', oauth: {{ token_url: '{token_url}', client_id: w, client_secret: s }} }} }} }}"
+            ))
+        };
+        for url in [
+            "https://idp.example.com/token",
+            "http://localhost:8080/token",
+        ] {
+            assert!(load(url).is_ok(), "{url}");
+        }
+        for url in ["http://idp.example.com/token", "idp.example.com/token"] {
+            let err = load(url).unwrap_err().to_string();
+            assert!(
+                err.contains("graphql.api.oauth: the address must use https://"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn workflows_are_checked() {
         let load = |step: &str| {
             let yaml = format!(
@@ -2417,25 +2558,6 @@ database:
         assert_eq!(auth.oauth.unwrap().scopes[0], "openid");
         let short = "board: { auth: { session_secret: short } }";
         assert!(load(short, &[]).is_err());
-    }
-
-    #[test]
-    fn only_localhost_may_do_without_https() {
-        for good in [
-            "https://a.example",
-            "http://localhost:8080",
-            "http://127.0.0.1/x",
-        ] {
-            assert!(is_https_or_localhost(good), "{good}");
-        }
-        for bad in [
-            "http://a.example",
-            "http://localhost.a.example",
-            "ftp://localhost",
-            "x",
-        ] {
-            assert!(!is_https_or_localhost(bad), "{bad}");
-        }
     }
 
     #[test]

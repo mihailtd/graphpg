@@ -566,6 +566,24 @@ where
         let _ = tx.send(true);
     });
 
+    if runs_jobs {
+        let (pool, schema) = (pool.clone(), config.worker.schema.clone());
+        let max_age = config.worker.users.max_age.0;
+        let every = max_age.clamp(Duration::from_secs(60), Duration::from_secs(3600));
+        let mut stopped = rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = db::forget_users(&pool, &schema, max_age).await {
+                    tracing::warn!(error = %err, "removing the claims of users from old jobs failed");
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(every) => {}
+                    _ = stopped.wait_for(|v| *v) => break,
+                }
+            }
+        });
+    }
+
     if runs_jobs && config.worker.retention.enabled {
         let retention_pool = pool.clone();
         let retention_schema = config.worker.schema.clone();

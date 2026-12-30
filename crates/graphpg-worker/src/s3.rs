@@ -49,6 +49,17 @@ pub(crate) async fn run(
     if key.is_empty() && operation.operation != S3Operation::List {
         return Err(StepError::abort("`key` is empty", ""));
     }
+    // Would be another object, even of another bucket
+    if operation.operation != S3Operation::List
+        && key
+            .split(['/', '\\'])
+            .any(|part| part == "." || part == "..")
+    {
+        return Err(StepError::abort(
+            "`key` cannot have `.` or `..` in its path",
+            key,
+        ));
+    }
 
     match operation.operation {
         S3Operation::Get => {

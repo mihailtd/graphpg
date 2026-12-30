@@ -78,7 +78,7 @@ async fn print_statements(
     client: &tokio_postgres::Client,
     catalog: &graphpg::catalog::DatabaseCatalog,
     top: usize,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let report = graphpg::catalog::statements::top_statements(client, catalog, top).await?;
     println!();
     println!(
@@ -265,7 +265,7 @@ async fn shutdown_signal() {
     tracing::info!("shutting down");
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
@@ -298,7 +298,7 @@ async fn run(
     mode: Mode,
     config_path: Option<PathBuf>,
     config: Config,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let secrets = Secrets::from_env()?;
 
     let statement_timeout = config.limits.statement_timeout.map(|t| t.0);
@@ -515,6 +515,22 @@ async fn run(
         pool_size = config.database.pool_size,
         "introspected database"
     );
+    // Another machine's PostgreSQL, over a network others may listen on
+    if let Ok(client) = pool.get().await {
+        let open = client
+            .query_one(
+                "SELECT NOT coalesce(ssl, false) AND NOT coalesce(inet_client_addr() <<= '127.0.0.0/8'
+                            OR inet_client_addr() = '::1', true)
+                 FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .await;
+        if open.is_ok_and(|row| row.get(0)) {
+            tracing::warn!(
+                "the connection to PostgreSQL is not encrypted: queries and rows cross the network as plain text. Turn on `ssl` at the server and add `sslmode=require` (or `verify-full`) to DATABASE_URL"
+            );
+        }
+    }
     for active in &catalog.integrations {
         tracing::info!(
             integration = active.integration.name(),
@@ -755,8 +771,7 @@ async fn run(
     if config.events.active() {
         use graphpg::config::models::EventInstall;
         let catalog = state.current_catalog();
-        let (mut client, connection) =
-            tokio_postgres::connect(&secrets.database_url, tokio_postgres::NoTls).await?;
+        let (mut client, connection) = graphpg::postgres::connect(&secrets.database_url).await?;
         tokio::spawn(async move {
             let _ = connection.await;
         });

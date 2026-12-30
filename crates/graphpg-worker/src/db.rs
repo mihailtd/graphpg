@@ -1,6 +1,7 @@
 //! PostgreSQL setup, `apalis-postgres` migrations, and the `graphpg_worker` SQL façade.
 
 use crate::config::InstallMode;
+use crate::session::Session;
 use crate::telemetry;
 use apalis_postgres::PostgresStorage;
 use chrono::{DateTime, Utc};
@@ -96,6 +97,7 @@ pub fn quote_ident(ident: &str) -> String {
 pub fn render_facade_sql(schema: &str) -> String {
     let s = quote_ident(schema);
     let schema_literal = format!("'{}'", schema.replace('\'', "''"));
+    let forget = quote_ident(&format!("{schema}_forget_user"));
     format!(
         r#"CREATE SCHEMA IF NOT EXISTS {s};
 
@@ -230,6 +232,35 @@ $setup$;
 DROP FUNCTION IF EXISTS {s}.enqueue(text, text, jsonb, timestamptz, text, integer, integer);
 DROP FUNCTION IF EXISTS {s}.enqueue(text, text, jsonb, timestamptz, text, integer, integer, text);
 
+-- The user of the request, or of the run, that this transaction belongs to: the role and claims
+-- that graphpg set, as `{{user, at, settings: [[name, value]]}}`. NULL without a signed-in user.
+-- `request.session` has the names of the settings, or in jobs that a run adds, all of this.
+CREATE OR REPLACE FUNCTION {s}.current_session() RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    v_session jsonb := nullif(current_setting('request.session', true), '')::jsonb;
+    v_user text := nullif(current_setting('request.user', true), '');
+BEGIN
+    IF jsonb_typeof(v_session) = 'object' THEN
+        RETURN v_session;
+    END IF;
+    IF v_session IS NULL OR v_user IS NULL THEN
+        RETURN NULL;
+    END IF;
+    RETURN jsonb_build_object(
+        'user', v_user,
+        -- Of the sign-in that all began with, also in jobs that come of this one
+        'at', coalesce(nullif(current_setting('request.session_at', true), '')::timestamptz, now()),
+        'settings', (
+            SELECT jsonb_agg(jsonb_build_array(n.name, current_setting(n.name, true)) ORDER BY n.ord)
+            FROM jsonb_array_elements_text(v_session) WITH ORDINALITY AS n(name, ord)
+        )
+    );
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION {s}.enqueue(
     p_queue text,
     p_target text,
@@ -252,6 +283,7 @@ DECLARE
     v_mode text := coalesce(p_job_key_mode, 'dedupe');
     -- Of the request, or the run, that adds the job
     v_trace text := nullif(current_setting('request.traceparent', true), '');
+    v_session jsonb := {s}.current_session();
 BEGIN
     IF p_queue IS NULL OR btrim(p_queue) = '' THEN
         RAISE EXCEPTION 'queue cannot be empty' USING ERRCODE = '22023';
@@ -274,6 +306,9 @@ BEGIN
         ) || CASE
             WHEN v_trace IS NULL THEN '{{}}'::jsonb
             ELSE jsonb_build_object('traceparent', v_trace)
+        END || CASE
+            WHEN v_session IS NULL THEN '{{}}'::jsonb
+            ELSE jsonb_build_object('session', v_session)
         END)::text,
         'UTF8'
     );
@@ -346,6 +381,91 @@ BEGIN
     END IF;
 
     RETURN v_id;
+END;
+$$;
+
+-- For graphpg (`auth.worker`), which gives requests of a run the claims of its user: only while it
+-- runs. Its database user needs EXECUTE; as the owner, so that it needs no rights on jobs.
+CREATE OR REPLACE FUNCTION {s}.run_session(p_job_id text) RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT convert_from(job, 'UTF8')::jsonb -> 'session'
+    FROM apalis.jobs
+    -- `Queued` once a worker took it, and `Running` a moment after it began
+    WHERE id = p_job_id AND status IN ('Queued', 'Running') AND lock_by IS NOT NULL
+$$;
+REVOKE ALL ON FUNCTION {s}.run_session(text) FROM PUBLIC;
+
+-- `p_job` without the claims of its user, which can be personal. With `p_before`, only if the
+-- user's request was before that.
+CREATE OR REPLACE FUNCTION {s}.without_claims(p_job bytea, p_before timestamptz DEFAULT NULL)
+RETURNS bytea
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    v_job jsonb;
+BEGIN
+    -- Most jobs have none, and need no reading
+    IF position('"session"'::bytea IN p_job) = 0 THEN
+        RETURN p_job;
+    END IF;
+    v_job := convert_from(p_job, 'UTF8')::jsonb;
+    IF jsonb_typeof(v_job #> '{{session,settings}}') IS DISTINCT FROM 'array'
+        OR v_job #> '{{session,settings}}' = '[]'::jsonb
+        OR (v_job #>> '{{session,at}}')::timestamptz >= p_before
+    THEN
+        RETURN p_job;
+    END IF;
+    RETURN convert_to(jsonb_set(v_job, '{{session,settings}}', '[]'::jsonb)::text, 'UTF8');
+EXCEPTION WHEN data_exception THEN
+    -- A job of another application
+    RETURN p_job;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION {s}.forget_user() RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    NEW.job := {s}.without_claims(NEW.job);
+    RETURN NEW;
+END;
+$$;
+DO $setup$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgrelid = 'apalis.jobs'::regclass AND tgfoid = '{s}.forget_user()'::regprocedure
+    ) THEN
+        CREATE TRIGGER {forget} BEFORE UPDATE OF status ON apalis.jobs
+        FOR EACH ROW WHEN (NEW.status = 'Done') EXECUTE FUNCTION {s}.forget_user();
+    END IF;
+END
+$setup$;
+
+-- Failed and cancelled jobs keep the claims to be run again, for as long as they can be used
+CREATE OR REPLACE FUNCTION {s}.forget_users(p_max_age interval) RETURNS integer
+LANGUAGE plpgsql
+VOLATILE
+AS $$
+DECLARE
+    v_changed integer;
+BEGIN
+    UPDATE apalis.jobs j
+    SET job = f.job
+    FROM (
+        SELECT id, job AS old, {s}.without_claims(job, now() - p_max_age) AS job
+        FROM apalis.jobs
+        WHERE status NOT IN ('Queued', 'Running')
+          AND position('"session"'::bytea IN job) > 0
+    ) f
+    WHERE j.id = f.id AND j.job = f.old AND f.job <> f.old;
+    GET DIAGNOSTICS v_changed = ROW_COUNT;
+    RETURN v_changed;
 END;
 $$;
 
@@ -989,7 +1109,12 @@ pub async fn setup_database(
                 .bind(format!("{}.traces", quote_ident(schema)))
                 .fetch_one(pool)
                 .await?;
+            let forget_fn: Option<String> = sqlx::query_scalar("SELECT to_regprocedure($1)::text")
+                .bind(format!("{}.forget_users(interval)", quote_ident(schema)))
+                .fetch_one(pool)
+                .await?;
             if [
+                &forget_fn,
                 &exists,
                 &queues_tbl,
                 &flags_tbl,
@@ -1106,16 +1231,22 @@ pub async fn enqueue_many_jobs(
     pool: &PgPool,
     schema: &str,
     jobs: &[NewJob<'_>],
+    session: Option<&Session>,
 ) -> Result<Vec<String>, sqlx::Error> {
     // The jobs belong to the trace of the run that adds them; `OFFSET 0` sets it before it is read
     let sql = format!(
         "SELECT {}.enqueue_many($1)
-         FROM (SELECT set_config('request.traceparent', $2, true) OFFSET 0) t",
+         FROM (SELECT set_config('request.traceparent', $2, true), set_config('request.session', $3, true) OFFSET 0) t",
         quote_ident(schema)
     );
     sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(sqlx::types::Json(jobs))
         .bind(telemetry::traceparent().unwrap_or_default())
+        .bind(
+            session
+                .map(|s| serde_json::json!(s).to_string())
+                .unwrap_or_default(),
+        )
         .fetch_one(pool)
         .await
 }
@@ -1503,6 +1634,22 @@ pub async fn cleanup_jobs(
     sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(completed.as_secs_f64())
         .bind(dead.as_secs_f64())
+        .fetch_one(pool)
+        .await
+}
+
+/// Removes the claims of users from jobs that are too old to use them.
+pub async fn forget_users(
+    pool: &PgPool,
+    schema: &str,
+    max_age: Duration,
+) -> Result<i32, sqlx::Error> {
+    let sql = format!(
+        "SELECT {}.forget_users(make_interval(secs => $1))",
+        quote_ident(schema)
+    );
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(max_age.as_secs_f64())
         .fetch_one(pool)
         .await
 }

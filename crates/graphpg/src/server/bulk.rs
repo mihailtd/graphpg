@@ -2,29 +2,43 @@
 //!
 //! - `POST /export`: a GraphQL operation whose single root field is a connection, answered
 //!   as its nodes one per line (NDJSON) or as CSV, read from a server-side portal in batches,
-//!   so neither PostgreSQL nor the engine holds the whole result.
+//!   so neither PostgreSQL nor the engine holds the whole result. A client that reads slowly
+//!   does not keep a connection: the export gives it back, and goes on after the last row
+//!   (by its cursor) once the client has caught up.
 //! - `POST /import/{Type}`: `Create<Type>Input` rows, one JSON object per line (NDJSON),
 //!   checked like mutation input and streamed into a binary `COPY` of a staging table, then
 //!   inserted in one statement (converted to the columns' types as writes are) — in one
 //!   transaction: every row is inserted, or none.
+use super::documents::{Origin, VALIDATION_FAILED};
 use super::http::ServerState;
+use crate::catalog::models::CtiKind;
 use crate::catalog::DatabaseCatalog;
 use crate::compiler::{SqlCompiler, WriteContext, WriteVerb};
 use crate::execution::ExecutionError;
+use crate::plan::{OperationPlan, Step};
 use crate::planner::{PlannerError, QueryPlanner};
-use apollo_compiler::ExecutableDocument;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use futures::{SinkExt, StreamExt};
+use futures::channel::mpsc;
+use futures::StreamExt;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_postgres::types::{ToSql, Type};
 
 /// Rows fetched from the export's portal at a time.
 const EXPORT_BATCH: i32 = 1000;
+/// How long an export keeps its connection while the client does not read.
+const EXPORT_PATIENCE: Duration = Duration::from_secs(1);
+/// How long a client may not read, or send, before its export or import ends.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes a second an import must send on average, beyond the first `CLIENT_TIMEOUT`.
+const IMPORT_MIN_RATE: f64 = 1024.0;
+/// Longest line of an import.
+const IMPORT_MAX_LINE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
@@ -78,21 +92,15 @@ pub async fn export_handler(
             )
         }
     };
-    // The allow-list of persisted queries covers exports too
-    if let Some(persisted) = &state.persisted {
-        if !persisted.allows_text(&req.query) {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "the operation is not in the allow-list of persisted queries",
-                Some(serde_json::json!({ "code": "OPERATION_NOT_ALLOWED" })),
-            );
-        }
-    }
     let schema = state.current_schema();
     let catalog = state.current_catalog();
-    let doc = match ExecutableDocument::parse_and_validate(&schema, &req.query, "export.graphql") {
+    let doc = match state.parse_document(&req.query, Origin::Client, state.introspection) {
         Ok(doc) => doc,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string(), None),
+        Err(rejection) => {
+            let code = (rejection.code != VALIDATION_FAILED)
+                .then(|| serde_json::json!({ "code": rejection.code }));
+            return json_error(rejection.status, rejection.message, code);
+        }
     };
     let operation = match doc.operations.get(req.operation_name.as_deref()) {
         Ok(op) if op.operation_type.is_query() => op,
@@ -124,133 +132,76 @@ pub async fn export_handler(
         Ok(plan) => plan,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string(), None),
     };
-    let copy_sql = (catalog.server_version >= 190000 && format != ExportFormat::Csv)
-        .then(|| SqlCompiler::compile_rows_copy(&plan, format == ExportFormat::Json))
-        .flatten();
-    let portal_query = if copy_sql.is_some() {
-        None
-    } else if format == ExportFormat::Csv {
-        SqlCompiler::compile_rows(&plan)
+    let root = plan
+        .root_fields()
+        .first()
+        .and_then(|(_, id)| plan.get_step(*id));
+    if let Some(Step::PgConnection { last, offset, .. }) = root {
+        if last.is_some() || offset.is_some() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "an export has no `last` or `offset`: use `first`, `after` and `before`",
+                None,
+            );
+        }
+    }
+    let csv = format == ExportFormat::Csv;
+    let source = if resumable(&plan, &catalog) {
+        SqlCompiler::compile_rows_with_keys(&plan, !csv).map(|_| Source::Pages(plan))
     } else {
-        SqlCompiler::compile_rows_text(&plan)
+        let copy = (catalog.server_version >= 190000 && !csv)
+            .then(|| SqlCompiler::compile_rows_copy(&plan, format == ExportFormat::Json))
+            .flatten();
+        copy.map(Source::Copy).or_else(|| {
+            let query = if csv {
+                SqlCompiler::compile_rows(&plan)
+            } else {
+                SqlCompiler::compile_rows_text(&plan)
+            };
+            query.map(Source::Once)
+        })
     };
-    if copy_sql.is_none() && portal_query.is_none() {
+    let Some(source) = source else {
         return json_error(
             StatusCode::BAD_REQUEST,
             "an export's operation selects exactly one connection field (its `nodes`)",
             None,
         );
-    }
+    };
 
-    let mut client = match state.read_pool(None).await {
+    let client = match state.read_pool(None).await {
         Ok((client, _)) => client,
         Err(message) => return json_error(StatusCode::SERVICE_UNAVAILABLE, message, None),
     };
-    let (mut tx_out, rx) = futures::channel::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     tokio::spawn(async move {
-        let result: Result<(), tokio_postgres::Error> = async {
-            let transaction = client.transaction().await?;
-            if let Some(auth) = &auth_ctx {
-                auth.apply_on(&*transaction).await?;
+        let mut out = Out { tx };
+        let result = export(&state, client, auth_ctx.as_ref(), source, format, &mut out).await;
+        let message = match result {
+            Ok(()) | Err(ExportError::Gone) => return,
+            Err(ExportError::Stalled) => {
+                tracing::warn!("export ended: the client stopped reading");
+                "the client stopped reading".to_string()
             }
-            if let Some(copy_sql) = copy_sql {
-                let copy_stream = transaction.copy_out(&copy_sql).await?;
-                let mut copy_stream = std::pin::pin!(copy_stream);
-                let mut sent_any = false;
-                while let Some(chunk) = copy_stream.next().await {
-                    let bytes = chunk?;
-                    if !bytes.is_empty() {
-                        sent_any = true;
-                        if tx_out.send(Ok(bytes)).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                }
-                if format == ExportFormat::Json && !sent_any {
-                    let _ = tx_out.send(Ok(Bytes::from_static(b"[]\n"))).await;
-                }
-                return transaction.commit().await;
+            Err(ExportError::Database(err)) => {
+                tracing::warn!(error = %err, "export failed while streaming");
+                err.as_db_error()
+                    .map(|d| d.message().to_string())
+                    .unwrap_or_else(|| err.to_string())
             }
-            let query = portal_query.expect("checked above");
-            let statement = transaction.prepare(&query.sql).await?;
-            let params: Vec<&(dyn ToSql + Sync)> = query
-                .params
-                .iter()
-                .map(|p| p as &(dyn ToSql + Sync))
-                .collect();
-            let portal = transaction.bind(&statement, &params).await?;
-            let mut header: Option<Vec<String>> = None;
-            let mut first_json_item = true;
-            loop {
-                let rows = transaction.query_portal(&portal, EXPORT_BATCH).await?;
-                if rows.is_empty() {
-                    break;
-                }
-                let mut chunk = String::new();
-                for row in &rows {
-                    match format {
-                        ExportFormat::Csv => {
-                            let value: serde_json::Value = row.get(0);
-                            let keys = header.get_or_insert_with(|| {
-                                let keys: Vec<String> = value
-                                    .as_object()
-                                    .map(|o| o.keys().cloned().collect())
-                                    .unwrap_or_default();
-                                chunk.push_str(&csv_line(keys.iter().map(|k| Some(k.clone()))));
-                                keys
-                            });
-                            chunk.push_str(&csv_line(keys.iter().map(|k| csv_cell(value.get(k)))));
-                        }
-                        ExportFormat::Ndjson => {
-                            let raw: &str = row.get(0);
-                            chunk.push_str(raw);
-                            chunk.push('\n');
-                        }
-                        ExportFormat::Json => {
-                            let raw: &str = row.get(0);
-                            if first_json_item {
-                                chunk.push('[');
-                                first_json_item = false;
-                            } else {
-                                chunk.push(',');
-                            }
-                            chunk.push_str(raw);
-                        }
-                    }
-                }
-                if tx_out.send(Ok(Bytes::from(chunk))).await.is_err() {
-                    // The client went away
-                    return Ok(());
-                }
-                if rows.len() < EXPORT_BATCH as usize {
-                    break;
-                }
+            Err(ExportError::Unavailable(err)) => {
+                tracing::warn!(error = %err, "export failed while streaming");
+                err
             }
-            if format == ExportFormat::Json {
-                let closing = if first_json_item { "[]" } else { "]" };
-                if tx_out
-                    .send(Ok(Bytes::from_static(closing.as_bytes())))
-                    .await
-                    .is_err()
-                {
-                    return Ok(());
-                }
-            }
-            transaction.commit().await
+        };
+        // Rows already sent cannot be taken back: NDJSON gets a last error line, and the
+        // stream then ends with an error so the transfer is visibly incomplete
+        if format == ExportFormat::Ndjson && out.ready(CLIENT_TIMEOUT).await.is_ok() {
+            let line = serde_json::json!({ "error": message });
+            let _ = out.tx.start_send(Ok(Bytes::from(format!("{line}\n"))));
         }
-        .await;
-        if let Err(err) = result {
-            tracing::warn!(error = %err, "export failed while streaming");
-            // Rows already sent cannot be taken back: NDJSON gets a last error line, and the
-            // stream then ends with an error so the transfer is visibly incomplete
-            if format == ExportFormat::Ndjson {
-                let line = serde_json::json!({ "error": err.as_db_error().map(|d| d.message().to_string()).unwrap_or_else(|| err.to_string()) });
-                let _ = tx_out.send(Ok(Bytes::from(format!("{line}\n")))).await;
-            }
-            let _ = tx_out
-                .send(Err(std::io::Error::other(err.to_string())))
-                .await;
-        }
+        // A sender of its own has room for one more, however full the channel is
+        let _ = out.tx.clone().try_send(Err(std::io::Error::other(message)));
     });
 
     let content_type = match format {
@@ -261,6 +212,243 @@ pub async fn export_handler(
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     (StatusCode::OK, headers, Body::from_stream(rx)).into_response()
+}
+
+/// Where the rows of an export come from.
+enum Source {
+    /// Statements that each go on after the last row of the one before.
+    Pages(OperationPlan),
+    /// One statement, for rows without a unique order to go on from.
+    Once(crate::compiler::CompiledQuery),
+    /// One `COPY` (PostgreSQL 19), for the same.
+    Copy(String),
+}
+
+enum ExportError {
+    Database(tokio_postgres::Error),
+    Unavailable(String),
+    /// The client closed the connection.
+    Gone,
+    /// The client reads nothing.
+    Stalled,
+}
+
+impl From<tokio_postgres::Error> for ExportError {
+    fn from(err: tokio_postgres::Error) -> Self {
+        ExportError::Database(err)
+    }
+}
+
+/// Whether a cursor marks one row of `plan`'s connection: of a table or a view with a key. The
+/// rows of a function would be computed again for each page.
+fn resumable(plan: &OperationPlan, catalog: &DatabaseCatalog) -> bool {
+    let [(_, id)] = plan.root_fields() else {
+        return false;
+    };
+    match plan.get_step(*id) {
+        Some(Step::PgConnection {
+            schema,
+            table,
+            source: None,
+            ..
+        }) => {
+            // The key of a table with `INHERITS` children is not unique among their rows
+            let shared = catalog.cti.iter().any(|parent| {
+                parent.kind == CtiKind::Inherits
+                    && (&parent.schema, &parent.parent_table) == (schema, table)
+            });
+            let table = catalog.find_table(schema, table);
+            !shared && table.is_some_and(|t| !t.primary_key.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// The body of an export's answer.
+struct Out {
+    tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+}
+
+impl Out {
+    /// Waits until the client has read enough for another chunk.
+    async fn ready(&mut self, patience: Duration) -> Result<(), ExportError> {
+        let ready = futures::future::poll_fn(|cx| self.tx.poll_ready(cx));
+        match tokio::time::timeout(patience, ready).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(ExportError::Gone),
+            Err(_) => Err(ExportError::Stalled),
+        }
+    }
+
+    async fn send(&mut self, chunk: Bytes) -> Result<(), ExportError> {
+        self.ready(CLIENT_TIMEOUT).await?;
+        self.tx.start_send(Ok(chunk)).map_err(|_| ExportError::Gone)
+    }
+}
+
+/// Rows as text, in the format asked for.
+struct Writer {
+    format: ExportFormat,
+    /// The columns of a CSV, from the first row.
+    header: Option<Vec<String>>,
+    /// Whether a row was written.
+    any: bool,
+}
+
+impl Writer {
+    fn rows(&mut self, rows: &[tokio_postgres::Row]) -> String {
+        let mut chunk = String::new();
+        for row in rows {
+            match self.format {
+                ExportFormat::Csv => {
+                    let value: serde_json::Value = row.get(0);
+                    let keys = self.header.get_or_insert_with(|| {
+                        let keys: Vec<String> = value
+                            .as_object()
+                            .map(|o| o.keys().cloned().collect())
+                            .unwrap_or_default();
+                        chunk.push_str(&csv_line(keys.iter().map(|k| Some(k.clone()))));
+                        keys
+                    });
+                    chunk.push_str(&csv_line(keys.iter().map(|k| csv_cell(value.get(k)))));
+                }
+                ExportFormat::Ndjson => {
+                    chunk.push_str(row.get(0));
+                    chunk.push('\n');
+                }
+                ExportFormat::Json => {
+                    chunk.push(if self.any { ',' } else { '[' });
+                    chunk.push_str(row.get(0));
+                }
+            }
+            self.any = true;
+        }
+        chunk
+    }
+
+    fn end(&self) -> Option<&'static str> {
+        match (self.format, self.any) {
+            (ExportFormat::Json, true) => Some("]"),
+            (ExportFormat::Json, false) => Some("[]"),
+            _ => None,
+        }
+    }
+}
+
+/// Streams the rows of `source` to `out`, read as the request's role.
+async fn export(
+    state: &ServerState,
+    client: deadpool_postgres::Object,
+    auth: Option<&super::AuthSessionContext>,
+    mut source: Source,
+    format: ExportFormat,
+    out: &mut Out,
+) -> Result<(), ExportError> {
+    let mut client = Some(client);
+    let mut writer = Writer {
+        format,
+        header: None,
+        any: false,
+    };
+    // Each round has a connection of its own; there is a second one only after the client was slow
+    loop {
+        let mut connection = match client.take() {
+            Some(client) => client,
+            None => {
+                let read = state.read_pool(None).await;
+                read.map_err(ExportError::Unavailable)?.0
+            }
+        };
+        let transaction = connection.transaction().await?;
+        if let Some(auth) = auth {
+            auth.apply_on(&*transaction).await?;
+        }
+        let query = match &source {
+            Source::Copy(sql) => {
+                let rows = transaction.copy_out(sql).await?;
+                let mut rows = std::pin::pin!(rows);
+                while let Some(chunk) = rows.next().await {
+                    let chunk = chunk?;
+                    if !chunk.is_empty() {
+                        writer.any = true;
+                        out.send(chunk).await?;
+                    }
+                }
+                if format == ExportFormat::Json && !writer.any {
+                    out.send(Bytes::from_static(b"[]\n")).await?;
+                }
+                transaction.commit().await?;
+                return Ok(());
+            }
+            Source::Once(query) => query.clone(),
+            Source::Pages(plan) => {
+                SqlCompiler::compile_rows_with_keys(plan, format != ExportFormat::Csv)
+                    .expect("compiled before the export began")
+            }
+        };
+        let statement = transaction.prepare(&query.sql).await?;
+        let params: Vec<&(dyn ToSql + Sync)> = query
+            .params
+            .iter()
+            .map(|p| p as &(dyn ToSql + Sync))
+            .collect();
+        let portal = transaction.bind(&statement, &params).await?;
+        loop {
+            let rows = transaction.query_portal(&portal, EXPORT_BATCH).await?;
+            let chunk = Bytes::from(writer.rows(&rows));
+            let Source::Pages(plan) = &mut source else {
+                if !chunk.is_empty() {
+                    out.send(chunk).await?;
+                }
+                if rows.len() < EXPORT_BATCH as usize {
+                    transaction.commit().await?;
+                    return finish(&writer, out).await;
+                }
+                continue;
+            };
+            if let Some(last) = rows.last() {
+                let keys: Vec<Option<String>> = last.get(1);
+                go_on_after(plan, SqlCompiler::cursor(&keys), rows.len());
+            }
+            if rows.len() < EXPORT_BATCH as usize {
+                // Nothing more to read: the rest needs no connection
+                transaction.commit().await?;
+                drop(connection);
+                if !chunk.is_empty() {
+                    out.send(chunk).await?;
+                }
+                return finish(&writer, out).await;
+            }
+            match out.ready(EXPORT_PATIENCE).await {
+                Ok(()) => out.send(chunk).await?,
+                Err(ExportError::Stalled) => {
+                    transaction.commit().await?;
+                    drop(connection);
+                    out.send(chunk).await?;
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+async fn finish(writer: &Writer, out: &mut Out) -> Result<(), ExportError> {
+    match writer.end() {
+        Some(end) => out.send(Bytes::from_static(end.as_bytes())).await,
+        None => Ok(()),
+    }
+}
+
+/// Makes `plan` the rest of itself, once `read` rows up to the one at `cursor` were read.
+fn go_on_after(plan: &mut OperationPlan, cursor: String, read: usize) {
+    // Checked by `resumable`: the root is the only connection without a parent
+    let root = plan.root_fields().first().map(|(_, id)| *id);
+    if let Some(Step::PgConnection { after, first, .. }) = root.and_then(|id| plan.get_step_mut(id))
+    {
+        *after = Some(cursor);
+        *first = first.map(|n| n.saturating_sub(read));
+    }
 }
 
 /// A CSV record (RFC 4180): fields quoted when they hold separators, quotes or line breaks.
@@ -401,6 +589,11 @@ impl From<tokio_postgres::Error> for ImportError {
     }
 }
 
+/// How long an import may have waited for its client in all, once it has sent `received` bytes.
+fn import_patience(received: usize) -> Duration {
+    CLIENT_TIMEOUT + Duration::from_secs_f64(received as f64 / IMPORT_MIN_RATE)
+}
+
 /// Streams the rows of `body` into `table`; returns how many were inserted.
 async fn import(
     state: &ServerState,
@@ -417,6 +610,9 @@ async fn import(
         .await?;
     let mut stream = body.into_data_stream();
     let mut pending = Vec::<u8>::new();
+    // The import holds a connection, so a client that keeps it waiting is cut off
+    let mut received = 0usize;
+    let mut waited = Duration::ZERO;
     let mut line_no = 0usize;
     // Set by the first row: its fields are every row's
     let mut columns: Option<Vec<crate::plan::ColumnValue>> = None;
@@ -442,7 +638,17 @@ async fn import(
 
     let mut finished = false;
     while !finished {
-        let chunk = match stream.next().await {
+        let patience = import_patience(received).saturating_sub(waited);
+        let asked = Instant::now();
+        let next = tokio::time::timeout(patience, stream.next())
+            .await
+            .map_err(|_| {
+                ImportError::Body(format!(
+                    "the request body came too slowly after line {line_no} (nothing was imported)"
+                ))
+            })?;
+        waited += asked.elapsed();
+        let chunk = match next {
             Some(Ok(chunk)) => chunk,
             Some(Err(err)) => {
                 return Err(ImportError::Body(format!(
@@ -454,10 +660,22 @@ async fn import(
                 Bytes::new()
             }
         };
-        pending.extend_from_slice(&chunk);
+        received += chunk.len();
+        // `pending` has no line break yet: only the new bytes are searched
         let mut lines: Vec<Vec<u8>> = Vec::new();
-        while let Some(at) = pending.iter().position(|b| *b == b'\n') {
-            lines.push(pending.drain(..=at).collect());
+        let mut rest = &chunk[..];
+        while let Some(at) = rest.iter().position(|b| *b == b'\n') {
+            pending.extend_from_slice(&rest[..=at]);
+            lines.push(std::mem::take(&mut pending));
+            rest = &rest[at + 1..];
+        }
+        pending.extend_from_slice(rest);
+        if pending.len() > IMPORT_MAX_LINE {
+            return Err(ImportError::Body(format!(
+                "line {} is longer than {} MB: write one row per line",
+                line_no + lines.len() + 1,
+                IMPORT_MAX_LINE / 1024 / 1024
+            )));
         }
         if finished && !pending.is_empty() {
             lines.push(std::mem::take(&mut pending));

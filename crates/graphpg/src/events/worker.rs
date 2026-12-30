@@ -101,6 +101,8 @@ impl Worker {
             config,
             http: reqwest::Client::builder()
                 .user_agent(concat!("graphpg/", env!("CARGO_PKG_VERSION")))
+                .redirect(redirects())
+                .referer(false)
                 .build()
                 .expect("an HTTP client"),
             shapes: Mutex::default(),
@@ -439,6 +441,38 @@ pub fn sign(secret: &str, id: &str, timestamp: i64, body: &str) -> String {
 }
 
 /// POSTs `body`; `Err` with why it was not acknowledged.
+/// Follows a redirect on the same server, or to its encrypted address: the headers can be secret,
+/// and the rows are for that server. And only those that send the event again (307 and 308); after
+/// the others, a request goes on without its body.
+fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let (from, to) = (&attempt.previous()[0], attempt.url());
+        let encrypted = from.scheme() == "http"
+            && to.scheme() == "https"
+            && from.host() == to.host()
+            && from.port_or_known_default() == Some(80)
+            && to.port_or_known_default() == Some(443);
+        let same = from.origin() == to.origin() || encrypted;
+        let again = matches!(attempt.status().as_u16(), 307 | 308);
+        if same && again && attempt.previous().len() <= 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Where a redirect that was not followed leads, without what may be secret in the address.
+fn moved(response: &reqwest::Response) -> Option<String> {
+    let location = response.headers().get(reqwest::header::LOCATION)?;
+    let mut to = response.url().join(location.to_str().ok()?).ok()?;
+    to.set_query(None);
+    to.set_fragment(None);
+    let _ = to.set_username("");
+    let _ = to.set_password(None);
+    response.status().is_redirection().then(|| to.to_string())
+}
+
 async fn send(
     http: &reqwest::Client,
     hook: &WebhookConfig,
@@ -470,6 +504,10 @@ async fn send(
     let status = response.status();
     if status.is_success() {
         Ok(())
+    } else if let Some(to) = moved(&response) {
+        Err(format!(
+            "HTTP {status}: the server sends the event on to {to}, where graphpg does not follow: set `url` to that address if it is right"
+        ))
     } else {
         let text = response.text().await.unwrap_or_default();
         let text: String = text.chars().take(200).collect();

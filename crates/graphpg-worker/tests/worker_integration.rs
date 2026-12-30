@@ -878,6 +878,7 @@ async fn job_key_mode_replace_preserve_and_enqueue_many() {
                 flags: vec![],
             },
         ],
+        None,
     )
     .await
     .unwrap();
@@ -2668,6 +2669,40 @@ async fn board_password_login() {
     assert_eq!(pause(None).await.unwrap().status(), StatusCode::FORBIDDEN);
     let paused = pause(Some("x-graphpg-board")).await.unwrap();
     assert_eq!(paused.status(), StatusCode::OK);
+
+    // Nor can it use the password that the browser sends by itself, or a board without a sign-in
+    let open = board_app(connect_and_setup().await, BoardConfig::default());
+    for app in [&app, &open] {
+        for (headers, status) in [
+            (
+                vec![("sec-fetch-site", "cross-site")],
+                StatusCode::FORBIDDEN,
+            ),
+            (vec![("sec-fetch-site", "same-site")], StatusCode::FORBIDDEN),
+            (
+                vec![("origin", "https://evil.example")],
+                StatusCode::FORBIDDEN,
+            ),
+            (vec![("origin", "null")], StatusCode::FORBIDDEN),
+            (vec![("sec-fetch-site", "same-origin")], StatusCode::OK),
+            (
+                vec![("origin", "http://board.example:3003")],
+                StatusCode::OK,
+            ),
+            (vec![], StatusCode::OK),
+        ] {
+            let target = format!("t_{}", Uuid::now_v7().simple());
+            let mut request = Request::post(format!("/api/v1/graphpg/targets/{target}/pause"))
+                .header("host", "board.example:3003")
+                .header("authorization", "Basic b3BzOnMzY3JldDogeWVz");
+            for (name, value) in &headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), status, "{headers:?}");
+        }
+    }
 
     // Scripts can use HTTP Basic authentication ("ops:s3cret: yes", "ops:wrong")
     for (value, status) in [
@@ -4511,4 +4546,488 @@ telemetry:
         .execute(&pool)
         .await
         .unwrap();
+}
+
+/// Steps with `run_as: user` reach what Row-Level Security lets the user see, and nothing else.
+#[tokio::test]
+async fn steps_have_the_rights_of_the_user() {
+    let files = Files::default();
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = seen.clone();
+    let pool = connect_and_setup().await;
+    let db = pool.clone();
+    let router = Router::new()
+        .route(
+            "/graphql",
+            post(move |headers: HeaderMap| async move {
+                let text = |name: &str| {
+                    let value = headers.get(name).map(|v| v.to_str().unwrap().to_string());
+                    value.unwrap_or_default()
+                };
+                let request = (text("authorization"), text("x-graphpg-run"));
+                // As graphpg does, which finds the user however early in the run it asks
+                if !request.1.is_empty() {
+                    let sql = "SELECT graphpg_worker.run_session($1) ->> 'user'";
+                    let user: Option<String> = sqlx::query_scalar(sql)
+                        .bind(&request.1)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap();
+                    assert_eq!(user.as_deref(), Some("alice"));
+                }
+                requests.lock().unwrap().push(request);
+                Json(json!({ "data": { "ok": true } }))
+            }),
+        )
+        .route(
+            "/token",
+            post(|headers: HeaderMap, body: String| async move {
+                assert!(headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Basic "));
+                assert_eq!(body, "grant_type=client_credentials&scope=openid");
+                Json(json!({ "access_token": "own-token", "expires_in": 3600 }))
+            }),
+        )
+        .route("/pages/{user}/{file}", get(|| async { "a page" }))
+        .fallback(storage)
+        .with_state(files.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let mails = Arc::new(Mutex::new(Vec::new()));
+    let smtp = mail_server(mails.clone()).await;
+
+    let (schema, role) = (unique("own"), unique("app_user"));
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA {schema};
+         CREATE ROLE {role} NOLOGIN;
+         CREATE FUNCTION {schema}.me() RETURNS text LANGUAGE sql STABLE
+             AS $$ SELECT current_setting('request.jwt.claims', true)::jsonb ->> 'sub' $$;
+         CREATE TABLE {schema}.notes (id int PRIMARY KEY, owner text, body text);
+         CREATE TABLE {schema}.files (key text, owner text);
+         CREATE TABLE {schema}.people (email text, owner text);
+         CREATE TABLE {schema}.requests (id int PRIMARY KEY, target text);
+         CREATE TABLE {schema}.late (who text);
+         CREATE FUNCTION {schema}.note_role() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN UPDATE {schema}.notes SET body = current_user || '' WHERE id = NEW.id; RETURN NULL; END $$;
+         INSERT INTO {schema}.notes VALUES (1, 'alice', 'a'), (2, 'bob', 'b');
+         INSERT INTO {schema}.files VALUES ('alice/1.txt', 'alice'), ('bob/2.txt', 'bob');
+         INSERT INTO {schema}.people VALUES ('ann@example.com', 'alice'), ('ben@example.com', 'bob');
+         ALTER TABLE {schema}.notes ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE {schema}.files ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE {schema}.people ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON {schema}.notes USING (owner = {schema}.me());
+         CREATE POLICY own ON {schema}.files USING (owner = {schema}.me());
+         CREATE POLICY own ON {schema}.people USING (owner = {schema}.me());
+         GRANT USAGE ON SCHEMA {schema} TO {role};
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {schema}.notes, {schema}.files, {schema}.people, {schema}.requests TO {role};
+         CREATE CONSTRAINT TRIGGER late AFTER INSERT ON {schema}.notes DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW EXECUTE FUNCTION {schema}.note_role();"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    {
+        let mut files = files.lock().unwrap();
+        for key in ["alice/1.txt", "bob/2.txt"] {
+            files.insert(
+                format!("/docs/{key}"),
+                ("text/plain".into(), key.as_bytes().to_vec()),
+            );
+        }
+    }
+
+    let queue = unique("q_user");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ max_attempts: 1, backoff: 50ms }} }} }}
+  graphql: {{ api: {{ url: 'http://{addr}/graphql', oauth: {{ token_url: 'http://{addr}/token', client_id: worker, client_secret: s, scope: openid }} }} }}
+  s3:
+    docs: {{ endpoint: 'http://{addr}', bucket: docs, access_key_id: id, secret_access_key: key, access: 'SELECT EXISTS (SELECT 1 FROM {schema}.files WHERE key = $1)' }}
+    open: {{ endpoint: 'http://{addr}', bucket: docs, access_key_id: id, secret_access_key: key }}
+  http: {{ api: {{ url: 'http://{addr}/pages', access: \"SELECT $2 = 'GET' AND $1 LIKE '%/' || {schema}.me() || '/%'\" }} }}
+  smtp: {{ mail: {{ url: 'smtp://{smtp}', from: shop@example.com, access: 'SELECT EXISTS (SELECT 1 FROM {schema}.people WHERE email = $1);' }} }}"
+    ))
+    .await;
+
+    // Starts `name` as graphpg does for a mutation of `user`: with the role and the claims
+    let start = async |name: &str, user: Option<&str>, target: &str| -> String {
+        let mut tx = pool.begin().await.unwrap();
+        if let Some(user) = user {
+            let claims = json!({ "sub": user }).to_string();
+            sqlx::query(
+                "SELECT set_config('request.jwt.claims', $1, true), set_config('request.user', $2, true),
+                        set_config('request.session', '[\"role\", \"request.jwt.claims\"]', true),
+                        set_config('role', $3, true)",
+            )
+            .bind(claims)
+            .bind(user)
+            .bind(&role)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        let id = rand_id();
+        let sql = format!("INSERT INTO {schema}.requests VALUES ($1, $2)");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(target)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..100 {
+            let found: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM apalis.jobs WHERE job_type = $1
+                 AND convert_from(job, 'UTF8')::jsonb ->> 'target' = $2
+                 AND (convert_from(job, 'UTF8')::jsonb #>> '{payload,new,id}')::int = $3",
+            )
+            .bind(&queue)
+            .bind(name)
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if let Some(found) = found {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no run of {name}");
+    };
+    // A workflow of its own that starts on `requests`; the others stop doing so
+    let save = async |steps: &str| -> String {
+        let name = unique("as_user");
+        let yaml = format!(
+            "queue: {queue}\non_change: {{ table: {schema}.requests, operations: [insert] }}\nrun_as: user\nsteps:\n{steps}"
+        );
+        worker.save(&name, &yaml).await;
+        name
+    };
+
+    let all = save(&format!(
+        r#"
+  - {{ name: notes, kind: sql, rows: true, statement: 'SELECT id, body, current_user::text AS role FROM {schema}.notes' }}
+  - {{ name: every, kind: sql, rows: true, run_as: system, statement: 'SELECT id FROM {schema}.notes WHERE id < 3' }}
+  - {{ name: foreign, kind: sql, statement: "UPDATE {schema}.notes SET body = 'x' WHERE id = 2" }}
+  - {{ name: list, kind: s3, connection: docs, operation: list, key: '""' }}
+  - {{ name: file, kind: s3, connection: docs, operation: get, key: '"alice/1.txt"' }}
+  - {{ name: page, kind: http, connection: api, method: GET, url: alice/1.txt }}
+  - {{ name: api, kind: graphql, query: '{{ ok }}' }}
+  - {{ name: api_system, kind: graphql, run_as: system, query: '{{ ok }}' }}
+  - {{ name: mail, kind: email, to: '"Ann <ann@example.com>"', subject: Hi, text: Hi }}
+  - {{ name: add, kind: sql, statement: "INSERT INTO {schema}.notes VALUES (10, 'alice', 'new')" }}
+"#
+    ))
+    .await;
+    let id = start(&all, Some("alice"), "").await;
+    let job = worker.finished(&id).await;
+    assert_eq!(job["status"], "Done", "{job}");
+    let output = |name: &str| step(&job, name)["output"].clone();
+    assert_eq!(
+        output("notes"),
+        json!([{ "id": 1, "body": "a", "role": role }])
+    );
+    assert_eq!(output("every"), json!([{ "id": 1 }, { "id": 2 }]));
+    assert_eq!(output("foreign"), json!({ "affected": 0 }));
+    let objects = output("list")["objects"].clone();
+    assert_eq!(objects.as_array().unwrap().len(), 1, "{objects}");
+    assert_eq!(objects[0]["key"], "alice/1.txt");
+    assert_eq!(output("file")["size"], 11);
+    assert_eq!(output("page")["body"], "a page");
+    assert_eq!(mails.lock().unwrap().len(), 1);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            ("GraphpgRun own-token".to_string(), id.clone()),
+            ("Bearer own-token".to_string(), String::new())
+        ]
+    );
+    // A trigger that was put off to the commit had the rights of the user too
+    let late = format!("SELECT body FROM {schema}.notes WHERE id = 10");
+    let late: String = sqlx::query_scalar(sqlx::AssertSqlSafe(late))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(late, role);
+
+    // The claims are for graphpg and only while the run runs, and not for the job page
+    let session = "SELECT graphpg_worker.run_session($1)";
+    let over: Option<Value> = sqlx::query_scalar(session)
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(over, None);
+    assert!(!job.to_string().contains("request.jwt.claims"), "{job}");
+    // Once the run is done, only who it was stays
+    let stored = async |id: &str| -> Value {
+        let sql =
+            "SELECT convert_from(job, 'UTF8')::jsonb -> 'session' FROM apalis.jobs WHERE id = $1";
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let kept = stored(&id).await;
+    assert_eq!(
+        (&kept["user"], &kept["settings"]),
+        (&json!("alice"), &json!([]))
+    );
+    let public: bool = sqlx::query_scalar(
+        "SELECT has_function_privilege($1, 'graphpg_worker.run_session(text)', 'EXECUTE')",
+    )
+    .bind(&role)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!public);
+    worker
+        .send("DELETE", &format!("workflows/{all}"), json!({}))
+        .await;
+
+    // Nothing of someone else, whichever way
+    let denied = [
+        ("{ name: s, kind: s3, connection: docs, operation: get, key: '\"bob/2.txt\"' }", "no access"),
+        ("{ name: s, kind: s3, connection: docs, operation: get, key: '\"alice/../bob/2.txt\"', run_as: system }", "`.` or `..`"),
+        ("{ name: s, kind: s3, connection: docs, operation: put, key: '\"bob/2.txt\"', content: '\"x\"' }", "no access"),
+        ("{ name: s, kind: s3, connection: docs, operation: delete, key: '\"bob/2.txt\"' }", "no access"),
+        ("{ name: s, kind: s3, connection: docs, operation: presign, key: '\"bob/2.txt\"' }", "no access"),
+        ("{ name: s, kind: email, to: '\"ann@example.com, ben@example.com\"', subject: Hi, text: Hi }", "no access"),
+        ("{ name: s, kind: email, to: '\"ann@example.com\"', cc: '\"ben@example.com\"', subject: Hi, text: Hi }", "no access"),
+        ("{ name: s, kind: http, connection: api, method: GET, url: bob/2.txt }", "no access"),
+        ("{ name: s, kind: http, connection: api, method: PUT, url: alice/1.txt }", "no access"),
+    ];
+    for (step_yaml, why) in denied {
+        let name = save(&format!("  - {step_yaml}")).await;
+        let job = worker
+            .finished(&start(&name, Some("alice"), "").await)
+            .await;
+        assert_eq!(job["status"], "Killed", "{step_yaml}: {job}");
+        // It can be run again as the user, until the request is too long ago
+        let id = job["id"].as_str().unwrap();
+        assert_ne!(stored(id).await["settings"], json!([]));
+        let forget = async |age: &str| {
+            let sql = "SELECT graphpg_worker.forget_users($1::interval)";
+            sqlx::query(sql).bind(age).execute(&pool).await.unwrap();
+        };
+        forget("1 day").await;
+        assert_ne!(stored(id).await["settings"], json!([]));
+        sqlx::query(
+            "UPDATE apalis.jobs SET job = convert_to(jsonb_set(convert_from(job, 'UTF8')::jsonb,
+                 '{session,at}', to_jsonb(now() - interval '2 days'))::text, 'UTF8') WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        forget("1 day").await;
+        let kept = stored(id).await;
+        assert_eq!(
+            (&kept["user"], &kept["settings"]),
+            (&json!("alice"), &json!([]))
+        );
+        let error = step(&job, "s")["error"].as_str().unwrap().to_string();
+        assert!(error.contains(why), "{step_yaml}: {error}");
+        worker
+            .send("DELETE", &format!("workflows/{name}"), json!({}))
+            .await;
+    }
+    assert_eq!(mails.lock().unwrap().len(), 1, "no further email");
+    assert_eq!(files.lock().unwrap().len(), 2, "the files are as they were");
+
+    // Without a user it does not run with other rights, whoever starts it
+    let name = save(&format!(
+        "  - {{ name: s, kind: sql, rows: true, statement: 'SELECT id FROM {schema}.notes' }}"
+    ))
+    .await;
+    for id in [
+        start(&name, None, "").await,
+        worker.run(&name, json!({})).await,
+    ] {
+        let job = worker.finished(&id).await;
+        assert_eq!(job["status"], "Killed", "{job}");
+        let error = step(&job, "s")["error"].as_str().unwrap().to_string();
+        assert!(error.contains("no signed-in user"), "{error}");
+    }
+    worker
+        .send("DELETE", &format!("workflows/{name}"), json!({}))
+        .await;
+
+    // A job that a step adds belongs to the same user, if the step does
+    let child = unique("child");
+    let yaml = format!("queue: {queue}\nrun_as: user\nsteps: [{{ name: s, kind: sql, rows: true, statement: 'SELECT id FROM {schema}.notes ORDER BY id' }}]");
+    worker.save(&child, &yaml).await;
+    for (run_as, status) in [("user", "Done"), ("system", "Killed")] {
+        let parent = save(&format!(
+            "  - {{ name: s, kind: enqueue, run_as: {run_as}, target: {child}, payloads: '{{from: \"{run_as}\"}}' }}"
+        ))
+        .await;
+        worker
+            .finished(&start(&parent, Some("bob"), "").await)
+            .await;
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM apalis.jobs WHERE job_type = $1
+             AND convert_from(job, 'UTF8')::jsonb #>> '{payload,from}' = $2",
+        )
+        .bind(&queue)
+        .bind(run_as)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let job = worker.finished(&id).await;
+        assert_eq!(job["status"], status, "{job}");
+        if status == "Done" {
+            assert_eq!(step(&job, "s")["output"], json!([{ "id": 2 }]));
+        }
+        worker
+            .send("DELETE", &format!("workflows/{parent}"), json!({}))
+            .await;
+    }
+
+    // What cannot work is said when it is saved
+    let problems = async |yaml: String| -> String {
+        let body = reqwest::Client::new()
+            .put(format!("{}/workflows/{}", worker.base, unique("bad")))
+            .header("content-type", "application/yaml")
+            .body(yaml)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body.status(), 422);
+        body.text().await.unwrap()
+    };
+    for (step, why) in [
+        (
+            "kind: s3, connection: open, operation: list, key: '\"\"'",
+            "needs an `access` query",
+        ),
+        (
+            "kind: http, method: GET, url: 'https://example.com'",
+            "needs a `connection`",
+        ),
+        (
+            "kind: sql, statement: SELECT 1, role: postgres",
+            "is that of the user",
+        ),
+    ] {
+        let yaml = format!("queue: {queue}\nrun_as: user\nsteps: [{{ name: s, {step} }}]");
+        let answer = problems(yaml).await;
+        assert!(answer.contains(why), "{answer}");
+    }
+    let yaml = format!("queue: {queue}\nrun_as: user\nschedule: {{ cron: '0 3 * * *' }}\nsteps: [{{ name: s, kind: sql, statement: SELECT 1 }}]");
+    assert!(problems(yaml).await.contains("without a user"));
+
+    worker.stop().await;
+    let clean = format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role};");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(clean))
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+fn rand_id() -> i32 {
+    (Uuid::now_v7().as_u128() & 0x3fff_ffff) as i32
+}
+
+/// Secrets and data stay with the server they were sent to.
+#[tokio::test]
+async fn requests_do_not_follow_to_another_server() {
+    use axum::response::Redirect;
+    let serve = async |app: Router| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    };
+    let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::default();
+    let log = seen.clone();
+    let any = move |headers: HeaderMap| async move {
+        log.lock().unwrap().push(headers);
+        Json("elsewhere")
+    };
+    let elsewhere = serve(Router::new().route("/", axum::routing::any(any))).await;
+    let to = format!("{elsewhere}/?token=secret");
+    let moved = move || async move { Redirect::temporary(&to) };
+    let base = serve(
+        Router::new()
+            .route("/moved", axum::routing::any(moved))
+            .route(
+                "/same",
+                axum::routing::any(|| async { Redirect::temporary("/here") }),
+            )
+            .route("/here", axum::routing::any(|| async { Json("here") })),
+    )
+    .await;
+
+    let queue = unique("q_moved");
+    let worker = EditableWorker::start(&format!(
+        "  queues: {{ {queue}: {{ retry: {{ max_attempts: 1, backoff: 50ms }} }} }}
+  targets:
+    {queue}_same: {{ kind: http, queue: {queue}, url: '{base}/same' }}
+    {queue}_moved: {{ kind: http, queue: {queue}, url: '{base}/moved', headers: {{ x-api-key: k }} }}
+  http: {{ api: {{ url: '{base}', headers: {{ x-api-key: k }} }} }}"
+    ))
+    .await;
+    for (target, status) in [("same", "Done"), ("moved", "Killed")] {
+        let id: String = sqlx::query_scalar("SELECT graphpg_worker.enqueue($1, $2)")
+            .bind(&queue)
+            .bind(format!("{queue}_{target}"))
+            .fetch_one(&worker.pool)
+            .await
+            .unwrap();
+        let job = worker.finished(&id).await;
+        assert_eq!(job["status"], status, "{job}");
+        if status == "Killed" {
+            let text = job.to_string();
+            assert!(
+                text.contains(&elsewhere) && !text.contains("secret"),
+                "{text}"
+            );
+        }
+    }
+    for (step_yaml, body) in [
+        (
+            "connection: api, method: GET, url: same".to_string(),
+            Some("here"),
+        ),
+        ("connection: api, method: GET, url: moved".to_string(), None),
+        (
+            format!("method: GET, url: '{base}/moved', headers: {{ x-api-key: k }}"),
+            None,
+        ),
+        (
+            format!("method: POST, url: '{base}/moved', body: '\"data\"'"),
+            None,
+        ),
+        // Nothing in it is secret: such as a file that is kept elsewhere
+        (
+            format!("method: GET, url: '{base}/moved'"),
+            Some("elsewhere"),
+        ),
+    ] {
+        let name = unique("moved");
+        let yaml = format!("queue: {queue}\nsteps: [{{ name: s, kind: http, {step_yaml} }}]");
+        worker.save(&name, &yaml).await;
+        let job = worker.finished(&worker.run(&name, json!({})).await).await;
+        match body {
+            Some(body) => assert_eq!(step(&job, "s")["output"]["body"], body, "{job}"),
+            None => {
+                let error = step(&job, "s")["error"].as_str().unwrap().to_string();
+                assert!(
+                    error.contains(&elsewhere) && !error.contains("secret"),
+                    "{error}"
+                );
+            }
+        }
+        worker
+            .send("DELETE", &format!("workflows/{name}"), json!({}))
+            .await;
+    }
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].contains_key("referer"));
+    worker.stop().await;
 }

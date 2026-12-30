@@ -1,3 +1,4 @@
+use super::documents::{Origin, VALIDATION_FAILED};
 use crate::catalog::DatabaseCatalog;
 use crate::compiler::{CompiledOperation, CompiledQuery, SqlCompiler};
 use crate::execution::{ExecutionEngine, ExecutionError};
@@ -13,12 +14,9 @@ use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use deadpool_postgres::{
-    CreatePoolError, ManagerConfig, Pool, PoolConfig, RecyclingMethod, Runtime,
-};
+use deadpool_postgres::{ManagerConfig, Pool, PoolConfig, RecyclingMethod, Runtime, TimeoutType};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio_postgres::NoTls;
 use tracing::Instrument;
 
 #[derive(Debug, Default, Deserialize)]
@@ -689,9 +687,14 @@ impl ServerState {
             if !replica.standby.load(Ordering::Relaxed) {
                 continue;
             }
-            let Ok(client) = replica.pool.get().await else {
-                replica.standby.store(false, Ordering::Relaxed);
-                continue;
+            let client = match replica.pool.get().await {
+                Ok(client) => client,
+                // Busy, not gone
+                Err(deadpool_postgres::PoolError::Timeout(TimeoutType::Wait)) => continue,
+                Err(_) => {
+                    replica.standby.store(false, Ordering::Relaxed);
+                    continue;
+                }
             };
             let caught_up = match min_lsn {
                 None => true,
@@ -854,7 +857,7 @@ impl ServerState {
         headers: &HeaderMap,
     ) -> Result<Option<super::AuthSessionContext>, super::AuthError> {
         let mut ctx = match &self.auth {
-            Some(auth) => Some(auth.authenticate(headers).await?),
+            Some(auth) => Some(auth.authenticate(headers, &self.pool).await?),
             None => None,
         };
         if let Some(sql) = &self.pre_request_sql {
@@ -1035,8 +1038,11 @@ fn fixed_settings_changed(
         .collect()
 }
 
+/// How long a request waits for a connection when all are in use.
+const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Creates a PostgreSQL connection pool. Connections are opened lazily on first use.
-pub fn create_pool(database_url: &str, max_size: usize) -> Result<Pool, CreatePoolError> {
+pub fn create_pool(database_url: &str, max_size: usize) -> Result<Pool, crate::postgres::Error> {
     create_pool_with(database_url, max_size, None)
 }
 
@@ -1046,13 +1052,17 @@ pub fn create_pool_with(
     database_url: &str,
     max_size: usize,
     statement_timeout: Option<std::time::Duration>,
-) -> Result<Pool, CreatePoolError> {
+) -> Result<Pool, crate::postgres::Error> {
+    let target = crate::postgres::Target::parse(database_url)?;
     let mut cfg = deadpool_postgres::Config::new();
-    cfg.url = Some(database_url.to_string());
+    cfg.url = Some(target.url);
     cfg.manager = Some(ManagerConfig {
         recycling_method: RecyclingMethod::Fast,
     });
-    cfg.pool = Some(PoolConfig::new(max_size));
+    // Without it, requests would wait forever while others hold every connection
+    let mut pool = PoolConfig::new(max_size);
+    pool.timeouts.wait = Some(POOL_WAIT);
+    cfg.pool = Some(pool);
     // The timeout is set last, once the connection's setup has run: it is for requests. Set
     // when connecting (`-c statement_timeout`), it also bound the setup, and a setup slowed
     // past it (a busy server, a lock on the catalog, an extension's loader reading
@@ -1065,8 +1075,8 @@ pub fn create_pool_with(
         .into(),
         None => EXTENSION_SEARCH_PATH.into(),
     };
-    cfg.builder(NoTls)
-        .map_err(CreatePoolError::Config)?
+    let pool = cfg
+        .builder(target.tls)?
         .runtime(Runtime::Tokio1)
         .post_create(deadpool_postgres::Hook::async_fn(move |client, _| {
             let setup = setup.clone();
@@ -1077,8 +1087,8 @@ pub fn create_pool_with(
                     .map_err(deadpool_postgres::HookError::Backend)
             })
         }))
-        .build()
-        .map_err(CreatePoolError::Build)
+        .build()?;
+    Ok(pool)
 }
 
 /// Run on every new connection: the schemas of the installed extensions not on its
@@ -1513,8 +1523,9 @@ pub(crate) async fn execute_json(
     execute_internal(state, auth_ctx, req, peer, false).await
 }
 
-/// Answers an internal `/mcp` tool execution without subjecting it to `/graphql`'s separate
-/// persisted-query allow-list (`mcp` already validated and selected the operation from its own source).
+/// Answers a tool call of `/mcp`, which has already applied the allow-list of persisted queries
+/// to a text of the client's ([`ServerState::parse_document`]); tools of `@mcp` functions run
+/// graphpg's own text.
 pub(crate) async fn execute_mcp_json(
     state: Arc<ServerState>,
     auth_ctx: Option<super::AuthSessionContext>,
@@ -1605,6 +1616,19 @@ async fn answer_graphql(
     response
 }
 
+/// The answer to a request whose operation may not run.
+fn rejected(rejection: super::persisted::Rejection) -> Response {
+    errors_response(
+        rejection.status,
+        vec![GraphQLError {
+            message: rejection.message,
+            path: None,
+            extensions: Some(serde_json::json!({ "code": rejection.code })),
+        }],
+        None,
+    )
+}
+
 async fn run_graphql(
     state: Arc<ServerState>,
     request_headers: HeaderMap,
@@ -1653,17 +1677,7 @@ async fn run_authenticated(
             req.document_id.as_deref(),
         ) {
             Ok(query) => query,
-            Err(rejection) => {
-                return errors_response(
-                    rejection.status,
-                    vec![GraphQLError {
-                        message: rejection.message,
-                        path: None,
-                        extensions: Some(serde_json::json!({ "code": rejection.code })),
-                    }],
-                    None,
-                )
-            }
+            Err(rejection) => return rejected(rejection),
         }
     };
     let schema = state.current_schema();
@@ -1675,24 +1689,18 @@ async fn run_authenticated(
     };
 
     // 1. Parse and validate the document (once per distinct document)
-    let cached_doc = state.cache.document(&query);
-    crate::telemetry::metrics().cache("document", cached_doc.is_some());
-    let doc = match cached_doc {
-        Some(doc) => doc,
-        None => {
-            let parsed = tracing::info_span!("graphql.parse").in_scope(|| {
-                ExecutableDocument::parse_and_validate(&schema, &*query, "request.graphql")
-                    .map_err(|err| err.to_string())
-            });
-            match parsed {
-                Ok(doc) => {
-                    let doc = Arc::new(doc);
-                    state.cache.store_document(&query, doc.clone());
-                    doc
-                }
-                Err(message) => return error_response(StatusCode::BAD_REQUEST, message, None),
-            }
+    let origin = if bypass_persisted {
+        Origin::Trusted
+    } else {
+        Origin::Client
+    };
+    // Suggestions name parts of the schema, which is not to be shown without introspection
+    let doc = match state.parse_document(&query, origin, state.introspection) {
+        Ok(doc) => doc,
+        Err(rejection) if rejection.code == VALIDATION_FAILED => {
+            return error_response(rejection.status, rejection.message, None)
         }
+        Err(rejection) => return rejected(rejection),
     };
     let operation = match doc.operations.get(req.operation_name.as_deref()) {
         Ok(op) => op,

@@ -8,6 +8,9 @@ const connection = (section, label) => ({
   hint: `Of worker.${section} in the configuration, which keeps the secrets.`,
 });
 
+/** The kinds of steps that reach something, for which it matters whose rights they have. */
+export const WITH_RIGHTS = ["graphql", "http", "sql", "s3", "email", "enqueue"];
+
 export const KINDS = {
   graphql: {
     label: "GraphQL",

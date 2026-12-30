@@ -99,7 +99,7 @@ for await (const result of client.iterate({
 ```
 
 - The access token is read from `connection_init`'s payload: `Authorization` (`"Bearer …"`), or `token`, at its top or under `headers` or `connectionParams` (a token without a scheme is a bearer token). Without one there, the upgrade request's `Authorization` header is used (server-side clients can set it).
-- Queries and mutations can be sent over the same socket; each gets one `next`, then `complete`.
+- Queries and mutations can be sent over the same socket; each gets one `next`, then `complete`. Ten run at once on a socket, and further ones wait. Each operation counts for the [rate limit](configuration.md#rate-limits).
 - Every `keep_alive` the server sends a `ping` (clients answer `pong`), so proxies keep idle sockets open.
 - Close codes: `4400` invalid message, `4401` subscribe before `connection_ack`, `4403` invalid or expired token, `4406` wrong subprotocol, `4408` no `connection_init` within `init_timeout`, `4409` an id already in use, `4429` a second `connection_init`.
 

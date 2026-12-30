@@ -18,7 +18,6 @@ use crate::schema::SchemaBuilder;
 use futures::StreamExt;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_postgres::NoTls;
 
 /// Pause before a notification is acted on, so a migration's several `NOTIFY`s reload once.
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -141,7 +140,7 @@ pub(crate) async fn listen(
 ) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match tokio_postgres::connect(&database_url, NoTls).await {
+        match crate::postgres::connect(&database_url).await {
             Ok((client, mut connection)) => {
                 let (notified_tx, mut notified) = tokio::sync::mpsc::channel::<()>(16);
                 let wanted = channel.clone();

@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | [`INSERT ... ON CONFLICT DO SELECT`](https://www.postgresql.org/docs/19/sql-insert.html) | Atomic `connectOrCreate`, GraphQL `ConflictAction.SELECT`, and REST `resolution=select` in one probe with zero dead tuples | Two-CTE `WITH _found ... _new` (`connectOrCreate`); `SELECT` conflict action omitted from SDL / OpenAPI |
 | [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html) | Bounded standby wait via `database.replica_wait_timeout` for `X-Min-WAL-Position` read-your-writes | Immediate `pg_last_wal_replay_lsn() >= $1` check, falling back to primary if behind |
-| [`COPY ... (FORMAT json)` & `FORCE_ARRAY`](https://www.postgresql.org/docs/19/sql-copy.html) | Native server-side streaming for `POST /export` (`ndjson` and `"format": "json"`) | Zero-copy `::text` batched portal fetch (skips `serde_json::Value` round-trips) |
+| [`COPY ... (FORMAT json)` & `FORCE_ARRAY`](https://www.postgresql.org/docs/19/sql-copy.html) | `POST /export` (`ndjson` and `"format": "json"`) of functions, and of views without a key | Zero-copy `::text` batched portal fetch (skips `serde_json::Value` round-trips) |
 | [`IGNORE NULLS` / `RESPECT NULLS`](https://www.postgresql.org/docs/19/sql-expressions.html) | `lag`, `lead`, `firstValue`, `lastValue`, and `nthValue` with `ignoreNulls` in GraphQL and REST | Ranking and `runningSum` windows only; value window fields omitted from SDL / OpenAPI |
 | [`EXPLAIN (..., IO)`](https://www.postgresql.org/docs/19/sql-explain.html) & [`pg_stat_statements`](https://www.postgresql.org/docs/19/pgstatstatements.html) | Adds `IO` to `--debug-explain` and surfaces `genericPlanCalls` / `customPlanCalls` in `graphpg advise --statements` | `EXPLAIN (ANALYZE, BUFFERS, SERIALIZE, MEMORY)` and execution stats without plan-type split |
 | [`postgres_fdw`](https://www.postgresql.org/docs/19/postgres-fdw.html) & [`pg_stash_advice`](https://www.postgresql.org/docs/19/pgstashadvice.html) | `import_stats 'true'` advice for unanalyzed foreign tables; automatic array pushdown on prepared statements; external plan pinning | Manual foreign-table `ANALYZE`; local array filtering on foreign scans |
@@ -95,10 +95,8 @@ WAIT FOR LSN '<lsn>' WITH (MODE 'standby_replay', TIMEOUT '50ms', NO_THROW);
 
 ## 3. Streaming exports with `COPY ... (FORMAT json)`
 
-`POST /export` benefits on both major versions:
-
-- **PostgreSQL 19+**: homogeneous single-root connection exports compile into server-side `COPY (SELECT ...) TO STDOUT (FORMAT json)` for NDJSON (or `FORMAT json, FORCE_ARRAY` when `"format": "json"` is requested), with `$1..$N` parameters safely inlined via collision-free dollar-quoting ([`SqlCompiler::compile_rows_copy`](../crates/graphpg/src/compiler/sql.rs)). Empty `"format": "json"` exports emit `[]\n` so JSON consumers always receive valid JSON.
-- **PostgreSQL 18+ fallback**: parameterized or polymorphic exports that stay on portals now use `compile_rows_text` (`::text`), streaming UTF-8 JSON strings straight from PostgreSQL without parsing and re-serializing `serde_json::Value` per row in Rust.
+- **Tables, and views with a key**, are read in batches on both versions, each row's JSON as text straight from PostgreSQL. A client that reads slowly then holds no connection, because the export can go on after the last row ([exports](performance.md#exports)). A `COPY` cannot be continued, so it is not used here, although it is faster: a million rows took 0.8 s with it and 1.2 s in batches.
+- **Functions, and views without a key**, cannot be continued either way. PostgreSQL 19 streams them with `COPY (SELECT ...) TO STDOUT (FORMAT json)`, or `FORMAT json, FORCE_ARRAY` for `"format": "json"`, with the parameters written into the statement ([`SqlCompiler::compile_rows_copy`](../crates/graphpg/src/compiler/sql.rs)). An empty `"format": "json"` export is `[]`.
 
 ```bash
 curl -X POST localhost:4000/export \
@@ -168,7 +166,7 @@ PostgreSQL 19 compresses new large `text` and `jsonb` values with `lz4` instead 
 Measuring PostgreSQL 19 also showed where PostgreSQL 18 could do better. These changes apply to every version:
 
 - **`connectOrCreate` no longer fails under contention.** The 2-CTE form now names the unique key in `ON CONFLICT (<key>) DO NOTHING`. An insert that loses the race waits for the winning transaction instead of failing with `23505`, and returns no row. graphpg then runs the statement once more, and under `READ COMMITTED` its new snapshot finds the committed row. Under `REPEATABLE READ` or `SERIALIZABLE`, PostgreSQL raises `40001` instead, and the operation is retried as usual. It needs no extra privilege (`SELECT`, `INSERT`), and only `connectOrCreate` whose `where` and `create` agree on a unique key uses it. Any other `connectOrCreate` compiles as before. The difference that remains on PostgreSQL 19 is that `DO SELECT` resolves the race inside one statement, with no second run.
-- **Less work per exported row.** Exports that are not eligible for `COPY`, which means every export on PostgreSQL 18, stream each row's JSON as text from PostgreSQL, with no parse and re-serialize step in graphpg.
+- **Less work per exported row.** Exports that do not use `COPY` stream each row's JSON as text from PostgreSQL, with no parse and re-serialize step in graphpg.
 - **`jit = off`, a PostgreSQL 19 default that PostgreSQL 18 can use today.** graphpg's short statements rarely gain from JIT compilation, and a grouped aggregate over a whole table was 3–11% faster on PostgreSQL 18 without it. See [server settings](performance.md#server-settings).
 
 ## Benchmark
