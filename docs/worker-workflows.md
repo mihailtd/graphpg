@@ -351,6 +351,8 @@ The claims are those of the time of the request. If your policies look up what m
             scope: openid
     ```
 
+    The `token_url` must be `https://` (except on `localhost`), because the worker's secret is sent there.
+
     ```yaml
     # graphpg.yaml
     auth:

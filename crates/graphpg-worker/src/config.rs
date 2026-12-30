@@ -2025,6 +2025,13 @@ impl WorkerConfig {
                     endpoint.url
                 ));
             }
+            // The secret of the worker is sent there
+            let account = endpoint.oauth.as_ref();
+            if account.is_some_and(|account| !is_https_or_localhost(&account.token_url)) {
+                errors.push(format!(
+                    "worker.graphql.{name}.oauth.token_url must use https:// (except localhost/127.0.0.1)"
+                ));
+            }
         }
 
         for (name, connection) in &self.worker.http {
@@ -2417,6 +2424,28 @@ database:
 "#;
         let err = load_from_str(yaml).unwrap_err().to_string();
         assert!(err.contains("DATABASE_URL"), "{err}");
+    }
+
+    #[test]
+    fn the_secret_of_the_worker_is_only_sent_encrypted() {
+        let load = |token_url: &str| {
+            load_from_str(&format!(
+                "worker: {{ graphql: {{ api: {{ url: 'http://graphpg:4000/graphql', oauth: {{ token_url: '{token_url}', client_id: w, client_secret: s }} }} }} }}"
+            ))
+        };
+        for url in [
+            "https://idp.example.com/token",
+            "http://localhost:8080/token",
+        ] {
+            assert!(load(url).is_ok(), "{url}");
+        }
+        for url in ["http://idp.example.com/token", "idp.example.com/token"] {
+            let err = load(url).unwrap_err().to_string();
+            assert!(
+                err.contains("api.oauth.token_url must use https://"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

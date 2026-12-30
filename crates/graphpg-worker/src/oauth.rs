@@ -26,12 +26,12 @@ static TOKENS: LazyLock<Mutex<HashMap<Key, (String, Instant)>>> = LazyLock::new(
 /// A token that is valid for a while, or why there is none (without secrets).
 pub(crate) async fn token(
     http: &reqwest::Client,
-    account: &ClientCredentials,
+    provider: &ClientCredentials,
 ) -> Result<String, String> {
     let key = (
-        account.token_url.clone(),
-        account.client_id.clone(),
-        account.scope.clone(),
+        provider.token_url.clone(),
+        provider.client_id.clone(),
+        provider.scope.clone(),
     );
     // Held while asking: steps that run at the same time need one token
     let mut tokens = TOKENS.lock().await;
@@ -41,13 +41,13 @@ pub(crate) async fn token(
         }
     }
     let mut form = vec![("grant_type", "client_credentials")];
-    if !account.scope.is_empty() {
-        form.push(("scope", &account.scope));
+    if !provider.scope.is_empty() {
+        form.push(("scope", &provider.scope));
     }
     let answer = http
-        .post(&account.token_url)
+        .post(&provider.token_url)
         .timeout(TIMEOUT)
-        .basic_auth(&account.client_id, Some(&account.client_secret))
+        .basic_auth(&provider.client_id, Some(&provider.client_secret))
         .form(&form)
         .send()
         .await
