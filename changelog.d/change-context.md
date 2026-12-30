@@ -1,2 +1,0 @@
-- **Changes say who made them**: events of graphpg and `on_change` workflows have a `context` with the user, role, login, request, trace and transaction, and the worker can add claims of the token (`worker.changes.context`). Webhooks get a `traceparent` header. The triggers of `on_change` are made again once after the upgrade; with `install: manual`, run `graphpg events sql` and `graphpg-worker sql` again.
-- **An [audit example](docs/audit.md)**: who changed what, in a separate database, with old changes moved to Parquet files in S3.

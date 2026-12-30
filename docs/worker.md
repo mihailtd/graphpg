@@ -23,7 +23,7 @@ Run the published distroless image (`ghcr.io/mihailtd/graphpg-worker`):
 docker run --rm -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.9.0 --mode dev
+  ghcr.io/mihailtd/graphpg-worker:1.10.0 --mode dev
 ```
 
 Or build from source:

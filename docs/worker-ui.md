@@ -26,7 +26,7 @@ docker run -d -p 8081:8081 \
   -e DATABASE_URL=postgres://user:pass@host.docker.internal/mydb \
   -e BOARD_USERNAME=ops -e BOARD_PASSWORD="$BOARD_PASSWORD" \
   -v "$PWD/graphpg-worker.yaml:/app/graphpg-worker.yaml:ro" \
-  ghcr.io/mihailtd/graphpg-worker:1.9.0 --mode prod
+  ghcr.io/mihailtd/graphpg-worker:1.10.0 --mode prod
 ```
 
 | You want | Set |
