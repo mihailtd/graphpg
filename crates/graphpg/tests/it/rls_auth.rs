@@ -707,3 +707,65 @@ async fn test_signing_keys_are_discovered_from_the_issuer() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// graphpg-worker makes requests for the user of a run: with its own token, the claims of the run
+/// and the role of every user.
+#[tokio::test]
+async fn the_worker_acts_for_the_user_of_a_run() {
+    let (client, connection) = tokio_postgres::connect(common::db_url(), NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let claims = json!({ "sub": "alice" }).to_string();
+    let session = json!({ "user": "alice", "settings": [["role", "postgres"], ["request.jwt.claims", claims]] });
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS rls_worker CASCADE; CREATE SCHEMA rls_worker;
+             CREATE FUNCTION rls_worker.run_session(text) RETURNS jsonb LANGUAGE sql
+                 AS $$ SELECT CASE $1 WHEN 'run-1' THEN '{session}'::jsonb END $$"
+        ))
+        .await
+        .unwrap();
+    let auth = AuthConfig {
+        worker: Some(graphpg::config::models::WorkerAuthConfig {
+            subject: vec!["the-worker".into()],
+            schema: "rls_worker".into(),
+        }),
+        ..secret_config()
+    };
+    let app = setup_app(auth).await;
+    let query = json!({ "query": "{ documents { name } }" });
+    let send = async |app: &axum::Router, scheme: &str, sub: &str, run: Option<&str>| {
+        let own = token(json!({ "sub": sub }));
+        let mut headers = vec![("authorization", format!("{scheme} {own}"))];
+        headers.extend(run.map(|run| ("x-graphpg-run", run.to_string())));
+        let (status, _, body) = post(app, "/graphql", query.clone(), headers).await;
+        (status, body)
+    };
+
+    // Only the rows of Alice, although the run names a superuser
+    let (status, body) = send(&app, "GraphpgRun", "the-worker", Some("run-1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = &body["data"]["documents"];
+    assert_eq!(*rows, json!([{ "name": "Alice Smith" }]), "{body}");
+
+    // Not another account, a run that is over, or a missing one; nor with the header alone
+    for (sub, run) in [("bob", Some("run-1")), ("the-worker", Some("run-2"))] {
+        let (status, body) = send(&app, "GraphpgRun", sub, run).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{sub} {run:?}: {body}");
+    }
+    let (status, _) = send(&app, "GraphpgRun", "the-worker", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, body) = send(&app, "Bearer", "bob", Some("run-1")).await;
+    let rows = &body["data"]["documents"];
+    assert_eq!(*rows, json!([{ "name": "Bob Jones" }]), "{body}");
+
+    // Off unless it is configured
+    let app = setup_app(secret_config()).await;
+    let (status, _) = send(&app, "GraphpgRun", "the-worker", Some("run-1")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    client
+        .batch_execute("DROP SCHEMA rls_worker CASCADE")
+        .await
+        .unwrap();
+}

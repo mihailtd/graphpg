@@ -5,7 +5,6 @@ use crate::server::ServerState;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
-use tokio_postgres::NoTls;
 
 pub struct WatcherOptions {
     pub database_url: String,
@@ -25,8 +24,7 @@ pub fn start_schema_watcher(options: WatcherOptions, state: Arc<ServerState>) {
 /// DDL notifications (`NOTIFY graphpg_watch` from an event trigger) on a connection of their
 /// own: `None` when it cannot connect. The channel closes when the connection fails.
 async fn listen_for_ddl(options: &WatcherOptions) -> Option<tokio::sync::mpsc::Receiver<()>> {
-    let (client, mut connection) = match tokio_postgres::connect(&options.database_url, NoTls).await
-    {
+    let (client, mut connection) = match crate::postgres::connect(&options.database_url).await {
         Ok(connected) => connected,
         Err(e) => {
             tracing::warn!(error = %e, "dev mode: the schema watcher cannot connect; changes are found by polling");

@@ -3,6 +3,8 @@
 use crate::config::{RetryConfig, TargetConfig, UnknownTargetPolicy, WorkerConfig};
 use crate::db::{self, quote_ident, PauseSnapshot};
 use crate::metrics::{JobOutcome, WorkerMetrics};
+use crate::redirects::{self, Follow};
+use crate::session::Session;
 use crate::signing::sign_webhook;
 use crate::telemetry;
 use crate::workflow::Workflows;
@@ -29,6 +31,9 @@ pub struct JobEnvelope {
     /// The W3C trace of the request, or the run, that added the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
+    /// The user whose request, or run, added the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
 }
 
 #[derive(Debug, Error)]
@@ -147,15 +152,11 @@ pub struct JobExecutor {
 
 impl JobExecutor {
     pub fn new(pool: PgPool, config: &WorkerConfig, metrics: Arc<WorkerMetrics>) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("graphpg-worker/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .expect("reqwest HTTP client");
         let pause_cache = Arc::new(PauseCache::new(pool.clone(), config.worker.schema.clone()));
         Self {
-            workflows: Workflows::new(pool.clone(), http.clone(), config),
+            workflows: Workflows::new(pool.clone(), config),
             pool,
-            http,
+            http: redirects::client(Follow::SameServerAndRequest),
             targets: config.worker.targets.clone(),
             default_timeout: Duration::from_secs(30),
             unknown_target: config.worker.unknown_target,
@@ -341,7 +342,14 @@ impl JobExecutor {
                 Some(TargetConfig::Workflow(_)) | None => match &found {
                     Some(found) => {
                         self.workflows
-                            .run(found, &target_name, task_id, attempt, &envelope.payload)
+                            .run(
+                                found,
+                                &target_name,
+                                task_id,
+                                attempt,
+                                &envelope.payload,
+                                envelope.session.as_ref(),
+                            )
                             .await
                     }
                     None => Err(ExecutionError::Abort(format!(
@@ -420,6 +428,12 @@ impl JobExecutor {
         let status = resp.status();
         if status.is_success() {
             return Ok(());
+        }
+        if let Some(to) = redirects::target(status, resp.url(), resp.headers()) {
+            return Err(ExecutionError::Abort(format!(
+                "target `{}` sends the job on to {to}, where the worker does not follow: set its `url` to that address if it is right",
+                envelope.target
+            )));
         }
 
         let err_msg = format!("target `{}` returned HTTP {}", envelope.target, status);

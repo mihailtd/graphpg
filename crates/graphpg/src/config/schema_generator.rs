@@ -592,6 +592,7 @@ impl ConfigSchemaGenerator {
                     "path": { "type": "string", "description": "Endpoint path (default /mcp)" },
                     "server_name": { "type": "string", "description": "Server name returned in MCP initialize (default graphpg)" },
                     "mutations": Self::switch_described("Allow Mutation operations in `execute_query` and `VOLATILE` `@mcp` SQL functions (default false: read-only)"),
+                    "any_query": Self::switch_described("Let `execute_query` run any operation when `graphql.persisted_queries.allow_list` is on (default false: only listed ones)"),
                     "instructions": { "type": "string", "description": "Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance in `initialize.instructions` and `prompts/get`" },
                     "max_sdl_chars": { "type": "integer", "minimum": 1000, "description": "Longest `sdl` of a `search_schema` match, in characters (default 4500)" }
                 },
@@ -730,6 +731,19 @@ impl ConfigSchemaGenerator {
                         "authenticated": { "type": "string", "description": "Role of requests with a valid token; unset, the engine's database user" },
                         "anonymous": { "type": "string", "description": "Role of requests without a token; unset, they are rejected (401)" }
                     },
+                    "additionalProperties": false
+                },
+                "worker": {
+                    "type": "object",
+                    "description": "The graphpg-worker whose steps with `run_as: user` make requests with the rights of the user their run belongs to",
+                    "properties": {
+                        "subject": {
+                            "description": "`sub` of the worker's own access tokens",
+                            "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }]
+                        },
+                        "schema": { "type": "string", "minLength": 1, "description": "The worker's `worker.schema`, in this database (default `graphpg_worker`)" }
+                    },
+                    "required": ["subject"],
                     "additionalProperties": false
                 },
                 "session_variables": {

@@ -401,6 +401,7 @@ function Editor({ name, saved, copyOf, options, run }) {
             key={node.id}
             node={node}
             nodes={nodes}
+            runAs={meta.run_as}
             edges={edges}
             blocked={after}
             options={options}

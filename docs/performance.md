@@ -91,12 +91,35 @@ Writes wait for the WAL flush at commit, so their throughput follows the disk: `
 
 A `PERIOD` foreign key is served by a GiST index on the referencing columns and period (`CREATE INDEX ON entries USING gist (account_id, valid_at)`, `btree_gist` for the scalar columns); the `WITHOUT OVERLAPS` key's own GiST index serves `asOf` lookups and `history`.
 
+## Exports
+
+`POST /export` is for a download that someone waits for: a table as CSV, or the rows another program reads now.
+
+```bash
+curl -X POST https://api.example.com/export \
+  -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"query": "{ ordersConnection(filter: { status: { equalTo: \"paid\" } }) { nodes { id total } } }", "format": "csv"}'
+```
+
+It returns the rows the user may see, by Row-Level Security, with no limit on how many. graphpg holds only a few thousand of them at a time.
+
+**A slow client holds no database connection.** graphpg reads the rows in one transaction while the client keeps up. When the client stops reading for a second, graphpg gives the connection back, and continues after the last row once the client reads again. After 30 seconds without reading, the export ends.
+
+- While the client keeps up, the export is a snapshot: all rows are as they were at the start. After a pause, it goes on with the rows as they are then. No row is sent twice unless it moves in the sort order meanwhile. Sort by something that does not change, such as the primary key, when that matters.
+- This needs a table or view with a primary key ([declared with `@primaryKey`](views.md) for most views). Exports of a function, a view without a key, or a table with `INHERITS` children keep their connection to the end, or for 30 seconds without a reading client.
+- An export that ends early is visibly incomplete: the transfer fails, and NDJSON has a last line `{"error": "..."}`.
+- An export has no `last` and no `offset`; use `first`, `after` and `before`.
+
+A request that finds every connection of the pool in use waits up to 30 seconds for one, then gets a `503`.
+
+For regular or very large exports, a [workflow](worker-workflows.md) is the better place: it runs on a schedule, is repeated when it fails, and nobody has to wait for it.
+
 ## Operations
 
 - **Request cache**: a document is parsed and validated once; an operation run again with the same variables reuses its compiled SQL. Both are bounded, emptied on schema reloads, and pre-warmed at startup/reload from `graphql.persisted_queries.manifest` so persisted operations serve without cold-start planning latency. (Compiled statements depend on variable values — enum values, which fields an input sets, list lengths — so they are not shared across values.)
 - **Estimated counts**: `totalCount(estimate: true)` reads table statistics (`reltuples`, summed over partitions) without conditions and the planner's `EXPLAIN` estimate with them; nested connections count exactly.
-- **Streaming exports**: `POST /export` with a query whose single root field is a connection streams its nodes as NDJSON (`"format": "ndjson"`, the default), a JSON array (`"format": "json"`), or CSV (`"format": "csv"`). On PostgreSQL 19+, homogeneous exports stream directly from PostgreSQL via `COPY (SELECT ...) TO STDOUT (FORMAT json[, FORCE_ARRAY])`; on PostgreSQL 18 (or parameterized fallback cases), NDJSON and JSON read pre-serialized JSON text from a 1,000-row portal without intermediate Rust value allocations.
-- **COPY imports**: `POST /import/<Type>` with `Create<Type>Input` rows, one JSON object per line: checked like mutation input, streamed into a binary `COPY` of a staging table and inserted in one statement, in one transaction. Constraint violations are reported as in mutations.
+- **Streaming exports**: `POST /export` with a query whose single root field is a connection streams its nodes as NDJSON (`"format": "ndjson"`, the default), a JSON array (`"format": "json"`), or CSV (`"format": "csv"`). See [exports](#exports).
+- **COPY imports**: `POST /import/<Type>` with `Create<Type>Input` rows, one JSON object per line: checked like mutation input, streamed into a binary `COPY` of a staging table and inserted in one statement, in one transaction. Constraint violations are reported as in mutations. A line can be up to 16 MB. An import holds a connection while it runs, so it ends, with nothing imported, when the client sends too slowly: when graphpg has waited for it for more than 30 seconds in all, plus one second for each KB received.
 - **Read replicas**: `DATABASE_REPLICA_URLS` (comma-separated). Replicas that are standbys (`pg_is_in_recovery()`, checked every 10 s) serve queries round-robin; mutations run on the primary and return its WAL position in `X-WAL-Position`. A client sending it back as `X-Min-WAL-Position` reads from a replica once it has replayed that position, else falls back to the primary. On PostgreSQL 19+, setting `database.replica_wait_timeout` (e.g. `50ms`) issues `WAIT FOR LSN '...' WITH (MODE 'standby_replay', TIMEOUT '...', NO_THROW)` so standbys serve bursty read-your-writes traffic without falling back to the primary when lag is small.
 - **Atomic `connectOrCreate` (PostgreSQL 19+)**: `connectOrCreate` compiles to a single `INSERT ... ON CONFLICT (<key>) DO SELECT RETURNING ...` when `where` matches a valid unique key and `create` sets the same values, avoiding the 2-CTE `23505` concurrency race and dead tuples under contention.
 - **REST**: lists use the same keyset pagination and statements as GraphQL connections, so the same indexes serve both (`GET /rest/messages?order=-createdAt&first=20` wants `(created_at DESC, id)`). `X-Total-Count` is opt-in (`Prefer: count=exact`) because it scans every matching row; aggregates (`/aggregate`) read the filtered rows once, whatever the number of functions and groups; `include` paths are nested lateral joins and cost like GraphQL's nested connections (counted by `limits.cost`).

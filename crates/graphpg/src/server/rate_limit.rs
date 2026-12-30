@@ -33,7 +33,7 @@ pub const RESET_HEADER: HeaderName = HeaderName::from_static("ratelimit-reset");
 
 /// A rate: one request every `interval` nanoseconds, `burst` at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rate {
+pub(crate) struct Rate {
     interval: u64,
     burst: u64,
 }
@@ -73,6 +73,9 @@ impl Outcome {
         }
     }
 }
+
+/// Whom a request counts against, and the rate (`None`: not limited).
+pub(crate) type Client = (String, Option<Rate>);
 
 /// The buckets of every client this instance has seen recently.
 pub struct RateLimiter {
@@ -150,12 +153,12 @@ impl RateLimiter {
     }
 
     /// The client a request counts against and its rate (`None`: not limited).
-    async fn client(
+    pub(crate) async fn client(
         &self,
         state: &ServerState,
         headers: &HeaderMap,
         peer: Option<IpAddr>,
-    ) -> (String, Option<Rate>) {
+    ) -> Client {
         if let Some(auth) = &state.auth {
             if headers.contains_key(header::AUTHORIZATION) {
                 if let Some(id) = auth.verified_claim(headers, &self.key_claim).await {
@@ -166,6 +169,20 @@ impl RateLimiter {
         let ip = self.client_ip(peer, headers);
         let ip = ip.map_or_else(|| "unknown".to_string(), |ip| ip.to_string());
         (format!("ip:{ip}"), self.anonymous)
+    }
+
+    /// Takes one request of a client told apart by [`client`](Self::client): `Err` with the
+    /// seconds to wait when it has none left.
+    pub(crate) fn take_now(&self, client: &Client) -> Result<(), u64> {
+        let (key, Some(rate)) = client else {
+            return Ok(());
+        };
+        let outcome = self.take(key, *rate, self.now());
+        if outcome.allowed {
+            Ok(())
+        } else {
+            Err(outcome.retry_after)
+        }
     }
 
     /// The client's address: the peer, or when the peer is a trusted proxy, the last
@@ -242,9 +259,13 @@ async fn limit(state: Arc<ServerState>, request: Request, next: Next, api: Api) 
     response
 }
 
+pub(crate) fn message(retry_after: u64) -> String {
+    format!("too many requests: retry in {retry_after} s")
+}
+
 /// The answer to a limited request.
 fn limited(api: Api, retry_after: u64) -> Response {
-    let message = format!("too many requests: retry in {retry_after} s");
+    let message = message(retry_after);
     match api {
         Api::Graphql => {
             let body = serde_json::json!({

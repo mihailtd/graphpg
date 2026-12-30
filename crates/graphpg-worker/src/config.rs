@@ -263,6 +263,8 @@ pub struct WorkerSection {
     pub schedules: BTreeMap<String, ScheduleConfig>,
     #[serde(default)]
     pub changes: ChangesConfig,
+    #[serde(default)]
+    pub users: UsersConfig,
 }
 
 /// What `on_change` saves with a change.
@@ -279,6 +281,44 @@ impl Default for ChangesConfig {
         Self {
             context: default_change_context(),
         }
+    }
+}
+
+/// The users that runs belong to.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsersConfig {
+    /// How long after the request of a user its runs have their rights.
+    #[serde(default = "default_users_max_age")]
+    pub max_age: HumanDuration,
+}
+
+impl Default for UsersConfig {
+    fn default() -> Self {
+        Self {
+            max_age: default_users_max_age(),
+        }
+    }
+}
+
+fn default_users_max_age() -> HumanDuration {
+    HumanDuration(Duration::from_secs(7 * 24 * 3600))
+}
+
+/// Whose rights a step has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAs {
+    /// Those of the worker and its connections.
+    #[default]
+    System,
+    /// Those of the signed-in user whose request led to the run.
+    User,
+}
+
+impl RunAs {
+    fn is_system(&self) -> bool {
+        *self == Self::System
     }
 }
 
@@ -344,6 +384,7 @@ impl Default for WorkerSection {
             s3: BTreeMap::new(),
             schedules: BTreeMap::new(),
             changes: ChangesConfig::default(),
+            users: UsersConfig::default(),
         }
     }
 }
@@ -525,6 +566,9 @@ pub struct WorkflowDefinition {
     pub schedule: Option<WorkflowSchedule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_change: Option<ChangeTrigger>,
+    /// Of the steps that do not say it themselves.
+    #[serde(default, skip_serializing_if = "RunAs::is_system")]
+    pub run_as: RunAs,
     pub steps: Vec<StepConfig>,
     /// Whether the results of the steps stay in the database once the run succeeds.
     #[serde(default = "default_true")]
@@ -720,6 +764,9 @@ pub struct StepConfig {
     /// Skips the step (its result is `null`) unless this is neither `false` nor `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// That of the workflow when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<RunAs>,
     #[serde(flatten)]
     pub action: StepAction,
 }
@@ -853,6 +900,18 @@ pub enum S3Operation {
     List,
     /// A link to download the object, which works for a while.
     Presign,
+}
+
+impl S3Operation {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Put => "put",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Presign => "presign",
+        }
+    }
 }
 
 /// How bytes become JSON.
@@ -1063,9 +1122,23 @@ pub struct GraphqlEndpoint {
     pub headers: BTreeMap<String, String>,
     #[serde(default = "default_queue_timeout")]
     pub timeout: HumanDuration,
+    /// Signs the worker in with its own account, instead of an `Authorization` header.
+    #[serde(default)]
+    pub oauth: Option<ClientCredentials>,
     /// A file with the schema (SDL), for the editor when the API allows no introspection.
     #[serde(default)]
     pub schema: Option<std::path::PathBuf>,
+}
+
+/// An account of the worker at an OAuth 2.0 provider (the client credentials grant).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCredentials {
+    pub token_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    #[serde(default)]
+    pub scope: String,
 }
 
 /// An HTTP API that workflows call, with the secrets it needs.
@@ -1076,6 +1149,10 @@ pub struct HttpConnection {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Whether a user may use `$1` (the address) for `$2` (the method): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1085,6 +1162,10 @@ pub struct SmtpConnection {
     pub url: String,
     /// The sender, such as `Shop <orders@example.com>`.
     pub from: String,
+    /// Whether a user may use `$1` (an address) for `$2` (`send`): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1099,6 +1180,10 @@ pub struct S3Connection {
     /// `endpoint/bucket/key` instead of `bucket.endpoint/key`, as MinIO and others want.
     #[serde(default = "default_true")]
     pub path_style: bool,
+    /// Whether a user may use `$1` (the key) for `$2` (the operation): a query that
+    /// steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 fn default_s3_region() -> String {
@@ -1560,6 +1645,12 @@ impl WorkerConfig {
             for (field, message) in schedule_problems(&schedule.cron, &schedule.timezone) {
                 fail(None, &format!("schedule.{field}"), message);
             }
+            let user_step =
+                |step: &StepConfig| step.run_as.unwrap_or(workflow.run_as) == RunAs::User;
+            if workflow.steps.iter().any(user_step) {
+                let message = "starts runs without a user, which steps with `run_as: user` need";
+                fail(None, "schedule", message.into());
+            }
             if let Err(err) = workflow.payload(schedule.payload.clone()) {
                 fail(None, "schedule.payload", err);
             }
@@ -1605,6 +1696,9 @@ impl WorkerConfig {
                 fail(field, message);
             }
             self.check_action(&config.action, &is_target, &mut fail);
+            if config.run_as.unwrap_or(workflow.run_as) == RunAs::User {
+                self.check_user_step(&config.action, &mut fail);
+            }
         }
         match workflow.needs() {
             Err(problem) => problems.push(problem),
@@ -1629,6 +1723,47 @@ impl WorkerConfig {
             }
         }
         problems
+    }
+
+    /// What a step needs so that it can have the rights of a user.
+    fn check_user_step(&self, action: &StepAction, fail: &mut impl FnMut(&str, String)) {
+        let worker = &self.worker;
+        let (kind, access) = match action {
+            StepAction::Sql { role: Some(_), .. } => {
+                fail("role", "is that of the user, with `run_as: user`".into());
+                return;
+            }
+            StepAction::Http {
+                connection: None, ..
+            } => {
+                let message = "needs a `connection` with an `access` query, or `run_as: system`";
+                fail("run_as", message.into());
+                return;
+            }
+            StepAction::Http {
+                connection: Some(name),
+                ..
+            } => ("http", worker.http.get(name).map(|c| &c.access)),
+            StepAction::Email {
+                connection: name, ..
+            } => {
+                let found = connection(&worker.smtp, "smtp", name.as_deref());
+                ("smtp", found.ok().map(|c| &c.access))
+            }
+            StepAction::S3 {
+                connection: name, ..
+            } => {
+                let found = connection(&worker.s3, "s3", name.as_deref());
+                ("s3", found.ok().map(|c| &c.access))
+            }
+            _ => return,
+        };
+        if let Some(None) = access {
+            let message = format!(
+                "needs an `access` query at its connection in worker.{kind}, or `run_as: system`"
+            );
+            fail("run_as", message);
+        }
     }
 
     fn check_action(

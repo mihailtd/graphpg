@@ -441,8 +441,15 @@ impl Editor {
             json!({ "sdl": sdl.map_err(|err| Error::Api(format!("the schema file: {err}")))? })
         } else {
             let mut request = self.http.post(&endpoint.url).timeout(endpoint.timeout.0);
+            if let Some(account) = &endpoint.oauth {
+                let token = crate::oauth::token(&self.http, account).await;
+                let failed = |err| Error::Api(format!("the worker could not sign in: {err}"));
+                request = request.bearer_auth(token.map_err(failed)?);
+            }
             for (name, value) in &endpoint.headers {
-                request = request.header(name, value);
+                if endpoint.oauth.is_none() || !name.eq_ignore_ascii_case("authorization") {
+                    request = request.header(name, value);
+                }
             }
             let request = request.json(&json!({ "query": INTROSPECTION }));
             let (status, _, body) = crate::workflow::send(request, MAX_FILE)

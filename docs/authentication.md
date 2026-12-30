@@ -41,19 +41,22 @@ auth:
     prefix: request.jwt.claim.           # one setting per top-level claim (request.jwt.claim.sub)
     mappings:
       org_id: app.current_org_id         # further settings, from a claim name or dot path
+  # worker:                       # lets graphpg-worker act for the user of a run (see worker-workflows.md)
+  #   subject: "2814723…"         # `sub` of the worker's own tokens
 ```
 
 For HMAC-signed tokens (a shared secret instead of a key set), set the `AUTH_JWT_SECRET` environment variable (at least 32 bytes). Asymmetric keys are preferable.
 
 All authentication settings belong in `graphpg.yaml`, except the shared HMAC secret which is a secret and must be provided via the `AUTH_JWT_SECRET` environment variable.
 
-Writes (mutations, REST writes and imports) get three settings more, whatever the names above. Triggers and column defaults can read them with `current_setting('request.user', true)`, and [events and audits](audit.md#who-made-a-change) do:
+Writes (mutations, REST writes and imports) get four settings more, whatever the names above. Triggers and column defaults can read them with `current_setting('request.user', true)`, and [events and audits](audit.md#who-made-a-change) do:
 
 | Setting | Value |
 | :--- | :--- |
 | `request.user` | `sub` of the token |
 | `request.id` | the `X-Request-Id` of the request |
 | `request.traceparent` | the W3C trace context of the request |
+| `request.session` | the names of the settings above that the request has, for jobs that go on [with the rights of the user](worker-workflows.md#run-with-the-rights-of-the-user) |
 
 graphpg checks the configuration at startup and refuses to start if it is invalid, listing every problem. Metadata and keys must be served over `https`, except from `localhost`.
 
@@ -107,5 +110,5 @@ The GraphiQL IDE at `/graphiql` is for development and pre-production. It is on 
 
 ## Bulk endpoints
 
-- `POST /export`: a query whose single root field is a connection, streamed as NDJSON (or CSV with `"format": "csv"`). It is read as the token's role, so RLS applies.
+- `POST /export`: a query whose single root field is a connection, streamed as NDJSON (or CSV with `"format": "csv"`). It is read as the token's role, so RLS applies. See [exports](performance.md#exports).
 - `POST /import/{Type}`: NDJSON rows of `Create<Type>Input`, inserted all-or-nothing as the token's role, so `WITH CHECK` policies apply.

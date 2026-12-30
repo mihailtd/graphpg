@@ -88,7 +88,16 @@ impl AuthSessionContext {
             .subject
             .clone()
             .map(|sub| ("request.user".into(), sub));
+        // The names of what makes the user who they are, for jobs that go on with their rights
+        let session = user.is_some().then(|| {
+            let names: Vec<&str> = context.settings.iter().map(|(n, _)| n.as_str()).collect();
+            (
+                "request.session".into(),
+                serde_json::json!(names).to_string(),
+            )
+        });
         context.settings.extend(user);
+        context.settings.extend(session);
         context
             .settings
             .extend(crate::telemetry::request::settings());
@@ -247,7 +256,14 @@ impl Authenticator {
     }
 
     /// The role and settings a request runs with.
-    pub async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthSessionContext, AuthError> {
+    pub async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        pool: &deadpool_postgres::Pool,
+    ) -> Result<AuthSessionContext, AuthError> {
+        if let Some(token) = run_token(headers) {
+            return self.user_of_run(token, headers, pool).await;
+        }
         let Some(token) = bearer_token(headers)? else {
             return match &self.config.roles.anonymous {
                 Some(role) => Ok(AuthSessionContext {
@@ -259,6 +275,64 @@ impl Authenticator {
         };
         let claims = self.verify(token).await?;
         Ok(self.context(claims))
+    }
+
+    /// The role and settings of the user a run of graphpg-worker belongs to. The worker shows who
+    /// it is with its own token; the run has the claims of a token this engine verified. The
+    /// role is the one of every user: a run cannot name another.
+    async fn user_of_run(
+        &self,
+        token: &str,
+        headers: &HeaderMap,
+        pool: &deadpool_postgres::Pool,
+    ) -> Result<AuthSessionContext, AuthError> {
+        let refused = |why: &str| AuthError::InvalidToken(why.to_string());
+        let worker = self
+            .config
+            .worker
+            .as_ref()
+            .ok_or_else(|| refused("requests for the user of a run need `auth.worker`"))?;
+        let own = self.verify(token).await?;
+        let subject = own.get("sub").and_then(Value::as_str);
+        if !subject.is_some_and(|sub| worker.subject.iter().any(|s| s == sub)) {
+            return Err(refused("the token is not that of `auth.worker`"));
+        }
+        let run = headers
+            .get(RUN_HEADER)
+            .and_then(|run| run.to_str().ok())
+            .ok_or_else(|| AuthError::InvalidRequest(format!("`{RUN_HEADER}` is missing")))?;
+
+        let unavailable = |err: String| {
+            tracing::error!(error = %err, "auth: could not read the user of a run");
+            AuthError::Unavailable("the user of the run could not be read".to_string())
+        };
+        let client = pool
+            .get()
+            .await
+            .map_err(|err| unavailable(err.to_string()))?;
+        let sql = format!(
+            "SELECT \"{}\".run_session($1)",
+            worker.schema.replace('"', "\"\"")
+        );
+        let session: Option<Value> = client
+            .query_one(&sql, &[&run])
+            .await
+            .map_err(|err| unavailable(format!("{err:?}")))?
+            .get(0);
+        let setting = &self.config.session_variables.claims_setting;
+        let claims = session
+            .as_ref()
+            .and_then(|session| session["settings"].as_array())
+            .and_then(|all| all.iter().find(|s| s[0] == setting.as_str()))
+            .and_then(|claims| claims[1].as_str())
+            .and_then(|claims| serde_json::from_str::<Map<String, Value>>(claims).ok())
+            .filter(|claims| claims.get("sub").is_some_and(|sub| !sub.is_null()))
+            .ok_or_else(|| refused("the run is over, or belongs to no user"))?;
+        Ok(AuthSessionContext {
+            // That of the user's token is over by now
+            expires_at: own.get("exp").and_then(Value::as_u64),
+            ..self.context(claims)
+        })
     }
 
     /// The claim at `path` of the request's token, when the token is valid and has it (the
@@ -369,6 +443,22 @@ impl Authenticator {
             pre_request: None,
         }
     }
+}
+
+/// The run that a request of graphpg-worker belongs to.
+const RUN_HEADER: &str = "x-graphpg-run";
+
+/// The worker's token of a request for the user of a run: `Authorization: GraphpgRun <token>`. A
+/// scheme of its own, so that no engine takes such a request for one of the worker itself.
+fn run_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (value, None) = (values.next()?.to_str().ok()?, values.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.trim().split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("graphpgrun")
+        .then(|| token.trim())
 }
 
 /// The access token of a request: `Authorization: Bearer <token>`, `None` without one.

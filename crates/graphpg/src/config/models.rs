@@ -1044,6 +1044,21 @@ pub struct AuthConfig {
     /// The session settings a request's claims are written to.
     #[serde(default)]
     pub session_variables: SessionVariablesConfig,
+    /// The graphpg-worker whose runs make requests with the rights of the user they belong to.
+    #[serde(default)]
+    pub worker: Option<WorkerAuthConfig>,
+}
+
+/// Who may make requests for the user of a run (`run_as: user` of graphpg-worker).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAuthConfig {
+    /// The `sub` of the tokens of the worker's own account.
+    #[serde(deserialize_with = "one_or_many")]
+    pub subject: Vec<String>,
+    /// The worker's `worker.schema`, in the database of graphpg.
+    #[serde(default = "default_worker_schema")]
+    pub schema: String,
 }
 
 fn default_leeway() -> u64 {
@@ -1062,6 +1077,7 @@ impl Default for AuthConfig {
             leeway_seconds: default_leeway(),
             roles: RolesConfig::default(),
             session_variables: SessionVariablesConfig::default(),
+            worker: None,
         }
     }
 }
@@ -1357,6 +1373,10 @@ pub struct McpConfig {
     /// Allow Mutation operations in `execute_query` and `VOLATILE` `@mcp` SQL functions (`false` = read-only).
     #[serde(default, deserialize_with = "switch")]
     pub mutations: bool,
+    /// Let `execute_query` run any operation when `graphql.persisted_queries.allow_list` is on,
+    /// which otherwise covers it too. Row-Level Security and the limits apply either way.
+    #[serde(default, deserialize_with = "switch")]
+    pub any_query: bool,
     /// Optional domain-specific instructions appended to graphpg's built-in GraphQL MCP guidance
     /// in `initialize.instructions` and the `graphpg_usage` prompt.
     #[serde(default)]
@@ -1385,6 +1405,7 @@ impl Default for McpConfig {
             path: default_mcp_path(),
             server_name: default_mcp_server_name(),
             mutations: false,
+            any_query: false,
             instructions: None,
             max_sdl_chars: default_mcp_max_sdl_chars(),
         }

@@ -650,3 +650,72 @@ async fn an_event_says_who_made_the_change_and_in_which_request() {
     });
     assert_eq!(traced.count(), 2);
 }
+
+#[tokio::test]
+async fn events_do_not_follow_to_another_server() {
+    use axum::response::Redirect;
+    let (receiver, hook) = Receiver::start(0).await;
+    let (same, other) = (hook.clone(), hook.clone());
+    let app = axum::Router::new()
+        .route("/hook", axum::routing::post(|| async { "ok" }))
+        .route(
+            "/same",
+            axum::routing::post(|| async { Redirect::temporary("/hook") }),
+        )
+        .route(
+            "/get",
+            axum::routing::post(|| async { Redirect::to("/hook") }),
+        )
+        .route(
+            "/other",
+            axum::routing::post(move || async move {
+                Redirect::temporary(&format!("{other}?token=secret"))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (path, status) in [
+        ("same", "delivered"),
+        ("get", "pending"),
+        ("other", "pending"),
+    ] {
+        let schema = format!("evt_moved_{path}");
+        let url = format!("{base}/{path}");
+        let (state, config) = setup(&schema, ORDERS, &url).await;
+        let db = client().await;
+        db.batch_execute(&format!(
+            "INSERT INTO {schema}.orders VALUES (1, 'new', 1, NULL)"
+        ))
+        .await
+        .unwrap();
+        Worker::new(state, config.events.clone())
+            .run_batch()
+            .await
+            .unwrap();
+        assert_eq!(statuses(&schema).await[0].1, status, "{path}");
+        let error: Option<String> = db
+            .query_one(
+                &format!("SELECT last_error FROM {schema}_events.event"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        match path {
+            "other" => {
+                let error = error.unwrap();
+                assert!(
+                    error.contains(&same) && !error.contains("secret"),
+                    "{error}"
+                );
+            }
+            "get" => assert!(error.unwrap().contains("does not follow")),
+            _ => assert_eq!(error, None),
+        }
+    }
+    assert!(
+        receiver.bodies().is_empty(),
+        "nothing went to the other server"
+    );
+}

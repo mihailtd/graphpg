@@ -77,6 +77,13 @@ fn addresses(field: &str, value: Value) -> Result<Vec<Mailbox>, StepError> {
     Ok(all)
 }
 
+/// Everyone the email goes to, without their names.
+pub(crate) fn recipients(email: &Email) -> Result<Vec<String>, StepError> {
+    let mut all = addresses("to", email.to.clone())?;
+    all.extend(addresses("cc", email.cc.clone())?);
+    Ok(all.into_iter().map(|m| m.email.to_string()).collect())
+}
+
 fn file(file: File) -> Result<SinglePart, StepError> {
     let invalid = |err: String| StepError::abort("an attachment is not valid", err);
     let content = match (file.content, file.base64) {
@@ -230,6 +237,7 @@ mod tests {
         let connection = |url: &str, from: &str| SmtpConnection {
             url: url.into(),
             from: from.into(),
+            access: None,
         };
         assert_eq!(
             check(&connection("smtps://user:pw@mail.test:465", "a@b.test")),

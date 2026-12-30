@@ -12,6 +12,7 @@
 //! A subscription ends when its token expires: close code `4403` over WebSocket, an error
 //! (`TOKEN_EXPIRED`) over HTTP. The client subscribes again with a new token.
 use super::{client_key, compile, Hub, Rejection, Subscription};
+use crate::server::documents::Origin;
 use crate::server::http::{GraphQLError, GraphQLRequest, ServerState};
 use crate::server::AuthSessionContext;
 use apollo_compiler::ast::OperationType;
@@ -25,6 +26,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+/// Queries and mutations that one connection runs at once; more wait their turn.
+const CONCURRENT_OPERATIONS: usize = 10;
+/// Queries and mutations of one connection that run or wait, at most, besides its subscriptions.
+const MAX_WAITING: usize = 100;
 
 /// The WebSocket subprotocol.
 pub const PROTOCOL: &str = "graphql-transport-ws";
@@ -264,27 +270,9 @@ fn prepare(state: &ServerState, req: &GraphQLRequest) -> Result<Prepared, Reject
         req.document_id.as_deref(),
     )
     .map_err(|r| Rejection::new(r.status, r.code, r.message))?;
-    let doc = match state.cache.document(&query) {
-        Some(doc) => doc,
-        None => {
-            let schema = state.current_schema();
-            let doc = apollo_compiler::ExecutableDocument::parse_and_validate(
-                &schema,
-                &*query,
-                "request.graphql",
-            )
-            .map_err(|err| {
-                Rejection::new(
-                    StatusCode::BAD_REQUEST,
-                    "GRAPHQL_VALIDATION_FAILED",
-                    err.to_string(),
-                )
-            })?;
-            let doc = Arc::new(doc);
-            state.cache.store_document(&query, doc.clone());
-            doc
-        }
-    };
+    let doc = state
+        .parse_document(&query, Origin::Client, state.introspection)
+        .map_err(|r| Rejection::new(r.status, r.code, r.message))?;
     let operation = doc
         .operations
         .get(req.operation_name.as_deref())
@@ -325,6 +313,11 @@ pub fn websocket(
     peer: Option<IpAddr>,
 ) -> Response {
     let ws = ws.protocols([PROTOCOL]);
+    // A message is a request, with the same limit on its size
+    let ws = match state.settings().limits.request_body_bytes {
+        Some(max) => ws.max_message_size(max).max_frame_size(max),
+        None => ws,
+    };
     let speaks = ws.selected_protocol().is_some();
     ws.on_upgrade(move |socket| async move {
         if !speaks {
@@ -379,6 +372,9 @@ impl Connection {
         let config = self.hub.config().clone();
         let mut auth: Option<Option<AuthSessionContext>> = None;
         let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+        // Whom each operation counts against, as a request over HTTP does
+        let mut client: Option<crate::server::rate_limit::Client> = None;
+        let turns = Arc::new(tokio::sync::Semaphore::new(CONCURRENT_OPERATIONS));
         let init_deadline = tokio::time::sleep(config.init_timeout.0);
         tokio::pin!(init_deadline);
         let mut expiry: std::pin::Pin<Box<tokio::time::Sleep>> =
@@ -412,6 +408,14 @@ impl Connection {
                                         expiry.as_mut().reset(tokio::time::Instant::now() + until(at));
                                     }
                                     auth = Some(ctx);
+                                    if let Some(limiter) = &self.state.rate_limiter {
+                                        // The address is that of the upgrade request
+                                        let mut from = headers.clone();
+                                        for value in self.headers.get_all("x-forwarded-for") {
+                                            from.append("x-forwarded-for", value.clone());
+                                        }
+                                        client = Some(limiter.client(&self.state, &from, self.peer).await);
+                                    }
                                     if send(&mut sink, serde_json::json!({ "type": "connection_ack" })).await.is_err() {
                                         break None;
                                     }
@@ -445,7 +449,31 @@ impl Connection {
                             let Ok(req) = serde_json::from_value::<GraphQLRequest>(payload.clone()) else {
                                 break Some((4400, "Invalid message received".to_string()));
                             };
-                            let task = self.operation(id.to_string(), req, ctx.clone(), out_tx.clone());
+                            let refused = match (&self.state.rate_limiter, &client) {
+                                (Some(limiter), Some(client)) => limiter.take_now(client).err().map(|retry_after| {
+                                    serde_json::json!({
+                                        "message": crate::server::rate_limit::message(retry_after),
+                                        "extensions": { "code": "RATE_LIMITED", "retryAfter": retry_after }
+                                    })
+                                }),
+                                _ => None,
+                            };
+                            let refused = refused.or_else(|| {
+                                (running.len() >= MAX_WAITING + config.max_per_subject).then(|| {
+                                    serde_json::json!({
+                                        "message": "this connection has too many operations open",
+                                        "extensions": { "code": "TOO_MANY_OPERATIONS" }
+                                    })
+                                })
+                            });
+                            if let Some(error) = refused {
+                                let message = serde_json::json!({ "id": id, "type": "error", "payload": [error] });
+                                if send(&mut sink, message).await.is_err() {
+                                    break None;
+                                }
+                                continue;
+                            }
+                            let task = self.operation(id.to_string(), req, ctx.clone(), turns.clone(), out_tx.clone());
                             running.insert(id.to_string(), tokio::spawn(task));
                         }
                         Some("complete") => {
@@ -543,6 +571,7 @@ impl Connection {
         id: String,
         req: GraphQLRequest,
         auth: Option<AuthSessionContext>,
+        turns: Arc<tokio::sync::Semaphore>,
         out: mpsc::Sender<Outgoing>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let state = self.state.clone();
@@ -580,6 +609,7 @@ impl Connection {
                     }
                 }
                 Ok(Prepared::Other) => {
+                    let _turn = turns.acquire().await;
                     // Each operation is a request of its own; the connection only carries it
                     let context = crate::telemetry::request::RequestContext {
                         id: uuid::Uuid::new_v4().to_string(),

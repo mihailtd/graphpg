@@ -49,6 +49,8 @@ struct ExportConnectionParts<'a> {
     selections: &'a ConnectionSelections,
     from: String,
     where_sql: String,
+    /// A row's values of the keyset order, as `text[]`.
+    keys: String,
     order: String,
     limit: String,
     params: Vec<String>,
@@ -480,18 +482,31 @@ impl SqlCompiler {
             selections,
             from,
             where_sql: Self::where_sql(&where_clauses),
+            keys: format!(
+                "ARRAY[{}]",
+                key_exprs
+                    .iter()
+                    .map(|expr| format!("{expr}::text"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             order: order.join(", "),
             limit,
             params,
         })
     }
 
-    fn compile_rows_with(plan: &OperationPlan, cast_text: bool) -> Option<CompiledQuery> {
+    fn compile_rows_with(
+        plan: &OperationPlan,
+        cast_text: bool,
+        with_keys: bool,
+    ) -> Option<CompiledQuery> {
         let ExportConnectionParts {
             table_alias,
             selections,
             from,
             where_sql,
+            keys,
             order,
             limit,
             mut params,
@@ -511,8 +526,13 @@ impl SqlCompiler {
         } else {
             node
         };
+        let keys = if with_keys {
+            format!(", {keys} AS keys")
+        } else {
+            String::new()
+        };
         let sql = format!(
-            "SELECT {projected} AS row FROM (SELECT {table_alias}.* FROM {from}{where_sql} ORDER BY {order}{limit}) {table_alias}{} ORDER BY {order}",
+            "SELECT {projected} AS row{keys} FROM (SELECT {table_alias}.* FROM {from}{where_sql} ORDER BY {order}{limit}) {table_alias}{} ORDER BY {order}",
             scope.sql
         );
         Some(CompiledQuery::new(sql, params))
@@ -523,13 +543,20 @@ impl SqlCompiler {
     /// instead of building one response. `first`, `after` and `before` apply; without
     /// `first` every row is returned. `None` when the plan is not one connection.
     pub fn compile_rows(plan: &OperationPlan) -> Option<CompiledQuery> {
-        Self::compile_rows_with(plan, false)
+        Self::compile_rows_with(plan, false, false)
     }
 
     /// Like [`compile_rows`](Self::compile_rows), returning raw serialized `text` per row so
     /// NDJSON/JSON portal exports avoid decoding and re-encoding `serde_json::Value` per row.
     pub fn compile_rows_text(plan: &OperationPlan) -> Option<CompiledQuery> {
-        Self::compile_rows_with(plan, true)
+        Self::compile_rows_with(plan, true, false)
+    }
+
+    /// Like [`compile_rows`](Self::compile_rows) (or, with `text`, `compile_rows_text`), with
+    /// the values of its order as a second column: a plan with their [`cursor`](Self::cursor) as
+    /// `after` goes on from there.
+    pub fn compile_rows_with_keys(plan: &OperationPlan, text: bool) -> Option<CompiledQuery> {
+        Self::compile_rows_with(plan, text, true)
     }
 
     /// PostgreSQL 19+ native `COPY (SELECT ...) TO STDOUT (FORMAT json[, FORCE_ARRAY])` for
@@ -544,6 +571,7 @@ impl SqlCompiler {
             order,
             limit,
             mut params,
+            ..
         } = Self::export_connection_parts(plan)?;
         if selections.node_polymorphism.is_some() || selections.node_fields.is_empty() {
             return None;
@@ -3687,17 +3715,7 @@ impl SqlCompiler {
             params,
         );
         let conn_laterals_sql = scope.sql;
-        // Values are encoded as text, which casts back exactly (JSON numbers would round
-        // through f64); `encode` wraps base64 lines at 76 characters, so newlines are removed.
-        let cursor_value = match key_exprs.as_slice() {
-            [single] => format!("{single}::text"),
-            exprs => {
-                let texts: Vec<String> = exprs.iter().map(|e| format!("{e}::text")).collect();
-                format!("json_build_array({})::text", texts.join(", "))
-            }
-        };
-        let cursor_expr =
-            format!("translate(encode(convert_to({cursor_value}, 'UTF8'), 'base64'), chr(10), '')");
+        let cursor_expr = Self::cursor_expression(&key_exprs);
 
         let mut edge_pairs = vec![
             Self::json_pair("cursor", &cursor_expr),
@@ -5922,6 +5940,31 @@ impl SqlCompiler {
             clauses.push("true".to_string());
         }
         (from, clauses)
+    }
+
+    /// The cursor made of `keys`, the values of a row's keyset order, like
+    /// [`cursor_expression`](Self::cursor_expression) in SQL.
+    pub fn cursor(keys: &[Option<String>]) -> String {
+        use base64::Engine;
+        let value = match keys {
+            [Some(single)] => single.clone(),
+            keys => serde_json::json!(keys).to_string(),
+        };
+        base64::engine::general_purpose::STANDARD.encode(value)
+    }
+
+    /// The cursor of a row: its values of the keyset order.
+    fn cursor_expression(key_exprs: &[String]) -> String {
+        // Values are encoded as text, which casts back exactly (JSON numbers would round
+        // through f64); `encode` wraps base64 lines at 76 characters, so newlines are removed.
+        let cursor_value = match key_exprs {
+            [single] => format!("{single}::text"),
+            exprs => {
+                let texts: Vec<String> = exprs.iter().map(|e| format!("{e}::text")).collect();
+                format!("json_build_array({})::text", texts.join(", "))
+            }
+        };
+        format!("translate(encode(convert_to({cursor_value}, 'UTF8'), 'base64'), chr(10), '')")
     }
 
     /// Condition selecting the rows after (`after`) or before a cursor in a keyset order.

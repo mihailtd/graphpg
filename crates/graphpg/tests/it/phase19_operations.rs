@@ -736,15 +736,21 @@ async fn test_streaming_exports() {
     );
     assert!(rows[2].starts_with("2,\"Roe \"\"Rick\"\"\","), "{csv}");
 
-    let (status, _, _) = send(
-        state,
-        "/export",
-        "application/json",
-        serde_json::to_vec(&json!({ "query": "{ accounts { owner } }" })).unwrap(),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "only connections export");
+    for query in [
+        "{ accounts { owner } }",
+        "{ accountsConnection(last: 1) { nodes { owner } } }",
+        "{ accountsConnection(offset: 1) { nodes { owner } } }",
+    ] {
+        let (status, _, _) = send(
+            state.clone(),
+            "/export",
+            "application/json",
+            serde_json::to_vec(&json!({ "query": query })).unwrap(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
 }
 
 #[tokio::test]
@@ -882,4 +888,115 @@ async fn test_read_replica_routing() {
         .to_str()
         .unwrap();
     assert!(lsn.contains('/'), "{lsn}");
+}
+
+/// A client that does not read has no connection, and still gets every row once.
+#[tokio::test]
+async fn slow_exports_go_on_after_the_last_row() {
+    const ROWS: usize = 30_000;
+    let client = connect().await;
+    client
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS slow_export CASCADE; CREATE SCHEMA slow_export;
+             CREATE TABLE slow_export.points (id int PRIMARY KEY, grp int, label text);
+             INSERT INTO slow_export.points
+             SELECT n, CASE WHEN n % 3 > 0 THEN n % 7 END, repeat('x', 100) FROM generate_series(1, {ROWS}) n;"
+        ))
+        .await
+        .unwrap();
+    let catalog = CatalogInspector::new(&client)
+        .inspect_schema("slow_export")
+        .await
+        .unwrap();
+    let state = Arc::new(ServerState::new(
+        create_pool(common::db_url(), 1).unwrap(),
+        SchemaBuilder::build(&catalog).unwrap(),
+        catalog,
+        "slow_export".to_string(),
+        DebugOptions::default(),
+    ));
+    let expected: Vec<i32> = client
+        .query(
+            "SELECT id FROM slow_export.points ORDER BY grp DESC, id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    for (format, first, count) in [
+        ("ndjson", "", ROWS),
+        ("json", "first: 25500,", 25_500),
+        ("csv", "", ROWS),
+    ] {
+        let query = format!(
+            "{{ pointsConnection({first} orderBy: [GRP_DESC, ID_ASC]) {{ nodes {{ databaseId label }} }} }}"
+        );
+        let request = Request::post("/export")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "query": query, "format": format }).to_string(),
+            ))
+            .unwrap();
+        let export = create_router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(export.status(), StatusCode::OK);
+        // Not read yet: the only connection of the pool comes free for others
+        let other = json!({ "query": "{ pointsConnection(first: 1) { nodes { databaseId } } }" });
+        let other = send(
+            state.clone(),
+            "/graphql",
+            "application/json",
+            other.to_string().into_bytes(),
+            &[],
+        );
+        let (status, _, _) = tokio::time::timeout(std::time::Duration::from_secs(10), other)
+            .await
+            .expect("the export gives its connection back");
+        assert_eq!(status, StatusCode::OK);
+
+        let body = export.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let ids: Vec<i32> = match format {
+            "json" => serde_json::from_str::<Vec<serde_json::Value>>(&text)
+                .unwrap()
+                .iter()
+                .map(|row| row["databaseId"].as_i64().unwrap() as i32)
+                .collect(),
+            "csv" => {
+                let mut lines = text.split_terminator("\r\n");
+                assert_eq!(lines.next(), Some("databaseId,label"));
+                lines
+                    .map(|line| line.split(',').next().unwrap().parse().unwrap())
+                    .collect()
+            }
+            _ => text
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .map(|row| row["databaseId"].as_i64().unwrap() as i32)
+                .collect(),
+        };
+        assert_eq!(ids.len(), count, "{format}");
+        assert!(ids == expected[..count], "{format}: the order is another");
+    }
+    client
+        .batch_execute("DROP SCHEMA slow_export CASCADE")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_import_without_line_breaks_ends_early() {
+    let env = setup().await;
+    let (status, _, body) = send(
+        env.state(false),
+        "/import/Import",
+        "application/x-ndjson",
+        vec![b' '; 20 * 1024 * 1024],
+        &[],
+    )
+    .await;
+    let body = String::from_utf8(body).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.contains("line 1 is longer than 16 MB"), "{body}");
 }

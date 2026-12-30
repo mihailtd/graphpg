@@ -75,15 +75,19 @@ worker:
   changes:                      # what on_change says about the origin of a change: see audit.md
     context: { user: user, role: role, login: login, requestId: request_id, traceId: trace_id, transactionId: transaction_id }
 
+  users:                        # for steps with run_as: user: see worker-workflows.md
+    max_age: 7d                 # how long after the request of a user its runs have their rights
+
   graphql:                      # for graphql steps
     <endpoint>:
       url: http://graphpg:4000/graphql
       headers: { authorization: "Bearer ${GRAPHPG_TOKEN}" }
+      # oauth: { token_url: …, client_id: …, client_secret: …, scope: openid }   # instead of that header
       timeout: 30s
       schema: schema.graphql    # optional SDL file for the editor, instead of introspection
 
   http:                         # for http steps
-    <connection>: { url: http://ollama:11434/api, headers: {} }
+    <connection>: { url: http://ollama:11434/api, headers: {} }   # access: who may use it, also for smtp and s3
   smtp:                         # for email steps
     <connection>: { url: "${SMTP_URL}", from: "Shop <orders@example.com>" }
   s3:                           # for s3 steps

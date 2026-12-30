@@ -62,7 +62,7 @@ The *Logs* page of the UI shows the logs of all containers, kept in PostgreSQL f
 
 By default the worker creates and upgrades its schemas itself (`worker.install: auto`). With `manual`, it creates nothing:
 
-Run the output of `graphpg-worker sql` as the owner, again after every upgrade. The worker's role needs `USAGE` on the schemas `apalis` and `graphpg_worker`, and there `SELECT, INSERT, UPDATE, DELETE` on all tables, `USAGE` on all sequences and `EXECUTE` on all functions. It needs no right to create tables: `maintain_logs`, which adds and drops the partitions of the logs, runs as its owner.
+Run the output of `graphpg-worker sql` as the owner of `apalis.jobs`, again after every upgrade. The worker's role needs `USAGE` on the schemas `apalis` and `graphpg_worker`, and there `SELECT, INSERT, UPDATE, DELETE` on all tables, `USAGE` on all sequences and `EXECUTE` on all functions. It needs no right to create tables: `maintain_logs`, which adds and drops the partitions of the logs, runs as its owner.
 
 ## Upgrading
 
@@ -71,6 +71,8 @@ Run the output of `graphpg-worker sql` as the owner, again after every upgrade. 
 3. `graphpg-worker check` tells you before that whether the new version accepts your configuration.
 
 From 1.10.0 on, triggers of `on_change` also say [who made a change](audit.md#who-made-a-change). The first new worker makes them again, which takes a short lock on each table.
+
+From 1.11.0 on, finished jobs lose the claims of their user, with a trigger on `apalis.jobs`. With `install: manual`, run the output of `graphpg-worker sql` before you start the new version, which does not start without it. Requests also stop following [redirects to another server](worker-workflows.md#connections): if a job fails with such an error, put the new address in the configuration.
 
 The [changelog](../CHANGELOG.md) names changes in behaviour.
 

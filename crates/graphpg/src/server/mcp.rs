@@ -5,6 +5,7 @@
 //! - Executes validated GraphQL queries under OAuth 2.0 / RLS and `limits` (`execute_query`),
 //! - Auto-discovers PostgreSQL functions annotated with `COMMENT ON FUNCTION ... IS '@mcp ...'`
 //!   as direct typed MCP tools.
+use super::documents::{Origin, VALIDATION_FAILED};
 use super::http::{execute_mcp_json, GraphQLRequest};
 use super::ServerState;
 use crate::catalog::DatabaseCatalog;
@@ -155,6 +156,8 @@ pub struct McpIndex {
     avgdl: f64,
     pub function_tools: Vec<FunctionTool>,
     pub mutations: bool,
+    /// `mcp.any_query`: `execute_query` is not bound by the allow-list of persisted queries.
+    pub any_query: bool,
     pub server_name: String,
     pub instructions: String,
     max_sdl_chars: usize,
@@ -216,6 +219,7 @@ impl McpIndex {
             avgdl,
             function_tools,
             mutations: config.mutations,
+            any_query: config.any_query,
             server_name: config.server_name.clone(),
             instructions,
             max_sdl_chars: config.max_sdl_chars,
@@ -1362,18 +1366,24 @@ pub(crate) async fn mcp_post_handler(
                     .and_then(Value::as_str)
                     .map(str::to_string);
 
-                let schema = state.current_schema();
-                let doc = match ExecutableDocument::parse_and_validate(
-                    &schema,
-                    query_str,
-                    "mcp.graphql",
-                ) {
+                let origin = if index.any_query {
+                    Origin::Trusted
+                } else {
+                    Origin::Client
+                };
+                // `search_schema` shows the schema, so suggestions tell nothing more
+                let doc = match state.parse_document(query_str, origin, true) {
                     Ok(doc) => doc,
-                    Err(err) => {
+                    Err(rejection) => {
+                        let text = if rejection.code == VALIDATION_FAILED {
+                            format!("GraphQL validation error: {}", rejection.message)
+                        } else {
+                            format!("{}: {}", rejection.code, rejection.message)
+                        };
                         return rpc_ok(
                             id,
                             json!({
-                                "content": [{ "type": "text", "text": format!("GraphQL validation error: {err}") }],
+                                "content": [{ "type": "text", "text": text }],
                                 "isError": true
                             }),
                         );

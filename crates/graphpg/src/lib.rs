@@ -6,6 +6,7 @@ pub mod execution;
 pub mod openapi;
 pub mod plan;
 pub mod planner;
+pub mod postgres;
 pub mod schema;
 pub mod schema_pin;
 pub mod server;

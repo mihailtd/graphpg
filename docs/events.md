@@ -91,6 +91,7 @@ At startup, graphpg creates the schema `graphpg_events` (its table and functions
 | :--- | :--- |
 | Guarantee | At least once. Receivers deduplicate on `webhook-id` (the event `id`). |
 | Acknowledgement | Any 2xx within `timeout` (default 10 s). |
+| Redirects | Followed on the same server, or from `http://` to `https://` of the same host, with `307` or `308`. Any other counts as a failure, with the new address in `last_error`: the headers and the rows are meant for the server you named. |
 | Retries | Exponential backoff with jitter: about 10 s, 20 s, 40 s, … capped at `max_backoff` (1 h), until `max_attempts` (10). |
 | Ordering | Best effort, by due time then id. A retried event can arrive after later ones; compare `createdAt`, or a version column of the row, when order matters. |
 | Concurrency | `delivery.concurrency` requests in flight per instance (4), in batches of `delivery.batch` (50). |

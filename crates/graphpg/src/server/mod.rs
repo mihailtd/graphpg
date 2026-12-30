@@ -2,6 +2,7 @@ pub mod auth;
 pub mod bulk;
 pub mod cache;
 pub mod debug;
+pub(crate) mod documents;
 pub mod http;
 pub mod incremental;
 pub mod mcp;
