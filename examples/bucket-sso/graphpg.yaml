@@ -1,0 +1,6 @@
+database: { schemas: [public] }
+auth:
+  enabled: true
+  issuer: ${ISSUER}
+  audience: "${API_PROJECT}"
+  roles: { authenticated: app_user }

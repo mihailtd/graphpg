@@ -7,6 +7,7 @@
 use crate::api::schedule_job_key;
 use crate::config::{normalize_cron, QueueConfig, WorkerConfig, WorkflowSchedule};
 use crate::db;
+use crate::sealing::Sealer;
 use crate::store::{self, schedule_name};
 use crate::worker::missed_slot;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -104,7 +105,7 @@ async fn look(pool: &PgPool, config: &WorkerConfig, now: DateTime<Utc>) -> Resul
                 schema,
                 &scheduled.queue,
                 &scheduled.workflow,
-                &schedule.payload,
+                &Sealer::of(config).seal(&schedule.payload),
                 now,
                 Some(&schedule_job_key(&name, slot)),
                 0,

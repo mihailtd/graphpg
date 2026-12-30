@@ -1,5 +1,6 @@
 //! Configuration loading and validation for `graphpg-worker`.
 
+use crate::sealing::Sealer;
 use crate::secure_url::SecureUrl;
 use crate::workflow::Step;
 use chrono_tz::Tz;
@@ -234,8 +235,9 @@ pub struct WorkerSection {
     pub heartbeat_interval: HumanDuration,
     #[serde(default = "default_missed_heartbeats")]
     pub missed_heartbeats: usize,
-    #[serde(default = "default_batch_size")]
-    pub batch_size: usize,
+    /// The most jobs to take at once. Not needed: a worker takes no more than it has slots for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval: HumanDuration,
     #[serde(default)]
@@ -266,6 +268,19 @@ pub struct WorkerSection {
     pub changes: ChangesConfig,
     #[serde(default)]
     pub users: UsersConfig,
+    #[serde(default)]
+    pub encryption: Option<EncryptionConfig>,
+}
+
+/// Encrypts the payloads of jobs and the results of steps in the database.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncryptionConfig {
+    /// 32 bytes in base64 each. The first encrypts; all of them decrypt.
+    pub keys: Vec<String>,
+    /// `false` only decrypts what is there, to turn encryption off.
+    #[serde(default = "default_true")]
+    pub seal: bool,
 }
 
 /// What `on_change` saves with a change.
@@ -371,7 +386,7 @@ impl Default for WorkerSection {
             shutdown_grace: default_shutdown_grace(),
             heartbeat_interval: default_heartbeat_interval(),
             missed_heartbeats: default_missed_heartbeats(),
-            batch_size: default_batch_size(),
+            batch_size: None,
             poll_interval: default_poll_interval(),
             retention: RetentionConfig::default(),
             unknown_target: UnknownTargetPolicy::Snooze,
@@ -386,6 +401,7 @@ impl Default for WorkerSection {
             schedules: BTreeMap::new(),
             changes: ChangesConfig::default(),
             users: UsersConfig::default(),
+            encryption: None,
         }
     }
 }
@@ -418,9 +434,6 @@ fn default_heartbeat_interval() -> HumanDuration {
 }
 fn default_missed_heartbeats() -> usize {
     4
-}
-fn default_batch_size() -> usize {
-    20
 }
 fn default_poll_interval() -> HumanDuration {
     HumanDuration(Duration::from_secs(1))
@@ -551,6 +564,8 @@ pub enum TargetConfig {
     },
     /// Steps that pass their results on.
     Workflow(Box<WorkflowDefinition>),
+    /// A function of a program that has the worker as a library: see [`crate::jobs`].
+    Rust { queue: String },
 }
 
 /// A workflow, of the configuration or made in the UI.
@@ -865,9 +880,32 @@ pub enum StepAction {
         r#as: ContentKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content_type: Option<String>,
-        /// How long the link of `presign` works (15 minutes).
+        /// How long the link of `presign` and `presign_put` works (15 minutes).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires: Option<HumanDuration>,
+        /// Of the file of `export` and `import`; by the end of the key when missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<FileFormat>,
+        /// The rows that `export` stores. `$1` is `params` (jsonb).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Where `import` puts the rows, by the names of the columns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        table: Option<String>,
+        /// What `import` does with the rows instead: `$1` is a list of them (jsonb), up to 1,000 at a
+        /// time, and `$2` is `params`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        statement: Option<String>,
+        /// For `query` or `statement`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<String>,
+    },
+    /// Calls a function of a program that has the worker as a library: see [`crate::jobs`].
+    Rust {
+        function: String,
+        /// What it gets; the payload when missing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
     },
     /// Continues after a time (`for`), or at one (`until`).
     Delay {
@@ -901,13 +939,20 @@ pub enum S3Operation {
     List,
     /// A link to download the object, which works for a while.
     Presign,
+    /// A link to upload the object, which works for a while.
+    PresignPut,
+    /// Stores the rows of `query`, without having them all in memory.
+    Export,
+    /// Puts the rows of a file into `table`, or gives them to `statement`.
+    Import,
 }
 
 impl S3Operation {
-    pub(crate) fn name(self) -> &'static str {
+    /// What the `access` query of the connection gets.
+    pub(crate) fn access(self) -> &'static str {
         match self {
-            Self::Get => "get",
-            Self::Put => "put",
+            Self::Get | Self::Import => "get",
+            Self::Put | Self::Export | Self::PresignPut => "put",
             Self::Delete => "delete",
             Self::List => "list",
             Self::Presign => "presign",
@@ -915,7 +960,30 @@ impl S3Operation {
     }
 }
 
-/// How bytes become JSON.
+/// How the rows of a file are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFormat {
+    /// With the names of the columns in the first line.
+    Csv,
+    /// An object on each line.
+    Jsonl,
+    Parquet,
+}
+
+impl FileFormat {
+    /// By the end of the key.
+    pub fn of(key: &str) -> Option<Self> {
+        let (_, end) = key.rsplit_once('.')?;
+        match end.to_ascii_lowercase().as_str() {
+            "csv" => Some(Self::Csv),
+            "jsonl" | "ndjson" => Some(Self::Jsonl),
+            "parquet" => Some(Self::Parquet),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
@@ -945,6 +1013,7 @@ impl StepAction {
             Self::If { .. } => "if",
             Self::Email { .. } => "email",
             Self::S3 { .. } => "s3",
+            Self::Rust { .. } => "rust",
             Self::Delay { .. } => "delay",
             Self::Wait { .. } => "wait",
         }
@@ -961,7 +1030,7 @@ impl StepAction {
         matches!(
             self,
             Self::S3 {
-                operation: S3Operation::Get | S3Operation::Presign,
+                operation: S3Operation::Get | S3Operation::Presign | S3Operation::PresignPut,
                 ..
             } | Self::Http {
                 method: HttpMethod::Get,
@@ -1036,9 +1105,15 @@ impl StepAction {
                 ]));
                 fields
             }
-            Self::S3 { key, content, .. } => {
+            Self::Rust { input, .. } => set([("input", input)]),
+            Self::S3 {
+                key,
+                content,
+                params,
+                ..
+            } => {
                 let mut fields = vec![("key", key.as_str())];
-                fields.extend(set([("content", content)]));
+                fields.extend(set([("content", content), ("params", params)]));
                 fields
             }
             Self::Delay { until, .. } => set([("until", until)]),
@@ -1176,9 +1251,20 @@ pub struct S3Connection {
     pub endpoint: String,
     #[serde(default = "default_s3_region")]
     pub region: String,
+    /// Not needed with `user_bucket`, unless steps run as the system.
+    #[serde(default)]
     pub bucket: String,
+    /// The bucket of a user: a query that steps with `run_as: user` run with the rights of the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_bucket: Option<String>,
+    #[serde(default)]
     pub access_key_id: String,
+    #[serde(default)]
     pub secret_access_key: String,
+    /// Instead of keys: the worker shows the token of its account, and gets keys that work for an
+    /// hour and only for what the step does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<S3SignIn>,
     /// `endpoint/bucket/key` instead of `bucket.endpoint/key`, as MinIO and others want.
     #[serde(default = "default_true")]
     pub path_style: bool,
@@ -1188,6 +1274,48 @@ pub struct S3Connection {
     pub access: Option<String>,
 }
 
+/// Temporary keys from a security token service (`AssumeRoleWithWebIdentity`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3SignIn {
+    /// The account of the worker. Its access tokens have to be JWTs that the storage trusts.
+    pub oauth: ClientCredentials,
+    /// The role to take, which AWS needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_arn: Option<String>,
+    /// The address of the token service. It gets the token.
+    pub url: SecureUrl,
+    /// For steps with `run_as: user`: exchanges the token of the worker for one of the user, so
+    /// that the storage decides by who the user is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_user: Option<UserToken>,
+}
+
+/// A token of the user, from the provider that they signed in with (RFC 8693, token exchange). The
+/// account of the worker needs the right to impersonate them there.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserToken {
+    /// The application that exchanges tokens, when the provider wants another than the account of
+    /// the worker, as ZITADEL does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: String,
+    /// Who the token is for; that of the worker's token when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    /// How the provider calls the id of a user in the place of a token.
+    #[serde(default = "default_user_id_type")]
+    pub subject_token_type: String,
+}
+
+fn default_user_id_type() -> String {
+    "urn:zitadel:params:oauth:token-type:user_id".into()
+}
+
 fn default_s3_region() -> String {
     "us-east-1".into()
 }
@@ -1195,7 +1323,7 @@ fn default_s3_region() -> String {
 impl TargetConfig {
     pub fn queue(&self) -> &str {
         match self {
-            Self::Http { queue, .. } | Self::Sql { queue, .. } => queue,
+            Self::Http { queue, .. } | Self::Sql { queue, .. } | Self::Rust { queue } => queue,
             Self::Workflow(workflow) => &workflow.queue,
         }
     }
@@ -1758,6 +1886,11 @@ impl WorkerConfig {
                 let found = connection(&worker.s3, "s3", name.as_deref());
                 ("s3", found.ok().map(|c| &c.access))
             }
+            StepAction::Rust { .. } => {
+                let message = "a function has the rights of the worker: set `run_as: system`";
+                fail("run_as", message.into());
+                return;
+            }
             _ => return,
         };
         if let Some(None) = access {
@@ -1880,10 +2013,35 @@ impl WorkerConfig {
                 operation,
                 content,
                 expires,
+                query,
+                table,
+                statement,
+                params,
                 ..
             } => {
-                if let Err(err) = connection(&worker.s3, "s3", name.as_deref()) {
+                let found = connection(&worker.s3, "s3", name.as_deref());
+                let signs_in = found.as_ref().is_ok_and(|c| c.sign_in.is_some());
+                if let Err(err) = found {
                     fail("connection", err);
+                }
+                let (export, import) = (
+                    *operation == S3Operation::Export,
+                    *operation == S3Operation::Import,
+                );
+                if export != query.is_some() {
+                    fail("query", "belongs to `export`, which needs it".into());
+                }
+                if import != (table.is_some() != statement.is_some()) {
+                    let message =
+                        "`import` needs either `table` or `statement`, and others neither";
+                    fail("table", message.into());
+                }
+                if params.is_some() && query.is_none() && statement.is_none() {
+                    fail("params", "is for `query` or `statement`".into());
+                }
+                // The keys that sign the link do not live longer
+                if signs_in && expires.is_some_and(|e| e.0 > Duration::from_secs(12 * 3600)) {
+                    fail("expires", "can be up to 12h with `sign_in`".into());
                 }
                 if *operation == S3Operation::Put && content.is_none() {
                     fail("content", "`put` needs what to store".into());
@@ -1893,6 +2051,11 @@ impl WorkerConfig {
                     !(Duration::from_secs(1)..=Duration::from_secs(7 * 24 * 3600)).contains(&e.0)
                 }) {
                     fail("expires", "must be between 1s and 7d".into());
+                }
+            }
+            StepAction::Rust { function, .. } => {
+                if function.is_empty() {
+                    fail("function", "is empty".into());
                 }
             }
             StepAction::Delay { duration, until } => {
@@ -1923,7 +2086,7 @@ impl WorkerConfig {
                 self.worker.schema
             ));
         }
-        if self.worker.batch_size == 0 {
+        if self.worker.batch_size == Some(0) {
             errors.push("worker.batch_size must be greater than 0".into());
         }
         if self.worker.missed_heartbeats == 0 {
@@ -1943,6 +2106,10 @@ impl WorkerConfig {
             || self.worker.retention.interval.0.is_zero()
         {
             errors.push("worker.retention durations must be greater than 0".into());
+        }
+
+        if let Err(err) = Sealer::new(self.worker.encryption.as_ref()) {
+            errors.push(err);
         }
 
         let queues = self.effective_queues();
@@ -2008,6 +2175,7 @@ impl WorkerConfig {
                         errors.push(format!("worker.targets.{name}.statement cannot be empty"));
                     }
                 }
+                TargetConfig::Rust { .. } => {}
                 TargetConfig::Workflow(workflow) => {
                     let is_target = |target: &str| self.worker.targets.contains_key(target);
                     errors.extend(
@@ -2041,6 +2209,25 @@ impl WorkerConfig {
             if !is_http_url(&connection.endpoint) {
                 errors.push(format!(
                     "worker.s3.{name}.endpoint must start with http:// or https://"
+                ));
+            }
+            if connection.bucket.is_empty() && connection.user_bucket.is_none() {
+                errors.push(format!("worker.s3.{name} needs a bucket"));
+            }
+            let as_user = connection.sign_in.as_ref().and_then(|s| s.as_user.as_ref());
+            if as_user.is_some_and(|u| u.client_id.is_some() != u.client_secret.is_some()) {
+                errors.push(format!(
+                    "worker.s3.{name}.sign_in.as_user needs both client_id and client_secret, or neither"
+                ));
+            }
+            let keys = [&connection.access_key_id, &connection.secret_access_key];
+            let right = match connection.sign_in {
+                Some(_) => keys.iter().all(|key| key.is_empty()),
+                None => !keys.iter().any(|key| key.is_empty()),
+            };
+            if !right {
+                errors.push(format!(
+                    "worker.s3.{name} needs either access_key_id and secret_access_key, or sign_in"
                 ));
             }
         }

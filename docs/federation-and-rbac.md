@@ -8,27 +8,10 @@ This guide explains how **Apollo Federation Subgraphs** and **Role-Based Schema 
 
 Federation and RBAC address two distinct architectural concerns:
 
-```mermaid
-flowchart LR
-    subgraph Config["graphpg.yaml"]
-        FedCfg["graphql.federation:<br/>enabled: true<br/>version: 'v2.3'"]
-        RbacCfg["rbac:<br/>enabled: true<br/>role: 'billing_svc'"]
-    end
-
-    subgraph IndependentModes["Independent Operation"]
-        direction TB
-        M1["Standalone Monolith + RBAC<br/>(Pruned public API for unprivileged role)"]
-        M2["Federated Subgraph without RBAC<br/>(Exposes entire database with @key)"]
-    end
-
-    subgraph SynergisticMode["Synergistic Operation"]
-        M3["Role-Partitioned Federated Subgraphs<br/>(Multiple microservices on 1 DB via PG roles)"]
-    end
-
-    FedCfg -.-> M2
-    RbacCfg -.-> M1
-    FedCfg & RbacCfg ==> M3
-```
+| | Without federation | With federation (`graphql.federation.enabled`) |
+| :--- | :--- | :--- |
+| **Admin role** | One API with the whole database | One subgraph with the whole database, with `@key` |
+| **Role with fewer rights** (`rbac.enabled`) | One API with only what the role may use | Several subgraphs on one database, one for each role |
 
 - **Can RBAC Schema Pruning work without Federation?** **Yes.** A monolithic deployment connecting with a non-admin role will have its GraphQL SDL pruned automatically.
 - **Can Federation work without RBAC Schema Pruning?** **Yes.** A service connecting with admin credentials will expose all its tables as federated entities with `@key`.
@@ -199,25 +182,7 @@ rbac:
 ### Scenario B: Role-Partitioned Subgraphs (The Microservice Pattern)
 Suppose you have a unified database with sales tables (`customers`, `orders`) and billing tables (`payments`, `invoices`). You want two independent microservice subgraphs running in separate containers, composed by Apollo Router.
 
-```mermaid
-flowchart TD
-    Router["Apollo Router / Hive Gateway / Cosmo"]
-    
-    subgraph SalesSubgraph["Sales Subgraph Service (Port 4001)"]
-        Eng1["graphpg<br/>(role: sales_svc)"]
-    end
-
-    subgraph BillingSubgraph["Billing Subgraph Service (Port 4002)"]
-        Eng2["graphpg<br/>(role: billing_svc)"]
-    end
-
-    DB[(PostgreSQL Database)]
-
-    Router -->|Federated Queries| Eng1
-    Router -->|Federated Queries| Eng2
-    Eng1 -->|SELECT / INSERT| DB
-    Eng2 -->|SELECT / INSERT| DB
-```
+![A router asks two graphpg services, Sales and Billing. Each connects to the same PostgreSQL database with a role of its own](../packages/website/src/public/diagrams/subgraphs.svg)
 
 #### Configure PostgreSQL Roles
 ```sql

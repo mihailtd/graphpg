@@ -3,7 +3,9 @@
 A job is a payload for a *target*: an HTTP address, a SQL function or a [workflow](worker-workflows.md). It waits in a *queue*, which decides how many run at once and how failures are retried. Jobs are added with SQL, in the transaction of your change, or by a schedule. The [quick start](worker.md#quick-start) has a first example.
 
 - [SQL façade (`graphpg_worker`)](#sql-façade-graphpg_worker)
-- [Targets: HTTP webhooks and SQL functions](#targets-http-webhooks-and-sql-functions)
+- [Targets: HTTP webhooks, SQL functions and Rust](#targets-http-webhooks-sql-functions-and-rust)
+- [Encrypted payloads](#encrypted-payloads)
+- [Several workers, and speed](#several-workers-and-speed)
 - [Delivery, retries and rolling deploys](#delivery-retries-and-rolling-deploys)
 - [Cron schedules and backfill](#cron-schedules-and-backfill)
 - [Dynamic pausing and dead-letter replay](#dynamic-pausing-and-dead-letter-replay)
@@ -52,7 +54,7 @@ SELECT graphpg_worker.enqueue_many(
 FROM pending_reports r;
 ```
 
-## Targets: HTTP webhooks and SQL functions
+## Targets: HTTP webhooks, SQL functions and Rust
 
 Each job selects a named target defined in `worker.targets.<name>`. Targets belong to a declared `queue`; mismatched `(queue, target)` pairs abort immediately as a programming error.
 
@@ -81,14 +83,107 @@ Sends an HTTP `POST` JSON payload with [Standard Webhooks](https://www.standardw
 Executes a PostgreSQL statement inside a transaction directly from the worker pool — avoiding HTTP hops for database-native jobs:
 
 - If `role` is configured, executes `SET LOCAL ROLE "<role>"` at the start of the transaction.
-- If `statement_timeout` is configured, executes `SET LOCAL statement_timeout = '<ms>ms'`.
+- Sets `statement_timeout` to that of the target. PostgreSQL stops the statement a second after the `timeout` of the queue at the latest.
 - If `pass_payload: true`, binds the job's JSON `payload` as `$1` (`jsonb`).
 - Constraint/syntax/privilege errors (SQLSTATE classes `22`, `23`, `42`) abort immediately; transient database/lock errors trigger retry backoff.
+
+### `kind: rust`
+
+Jobs can be functions of a worker program of your own that has the `graphpg-worker` crate as a library. Queues, retries, pauses, schedules, encryption and the UI work as for every other target. The crate is not on crates.io, so depend on it by git tag. The published image has no functions of yours: it refuses to start with a `kind: rust` target.
+
+```rust
+use graphpg_worker::jobs::{Handlers, Job, JobError, Jobs, Run};
+
+#[derive(Serialize, Deserialize)]
+struct SendEmail { to: String }
+
+impl Job for SendEmail {
+    const TARGET: &'static str = "send_email"; // its name in worker.targets
+}
+
+async fn send_email(job: SendEmail, run: Run) -> Result<(), JobError> {
+    if !job.to.contains('@') {
+        return Err(JobError::abort("not an address")); // fails for good
+    }
+    mailer::send(&job.to, &run.job_id).await?; // any error is tried again
+    Ok(())
+}
+
+// Add one in the transaction of your change
+Jobs::new(&config).add(&SendEmail { to }).enqueue(&mut *tx).await?;
+
+// Run them
+let handlers = Handlers::new().handle(send_email);
+run_with_handlers(pool, config, Mode::Prod, handlers, shutdown).await?;
+```
+
+The worker checks at the start that every `kind: rust` target has a function, and every function a target. Add this to your `main.rs`, so that the [memory limit of jq expressions](worker-workflows.md#steps) works in your program too:
+
+```rust
+#[global_allocator]
+static ALLOCATOR: graphpg_worker::memory::Counted = graphpg_worker::memory::Counted;
+```
+
+A function that panics fails its job for good. One that takes longer than the `timeout` of its queue is dropped at its next `.await`, and tried again.
+
+#### Functions in workflows
+
+A step of a workflow can call a function too. It gets the `input` of the step, and what it returns is the result for the steps after it:
+
+```rust
+#[derive(Deserialize)]
+struct Order { price: f64, count: f64 }
+
+async fn total(order: Order, run: Run) -> Result<f64, JobError> {
+    Ok(order.price * order.count)
+}
+
+let handlers = Handlers::new().handle(send_email).step("total", total);
+```
+
+```yaml
+        - { name: total, kind: rust, function: total, input: "{price: .payload.price, count: 3}" }
+```
+
+- When the run is tried again, a step that is done does not run again. One that failed does, so use `run.key()`, which is the same for each try, to do things only once.
+- A function has the rights of the worker. In a workflow with `run_as: user`, its step needs `run_as: system`.
+- Everyone who may edit workflows can call it with any input.
+
+## Encrypted payloads
+
+With `worker.encryption`, the payloads of jobs, the results of workflow steps and the payloads of signals over HTTP are encrypted in the database, so that a backup, a replica or a person with `SELECT` does not show them. The UI shows `(encrypted)`.
+
+```yaml
+worker:
+  encryption:
+    keys: ["${WORKER_KEY}"]     # openssl rand -base64 32
+```
+
+Existing jobs keep working: what is not encrypted is read as it is.
+
+- **Change the key** in three steps, each on every worker before the next: add the new key at the end, then move it to the front, then remove the old one once no job or result needs it (after `retention.dead`).
+- **Turn it off** with `seal: false`, and keep the keys until nothing needs them.
+- **Jobs added in SQL** are written as they are, because PostgreSQL does not have the key. The worker encrypts them when it runs them, and those that wait within about a minute. The first version stays in the write-ahead log, and in the table until vacuum. To avoid that, encrypt in your application.
+- **Encrypt in your application** with `crypto_secretbox_easy` of libsodium (XSalsa20-Poly1305), which most languages have. The payload is `{"$sealed": "<base64 of the 24 bytes of a random nonce, then the result>"}`, and what is encrypted is the JSON text.
+
+Not encrypted: the payloads of signals sent in SQL (unless your application encrypts them), the names of targets and queues, flags, keys, the user and claims of a job, errors (which can quote data), logs, and the payloads of schedules in the configuration. Someone who can write to the table can also move an encrypted payload to another job, so this protects from reading, not from changes.
+
+## Several workers, and speed
+
+The `concurrency` of a queue is the one setting to choose: how many of its jobs a worker process runs at once. The default of 4 is meant for jobs that take a while; raise it for many short ones.
+
+- **A job never waits for a busy worker while another is free.** A worker takes jobs only for its free slots, and half of those at a time, so that others get a part of a small burst. There is no fixed split: a worker that is done sooner does more.
+- **Results are stored in the background**, many in one transaction, while the worker takes the next jobs. It stores the rest before it stops, and tries again while PostgreSQL does not answer.
+- `batch_size` (of the worker or a queue) limits how many jobs a worker takes at once. You do not need it.
+
+[Measurements](../benchmarks/worker/README.md) of jobs that do nothing are in the repository.
 
 ## Delivery, retries and rolling deploys
 
 - **Hybrid wakeup:** Each queue polls using `apalis-postgres`'s `Pubsub` (`LISTEN apalis::job::insert`) combined with a fallback `worker.poll_interval` (default `1s`), so immediate jobs wake on `NOTIFY` while delayed `run_at` jobs and completion acknowledgments never stall.
 - **Retries and backoff:** Retries use `backoff * 2^(attempt - 1)` capped at `max_backoff` (default `10s` to `1h`) with optional ±20% `jitter`, persisting the delayed `run_at` in PostgreSQL before returning to `apalis`. Once `attempt >= max_attempts`, the job is dead-lettered (`Killed`).
+- **A job can run twice** when a worker or PostgreSQL crashes after the work and before the result is stored. No queue can rule that out for calls to other services, so make them repeatable: the `webhook-id` header is the same for each attempt. `kind: sql` jobs are different: the statement and the end of the job are one transaction, so the changes it makes in the database happen once.
+- **Timeouts:** A job that takes longer than the `timeout` of its queue (default `30s`) is stopped and tried again like any other failure.
 - **Rolling-deploy safety (`unknown_target: snooze`):** During a rolling upgrade, a newly deployed app pod may enqueue a job for a target that an older worker pod does not yet know. With `worker.unknown_target: snooze` (the default), the older worker leaves the job retriable (`run_at` pushed forward by `unknown_target_snooze`, `max_attempts` incremented so retry budget is preserved) instead of dead-lettering it. Set `abort` to dead-letter unknown targets immediately.
 - **Retention:** When `worker.retention.enabled` is `true` (default), a background loop periodically calls `<schema>.cleanup(...)` to delete `Done` rows older than `completed` (`7d`) and `Killed` / exhausted `Failed` rows older than `dead` (`30d`).
 - **Restarts and several instances:** Each start registers its queue workers under names of its own, so a restarted worker processes jobs right away and any number of instances can share a database. Jobs that a crashed instance was running are queued again once its heartbeat is `heartbeat_interval * missed_heartbeats` old (default `1m`). The retention loop deletes registrations unused for a day.

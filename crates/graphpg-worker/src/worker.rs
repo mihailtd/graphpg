@@ -9,9 +9,12 @@ use crate::db;
 use crate::executor::{
     compute_backoff_delay, ExecutionError, JobEnvelope, JobExecutor, PauseCache,
 };
+use crate::fetch::FairStorage;
+use crate::jobs::Handlers;
 use crate::logs::{self, LogReceiver};
 use crate::metrics::WorkerMetrics;
 use crate::schedules;
+use crate::sealing::{self, Sealer};
 use crate::server::{build_router, WorkerHealth};
 use apalis::layers::tracing::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
 use apalis::prelude::*;
@@ -41,6 +44,7 @@ struct QueueName {
 #[derive(Clone)]
 struct QueueRetry {
     retry: RetryConfig,
+    timeout: Duration,
 }
 
 /// Delay before a failed worker starts again, doubled on each failure up to the maximum.
@@ -69,6 +73,7 @@ impl QueueWorker {
             WorkerBuilder::new(format!("{}-{attempt}", this.name))
                 .backend(with_pubsub_and_poll(
                     this.storage.clone(),
+                    &this.config,
                     this.poll_interval,
                 ))
                 .data(this.executor.clone())
@@ -78,11 +83,12 @@ impl QueueWorker {
                 })
                 .data(QueueRetry {
                     retry: this.config.effective_retry(),
+                    timeout: this.config.timeout.0,
                 })
+                // No layer may end a job early, such as `timeout`: apalis would store it as running,
+                // for ever. The executor does that
                 .concurrency(this.config.concurrency)
-                .timeout(this.config.timeout.0)
                 .layer(job_tracing())
-                .catch_panic()
         };
         match self.config.rate_limit.clone() {
             Some(rl) => Monitor::new()
@@ -127,10 +133,10 @@ pub fn make_storage(
     qcfg: &QueueConfig,
     worker_cfg: &WorkerConfig,
 ) -> PostgresStorage<JobEnvelope> {
-    let batch_size = qcfg.batch_size.unwrap_or(worker_cfg.worker.batch_size);
+    let batch_size = qcfg.batch_size.or(worker_cfg.worker.batch_size);
     let pg_cfg = PgConfig::default()
         .queue(queue)
-        .batch_size(batch_size)
+        .batch_size(batch_size.unwrap_or(qcfg.concurrency))
         .heartbeat_interval(worker_cfg.worker.heartbeat_interval.0)
         .missed_heartbeats(worker_cfg.worker.missed_heartbeats);
     PostgresStorage::new(pool).with_config(pg_cfg)
@@ -163,13 +169,15 @@ fn log_failure(error: &BoxDynError, latency: Duration, _: &Span) {
 
 fn with_pubsub_and_poll(
     storage: PostgresStorage<JobEnvelope>,
+    queue: &QueueConfig,
     poll_interval: std::time::Duration,
-) -> PollWith<PostgresStorage<JobEnvelope>, Strategy> {
+) -> PollWith<FairStorage<JobEnvelope>, Strategy> {
     let pool = storage.pool().clone();
     let namespace = storage.config().queue.to_string();
     let strategy = Strategy::new()
         .stream(Pubsub::new(pool, namespace))
         .interval(poll_interval);
+    let storage = FairStorage::new(storage, queue.concurrency, queue.rate_limit.is_some());
     PollWith::new(storage, strategy)
 }
 
@@ -200,6 +208,7 @@ async fn handle_job(
             attempt_num,
             attempt.current() <= 1,
             retry_cfg.retry.max_attempts,
+            retry_cfg.timeout,
             envelope,
         )
         .await;
@@ -387,6 +396,20 @@ where
     run_with_logs(pool, config, mode, broadcaster, None, shutdown).await
 }
 
+/// Runs a worker with jobs written in Rust: see [`crate::jobs`].
+pub async fn run_with_handlers<F>(
+    pool: PgPool,
+    config: WorkerConfig,
+    mode: Mode,
+    handlers: Handlers,
+    shutdown: F,
+) -> Result<(), RuntimeError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_all(pool, config, mode, None, None, handlers, shutdown).await
+}
+
 /// [`run_with_shutdown`], storing the `logs` of this process in PostgreSQL.
 pub async fn run_with_logs<F>(
     pool: PgPool,
@@ -399,12 +422,36 @@ pub async fn run_with_logs<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let handlers = Handlers::new();
+    run_all(pool, config, mode, broadcaster, logs, handlers, shutdown).await
+}
+
+async fn run_all<F>(
+    pool: PgPool,
+    config: WorkerConfig,
+    mode: Mode,
+    broadcaster: Option<Arc<Mutex<TracingBroadcaster>>>,
+    logs: Option<LogReceiver>,
+    handlers: Handlers,
+    shutdown: F,
+) -> Result<(), RuntimeError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     config.validate_start(mode).map_err(RuntimeError::Config)?;
     let runs_jobs = config.worker.role.runs_jobs();
+    if runs_jobs {
+        handlers.check(&config).map_err(RuntimeError::Config)?;
+    }
     db::setup_database(&pool, &config.worker.schema, config.worker.install).await?;
 
     let metrics = Arc::new(WorkerMetrics::new());
-    let executor = Arc::new(JobExecutor::new(pool.clone(), &config, metrics.clone()));
+    let executor = Arc::new(JobExecutor::new(
+        pool.clone(),
+        &config,
+        metrics.clone(),
+        handlers,
+    ));
     let pause_cache: Arc<PauseCache> = executor.pause_cache();
     let queues = config.effective_queues();
     let board_enabled = config.board_enabled(mode);
@@ -454,6 +501,17 @@ where
         ));
     }
 
+    let sealer = Sealer::of(&config);
+    if runs_jobs && sealer.seals() {
+        let names = queues.keys().cloned().collect();
+        tokio::spawn(sealing::run(
+            pool.clone(),
+            sealer.clone(),
+            names,
+            rx.clone(),
+        ));
+    }
+
     let now = Utc::now();
     for (sched_name, scfg) in config.worker.schedules.iter().filter(|_| runs_jobs) {
         let target = config
@@ -477,7 +535,7 @@ where
             schedule_name: sched_name.clone(),
             queue: queue_name,
             target: scfg.target.clone(),
-            payload: scfg.payload.clone(),
+            payload: sealer.seal(&scfg.payload),
             max_attempts,
         };
 

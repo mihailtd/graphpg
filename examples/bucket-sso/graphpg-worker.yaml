@@ -1,0 +1,41 @@
+worker:
+  queues: { files: { timeout: 10m } }
+  s3:
+    customers:
+      endpoint: ${S3_URL}
+      # The bucket of the company of the user
+      user_bucket: "SELECT 'files-' || my_org()"
+      access: "SELECT $1 LIKE 'exports/%' OR $1 LIKE 'incoming/%'"
+      sign_in:
+        url: ${S3_URL}
+        role_arn: arn:aws:iam::000000000000:role/customer-files
+        # The account of the worker
+        oauth:
+          token_url: ${ISSUER}/oauth/v2/token
+          client_id: ${WORKER_CLIENT_ID}
+          client_secret: ${WORKER_CLIENT_SECRET}
+          scope: "openid urn:zitadel:iam:org:project:id:${STORAGE_PROJECT}:aud"
+        # Exchanges its token for one of the user
+        as_user:
+          client_id: "${EXCHANGE_CLIENT_ID}"
+          client_secret: ${EXCHANGE_CLIENT_SECRET}
+          scope: "openid urn:zitadel:iam:user:resourceowner"
+  targets:
+    export_orders:
+      kind: workflow
+      queue: files
+      on_change: { table: public.order_exports, operations: [insert] }
+      run_as: user
+      steps:
+        - name: file
+          kind: s3
+          operation: export
+          key: '"exports/orders-\(.payload.new.id).parquet"'
+          query: SELECT id, item, price::float8 AS price FROM orders ORDER BY id
+        - { name: download, kind: s3, operation: presign, key: .steps.file.key }
+        - { name: upload, kind: s3, operation: presign_put, key: '"incoming/\(.payload.new.id).csv"' }
+        - name: tell
+          kind: sql
+          statement: UPDATE order_exports SET download_url = $1->>'download', upload_url = $1->>'upload' WHERE id = ($1->>'id')::bigint
+          params: '{id: .payload.new.id, download: .steps.download.url, upload: .steps.upload.url}'
+board: { listen: 0.0.0.0:8081 }

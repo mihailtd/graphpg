@@ -256,14 +256,6 @@
   color: var(--vp-c-text-2);
 }
 
-/* diagrams in the guides: dark artwork, kept to a readable width */
-.vp-doc p > img[src*="/diagrams/"] {
-  display: block;
-  max-width: min(100%, 560px);
-  margin: 24px auto;
-  border-radius: 12px;
-}
-
 /* wide reference tables (configuration, comparison) scroll instead of squeezing */
 .vp-doc table {
   display: block;

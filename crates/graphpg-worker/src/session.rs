@@ -95,6 +95,23 @@ impl Session {
         Ok(())
     }
 
+    /// What `query` of a connection answers with the rights of the user, such as their bucket.
+    pub(crate) async fn value(&self, pool: &PgPool, query: &str) -> Result<String, StepError> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        self.apply(&mut tx).await?;
+        let sql = format!("SELECT ({}\n)::text", query.trim().trim_end_matches(';'));
+        let value: Option<String> = sqlx::query_scalar(AssertSqlSafe(sql))
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        value
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| StepError::abort("the user has no bucket", ""))
+    }
+
     /// Which of `things` the user may use, by the `access` query of a connection.
     pub(crate) async fn allowed(
         &self,

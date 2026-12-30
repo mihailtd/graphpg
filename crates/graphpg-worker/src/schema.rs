@@ -77,6 +77,16 @@ fn target_schema() -> Value {
                     "pass_payload": { "type": "boolean", "default": false }
                 }
             },
+            {
+                "type": "object",
+                "description": "A function of a program that has graphpg-worker as a library.",
+                "additionalProperties": false,
+                "required": ["kind", "queue"],
+                "properties": {
+                    "kind": { "const": "rust" },
+                    "queue": { "type": "string" }
+                }
+            },
             workflow_schema()
         ]
     })
@@ -227,16 +237,68 @@ fn step_schema() -> Value {
         })),
         step("s3", &["operation", "key"], json!({
             "connection": { "type": "string", "description": "Name in worker.s3." },
-            "operation": { "type": "string", "enum": ["get", "put", "delete", "list", "presign"] },
+            "operation": { "type": "string", "enum": ["get", "put", "delete", "list", "presign", "presign_put", "export", "import"] },
             "key": jq,
             "content": jq,
             "as": content,
             "content_type": { "type": "string" },
-            "expires": dur
+            "expires": dur,
+            "format": {
+                "type": "string",
+                "enum": ["csv", "jsonl", "parquet"],
+                "description": "Of `export` and `import`; by the end of the key when missing."
+            },
+            "query": { "type": "string", "description": "The rows that `export` stores. `$1` is `params` (jsonb)." },
+            "table": { "type": "string", "description": "Where `import` puts the rows, by the names of the columns." },
+            "statement": { "type": "string", "description": "What `import` does with the rows instead: `$1` is a list of up to 1,000 of them (jsonb), `$2` is `params`." },
+            "params": jq
+        })),
+        step("rust", &["function"], json!({
+            "function": { "type": "string", "description": "A function of your own worker program." },
+            "input": jq
         })),
         step("delay", &[], json!({ "for": dur, "until": jq })),
         step("wait", &["signal"], json!({ "signal": jq, "timeout": dur }))
     ] })
+}
+
+fn s3_sign_in_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Temporary keys from a security token service, instead of keys here.",
+        "additionalProperties": false,
+        "required": ["url", "oauth"],
+        "properties": {
+            "url": { "type": "string" },
+            "role_arn": { "type": "string" },
+            "as_user": {
+                "type": "object",
+                "description": "For steps with `run_as: user`: exchanges the token of the worker for one of the user.",
+                "additionalProperties": false,
+                "properties": {
+                    "client_id": { "type": "string" },
+                    "client_secret": { "type": "string" },
+                    "scope": { "type": "string" },
+                    "audience": { "type": "string" },
+                    "subject_token_type": {
+                        "type": "string",
+                        "default": "urn:zitadel:params:oauth:token-type:user_id"
+                    }
+                }
+            },
+            "oauth": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["token_url", "client_id", "client_secret"],
+                "properties": {
+                    "token_url": { "type": "string" },
+                    "client_id": { "type": "string" },
+                    "client_secret": { "type": "string" },
+                    "scope": { "type": "string" }
+                }
+            }
+        }
+    })
 }
 
 fn format_schema() -> Value {
@@ -306,7 +368,7 @@ fn worker_schema() -> Value {
             "shutdown_grace": dur,
             "heartbeat_interval": dur,
             "missed_heartbeats": { "type": "integer", "minimum": 1, "default": 4 },
-            "batch_size": { "type": "integer", "minimum": 1, "default": 20 },
+            "batch_size": { "type": "integer", "minimum": 1 },
             "poll_interval": dur,
             "unknown_target": { "type": "string", "enum": ["snooze", "abort"], "default": "snooze" },
             "unknown_target_snooze": dur,
@@ -319,6 +381,25 @@ fn worker_schema() -> Value {
                     "completed": dur,
                     "dead": dur,
                     "interval": dur
+                }
+            },
+            "encryption": {
+                "type": "object",
+                "description": "Encrypts the payloads of jobs and the results of steps in the database.",
+                "additionalProperties": false,
+                "required": ["keys"],
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" },
+                        "description": "32 bytes in base64 each. The first encrypts; all of them decrypt."
+                    },
+                    "seal": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "false only decrypts what is there, to turn encryption off."
+                    }
                 }
             },
             "changes": {
@@ -370,11 +451,13 @@ fn worker_schema() -> Value {
             })),
             "s3": connections(
                 "Buckets of `s3` steps.",
-                &["endpoint", "bucket", "access_key_id", "secret_access_key"],
+                &["endpoint"],
                 json!({
                     "endpoint": { "type": "string", "pattern": "^https?://" },
                     "region": { "type": "string", "default": "us-east-1" },
                     "bucket": { "type": "string" },
+                    "user_bucket": { "type": "string", "description": "A query for the bucket of the user, for steps with `run_as: user`." },
+                    "sign_in": s3_sign_in_schema(),
                     "access_key_id": { "type": "string" },
                     "secret_access_key": { "type": "string" },
                     "path_style": { "type": "boolean", "default": true }

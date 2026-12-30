@@ -288,13 +288,13 @@ Rows differ in three ways worth knowing: field names are **camelCase** (`created
 
 What graphpg's REST API does not do today, from the tables above, in the order we would expect people to hit them: spread embeds, GeoJSON, XML and custom media types, and `Accept-Profile`-style schema selection (graphpg serves each schema at `/rest/{schema}/…` instead).
 
-## Background workers: graphpg-worker, graphile-worker and Hasura
+## Background workers: graphpg-worker, River, graphile-worker and Hasura
 
 PostgreSQL-backed background workers let applications enqueue durable jobs inside the same transaction as the domain write instead of publishing across a separate Redis or RabbitMQ cluster. This compares [`graphpg-worker`](worker.md) with [Graphile Worker](https://worker.graphile.org/) (`v0.18`, plus commercial Worker Pro) and Hasura's scheduled / one-off event engine (`v2` / `v3` DDN).
 
 | Capability | `graphpg-worker` (`apalis`) | `graphile-worker` (`v0.18`) | Hasura (`v2` / `v3` DDN) |
 | :--- | :--- | :--- | :--- |
-| **Runtime** | Single Rust static binary (~25 MB distroless image), independent of the API process | Node.js / TypeScript worker process (or embedded library) | Haskell (`v2` engine); `v3` DDN relies on connectors / external webhooks |
+| **Runtime** | Single Rust static binary (~45 MB), independent of the API process | Node.js / TypeScript worker process (or embedded library) | Haskell (`v2` engine); `v3` DDN relies on connectors / external webhooks |
 | **Backing store** | PostgreSQL (`apalis-postgres` + `graphpg_worker` SQL façade) | PostgreSQL (`graphile_worker` schema) | PostgreSQL metadata tables (`hdb_catalog` in `v2`) |
 | **Handler / target model** | **Configured HTTP webhooks** (Standard Webhooks HMAC-SHA256) **and direct SQL functions** (`SET LOCAL ROLE`), and [workflows](worker-workflows.md) with a visual editor: GraphQL, HTTP, S3, email and SQL steps, branches and waits | **In-process JS/TS task functions** registered on the worker (full Node/npm ecosystem) | HTTP webhooks only (static URL + configured headers) |
 | **Key deduplication & debouncing (`job_key_mode`)** | **`dedupe`**, **`replace`** (debounce), **`preserve_run_at`** (coalesce) in `graphpg_worker.enqueue()` | **`replace`** (default), **`preserve_run_at`**, **`unsafe_dedupe`** in `graphile_worker.add_job()` | No key-based replace / debounce mode on scheduled events |
@@ -308,7 +308,51 @@ PostgreSQL-backed background workers let applications enqueue durable jobs insid
 | **Metrics** | Prometheus `/metrics` (`graphpg_worker_jobs_total`, durations, queue depth, active workers), and OpenTelemetry metrics, logs and a trace for each run | Bring your own via Worker events / Prometheus plugin | Hasura Cloud / Enterprise metrics |
 | **License** | `MIT OR Apache-2.0` | MIT (core); commercial license for Worker Pro features | Apache-2.0 (`v2` CE); source-available (`v3` / EE) |
 
+### Compared with River
+
+[River](https://riverqueue.com) is a job queue on PostgreSQL with clients for Go, Java, JavaScript, Ruby and Rust. [River Pro](https://riverqueue.com/pro) adds features for a subscription. The River column is from its documentation (December 2026), not from our own tests, except for the throughput.
+
+| | `graphpg-worker` | River (open source) | River Pro |
+| :--- | :--- | :--- | :--- |
+| **Jobs are** | HTTP calls, SQL statements, workflows without code, or Rust functions | Functions in Go, Java, JavaScript, Ruby or Rust | the same |
+| **Add a job in your transaction** | ✅ From any language: it is a SQL function | ✅ With a River client | ✅ With a River client |
+| **Start a job when a row changes** | ✅ Without code, in the same transaction | ❌ Your own trigger or code | ❌ Your own trigger or code |
+| **Workflows** | ✅ In a visual editor or YAML: GraphQL, HTTP, S3, email, SQL, Rust functions, branches, approvals. One job, which continues at the step that failed | ❌ | ✅ In code. Each task is a job with its own retries, and tasks can be added while it runs |
+| **Run with the rights of a user** (Row-Level Security) | ✅ | ❌ | ❌ |
+| **Export and import of large files** (CSV, JSON lines, Parquet in S3) | ✅ A step of a workflow | ❌ Your own code | ❌ Your own code |
+| **Encrypted payloads** | ✅ Also the results of steps | ❌ | ✅ |
+| **Rate limits** | ✅ For each worker process | ❌ | ❌ |
+| **Concurrency limits** | For each queue and worker process | For each queue and client | ✅ Also over all clients, and by a part of the job |
+| **Keep jobs in order, or do many at once** | ❌ | ❌ | ✅ Sequences and batches |
+| **Unique jobs** | By a key you choose; can also debounce or coalesce | By arguments, period, queue and state | the same |
+| **Cancel a running job** | ❌ Only one that waits | ✅ | ✅ |
+| **Pause** | Queue, target or flag | Queue | Queue |
+| **Missed schedules** | ✅ The latest one runs | ❌ Schedules are in memory | ✅ |
+| **Jobs of a crashed worker run again after** | 1 minute | 1 hour | About a minute |
+| **UI** | ✅ With OpenID Connect sign-in and the logs of all containers | ✅ With a password, or behind your own sign-in | the same |
+| **Helpers for tests** | ❌ | ✅ | ✅ |
+| **Jobs in a second** that do nothing ([setup](../benchmarks/worker/README.md)) | About 25,000 with 500 slots | About 48,000 with 500 slots | Not measured |
+| **License** | MIT or Apache-2.0, everything | MPL-2.0 | Commercial, from $125 a month |
+
+#### What graphpg-worker does better
+
+- **Workflows without code**, in an editor in the browser, with approvals, emails and calls to your APIs.
+- **Large exports and imports without code**, between a query or table and files in S3, with the rights of a user and a bucket for each customer.
+- **[No storage keys](worker-user-storage.md).** The worker gets a token of the user from your identity provider, and trades it for keys that work for one file.
+- **It starts from your data.** A change of a row can start a workflow in the same transaction, and the workflow can run with the rights of the person who made the change.
+- **No client library.** Whatever can run SQL can add, cancel, pause and replay jobs.
+- **Everything is free**: workflows, encryption, single sign-on and schedules that survive a restart.
+
+#### What River does better
+
+- **Throughput** with very short jobs and hundreds of slots, about twice as much.
+- **Control over how jobs run together**: limits over all clients, jobs in order, batches (all in Pro).
+- **More languages** for jobs that are functions, and helpers to test them.
+- **Running jobs can be cancelled.**
+
 ### When each fits better
+
+- **River fits better** when your jobs are functions in Go, or another language it has a client for, when you have thousands of very short jobs a second, or when you need the limits and sequences of Pro.
 
 - **`graphile-worker` fits better** when your team already runs Node.js/TypeScript services and wants workers to execute **in-process JavaScript functions** using existing npm libraries, Prisma/Drizzle TypeScript helpers or SDKs directly inside the worker process without HTTP calls.
 - **Hasura (`v2`) fits better** if you already manage schemas, permissions and one-off webhook events through Hasura's Console and Metadata APIs.
@@ -342,6 +386,7 @@ Throughput depends on your schema, indexes and hardware far more than on the ser
 ## Sources
 
 - PostgREST: [documentation](https://docs.postgrest.org/en/stable/), in particular [tables and views](https://docs.postgrest.org/en/stable/references/api/tables_views.html), [resource embedding](https://docs.postgrest.org/en/stable/references/api/resource_embedding.html), [pagination and count](https://docs.postgrest.org/en/stable/references/api/pagination_count.html), [aggregate functions](https://docs.postgrest.org/en/stable/references/api/aggregate_functions.html), [functions](https://docs.postgrest.org/en/stable/references/api/functions.html), [preferences](https://docs.postgrest.org/en/stable/references/api/preferences.html), [media type handlers](https://docs.postgrest.org/en/stable/references/api/media_type_handlers.html), [OpenAPI](https://docs.postgrest.org/en/stable/references/api/openapi.html), [authentication](https://docs.postgrest.org/en/stable/references/auth.html), [errors](https://docs.postgrest.org/en/stable/references/errors.html), [schemas](https://docs.postgrest.org/en/stable/references/api/schemas.html), [observability](https://docs.postgrest.org/en/stable/references/observability.html) and [configuration](https://docs.postgrest.org/en/stable/references/configuration.html).
+- River: [features of Pro](https://riverqueue.com/pro), [documentation](https://riverqueue.com/docs), in particular [workflows](https://riverqueue.com/docs/pro/workflows), [concurrency limits](https://riverqueue.com/docs/pro/concurrency-limits), [encrypted jobs](https://riverqueue.com/docs/pro/encrypted-jobs) and [maintenance services](https://riverqueue.com/docs/maintenance-services), and its [source](https://github.com/riverqueue/river).
 - Graphile Worker: [documentation](https://worker.graphile.org/docs) (job keys, `add_jobs`, `forbiddenFlags`, cron backfill, Worker Pro).
 - `apalis`: [repository](https://github.com/apalis-dev/apalis) (`apalis-postgres`, `apalis-cron`, `apalis-board`).
 - graphpg: the [REST API guide](rest-api.md), the [GraphQL API guide](graphql-api.md), the [Background worker guide](worker.md) and [configuration](configuration.md); the REST and worker behaviour described there are covered by the integration test suites.

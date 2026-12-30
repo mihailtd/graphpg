@@ -265,9 +265,7 @@ curl -X POST localhost:4000/rest/documents/search/hybrid \
 
 :::
 
-<figure class="home-figure">
-  <img src="/diagrams/search-vectors.webp" alt="Hybrid search: a lexical and a semantic ranking computed in the database, fused by reciprocal rank and returned as one result" loading="lazy" width="1600" height="2000">
-</figure>
+![A search with a text and a vector. One SQL statement ranks by words and by meaning, and joins both into one ranking](/diagrams/search-vectors.svg)
 
 </section>
 
@@ -516,7 +514,45 @@ docker run --rm -p 8081:8081 \
 
 Row-Level Security decides what a person may change, and a change can start a workflow. So a patient who may only delete their own appointments can only cancel those, and each time the practice is told. That takes a policy in SQL and a workflow made in the browser, and no code of your own. [See the example →](./docs/worker-workflows#example-a-patient-cancels-an-appointment)
 
-<p>Read the <a href="./docs/worker">worker guides →</a>, try a <a href="./docs/worker-workflows">workflow →</a>, or compare with <a href="./docs/comparison#background-workers-graphpg-worker-graphile-worker-and-hasura">graphile-worker and Hasura →</a></p>
+### What it does better than other queues on PostgreSQL
+
+<div class="capability-grid">
+  <div class="capability">
+    <h3>Workflows without code</h3>
+    <p>Made in the browser: GraphQL, HTTP, email, S3 and SQL steps, branches and approvals. A run that fails continues at the step that failed.</p>
+  </div>
+  <div class="capability">
+    <h3>Starts from your data</h3>
+    <p>A changed row starts a workflow in the same transaction, and it can run with the rights of the person who changed it.</p>
+  </div>
+  <div class="capability">
+    <h3>No client library</h3>
+    <p>Whatever can run SQL can add, cancel, pause and replay jobs. Jobs are HTTP calls, SQL statements, workflows or Rust functions.</p>
+  </div>
+  <div class="capability">
+    <h3><a href="./docs/worker-user-storage">No storage keys</a></h3>
+    <p>The worker exchanges tokens with your identity provider, for S3 keys that act as the user and open one file.</p>
+  </div>
+  <div class="capability">
+    <h3>Everything is free</h3>
+    <p>Workflows, encrypted payloads, single sign-on and schedules that survive a restart, under MIT or Apache-2.0.</p>
+  </div>
+</div>
+
+| | graphpg-worker | River | River Pro | graphile-worker |
+| :--- | :---: | :---: | :---: | :---: |
+| Workflows | Editor or YAML | ❌ | In code | ❌ |
+| Starts when a row changes, without code | ✅ | ❌ | ❌ | ❌ |
+| Runs with the rights of a user | ✅ | ❌ | ❌ | ❌ |
+| Encrypted payloads | ✅ | ❌ | ✅ | ❌ |
+| Limits over all workers, jobs in order | ❌ | ❌ | ✅ | In order |
+| Cancels running jobs | ❌ | ✅ | ✅ | ❌ |
+| Functions as jobs | Rust | Go, Java, JS, Ruby, Rust | the same | JavaScript |
+| License | MIT or Apache-2.0 | MPL-2.0 | Commercial | MIT |
+
+River is also faster with very short jobs. [The full comparison](./docs/comparison#compared-with-river) says where each fits better, with sources and measurements.
+
+<p>Read the <a href="./docs/worker">worker guides →</a>, try a <a href="./docs/worker-workflows">workflow →</a>, or see the <a href="./docs/comparison#background-workers-graphpg-worker-river-graphile-worker-and-hasura">comparison →</a></p>
 
 </section>
 
